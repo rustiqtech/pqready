@@ -3,6 +3,9 @@
 use serde::{Deserialize, Serialize, Serializer};
 use std::fmt;
 
+/// Raised when existing CSV schemata change. Remains the same when new schemata are added.
+pub const SCHEMA_VERSION: u32 = 1;
+
 /// What a piece of evidence is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 #[serde(rename_all = "snake_case")]
