@@ -1,0 +1,12 @@
+[package]
+name = "pqready-schema"
+version = "0.1.0"
+edition = "2024"
+description = "pqready output schema"
+license = "Apache-2.0"
+
+[dependencies]
+serde = { workspace = true }
+
+[dev-dependencies]
+csv = "1"

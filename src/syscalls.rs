@@ -6,7 +6,7 @@
 //! means its calls are reported as "unresolved static call hashes" or "unknown imports" instead of
 //! being classified, so nothing is silently dropped.
 
-use crate::class::{Class, Confidence};
+use pqready_schema::{Class, Confidence};
 use std::collections::HashMap;
 
 /// How strongly a call to a syscall indicates its class.

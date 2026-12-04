@@ -1,0 +1,333 @@
+//! The schema of the files written by pqready
+
+use serde::{Deserialize, Serialize, Serializer};
+use std::fmt;
+
+/// What a piece of evidence is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Class {
+    /// Crypto broken by a quantum adversary (elliptic curves, pairings, RSA).
+    QuantumVulnerable,
+    /// A post-quantum implementation (lattice schemes, hash-based proofs).
+    PqImplementation,
+    /// A syscall missing from pqready's table.
+    Unknown,
+}
+
+impl Class {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Class::QuantumVulnerable => "quantum_vulnerable",
+            Class::PqImplementation => "pq_implementation",
+            Class::Unknown => "unknown",
+        }
+    }
+}
+
+/// How sure the scanner is that the evidence means what its class says. Declared strongest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Confidence {
+    /// The class's operation was found in reachable code.
+    Confirmed,
+    /// The class's own primitive is present, but its use couldn't be established.
+    Review,
+    /// Not the class's primitive, only correlated with it.
+    Weak,
+}
+
+impl Confidence {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Confidence::Confirmed => "confirmed",
+            Confidence::Review => "review",
+            Confidence::Weak => "weak",
+        }
+    }
+}
+
+/// The loader that owns a program account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoaderVersion {
+    /// BPFLoader1111111111111111111111111111111111 (deprecated).
+    V1,
+    /// BPFLoader2111111111111111111111111111111111.
+    V2,
+    /// BPFLoaderUpgradeab1e11111111111111111111111 (loader-v3, upgradeable).
+    V3,
+    /// LoaderV411111111111111111111111111111111111.
+    V4,
+}
+
+impl LoaderVersion {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LoaderVersion::V1 => "v1",
+            LoaderVersion::V2 => "v2",
+            LoaderVersion::V3 => "v3",
+            LoaderVersion::V4 => "v4",
+        }
+    }
+}
+
+/// The kinds of rows in vulnerable.csv.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VulnerableKind {
+    /// A call to a syscall.
+    Syscall,
+    /// A precompile or program ID, classified by the precompile rules.
+    PrecompileRef,
+    /// Some of an ID's 8-byte pieces as constants, without a complete compare.
+    InlinePieces,
+}
+
+impl VulnerableKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VulnerableKind::Syscall => "syscall",
+            VulnerableKind::PrecompileRef => "precompile_ref",
+            VulnerableKind::InlinePieces => "inline_pieces",
+        }
+    }
+}
+
+/// The kinds of rows in pq.csv.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PqKind {
+    /// A scheme's constant table, found in loaded data.
+    Table,
+    /// A scheme's constant, found only as an instruction operand.
+    Constant,
+}
+
+impl PqKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PqKind::Table => "table",
+            PqKind::Constant => "constant",
+        }
+    }
+}
+
+macro_rules! as_text {
+    ($($t:ty),*) => {$(
+        impl fmt::Display for $t {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+        impl Serialize for $t {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                s.serialize_str(self.as_str())
+            }
+        }
+    )*};
+}
+as_text!(Class, Confidence, LoaderVersion, VulnerableKind, PqKind);
+
+/// One row of scan_summary.csv: one per program scanned.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SummaryRow {
+    pub program_id: String,
+    pub loader: LoaderVersion,
+    pub upgradeable: bool,
+    pub e_machine: Option<u16>,
+    pub e_flags: Option<u32>,
+    pub parse_ok: bool,
+    /// The read or parse error, when parse_ok is false.
+    pub error: String,
+    pub parse_note: String,
+    /// Strongest confidence among the program's quantum-vulnerable rows.
+    pub vulnerable: Option<Confidence>,
+    /// Strongest confidence among its post-quantum rows.
+    pub post_quantum: Option<Confidence>,
+    pub instructions_sysvar_compared: bool,
+    /// Vulnerable IDs present but not used, as "name:rule", ';'-separated.
+    pub precompile_ids_unused: String,
+    pub keccak_table: bool,
+    pub keccak_constants_inline: usize,
+    pub unresolved_static_hashes: usize,
+    pub indirect_calls: usize,
+    pub roots_found: bool,
+    /// Syscalls missing from pqready's table, ';'-separated.
+    pub unknown_imports: String,
+}
+
+/// One row of vulnerable.csv: one piece of evidence for quantum-vulnerable crypto.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VulnerableRow {
+    pub program_id: String,
+    pub kind: VulnerableKind,
+    /// Syscall or ID name.
+    pub name: String,
+    /// QuantumVulnerable, or Unknown for syscalls missing from the table.
+    pub class: Class,
+    pub confidence: Confidence,
+    /// How it was found: "relocation", "static_call", ..., or the precompile rule.
+    pub evidence: String,
+    /// Call sites, rule sites, or pieces seen.
+    pub count: usize,
+    /// Constant r1 values at the call sites, ';'-separated.
+    pub selectors: String,
+    pub unknown_selector_sites: usize,
+    pub unknown_argument_sites: usize,
+    pub unreachable_sites: usize,
+    /// Inline pieces seen, in hex, ';'-separated.
+    pub matched: String,
+}
+
+/// One row of pq.csv: one piece of evidence for a post-quantum implementation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PqRow {
+    pub program_id: String,
+    pub kind: PqKind,
+    /// "ml-dsa", "ml-kem", "falcon", or a constant's name.
+    pub scheme: String,
+    pub class: Class,
+    pub confidence: Confidence,
+    /// Tables: the stored form.
+    pub form: Option<String>,
+    /// Tables: the virtual address, in hex.
+    pub address: Option<String>,
+    pub windows_matched: Option<usize>,
+    pub windows_tried: Option<usize>,
+    /// Tables: reachable code references.
+    pub code_refs: Option<usize>,
+    /// Constants: the value, in hex.
+    pub matched: Option<String>,
+    /// Constants: immediates found.
+    pub count: Option<usize>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each value's written spelling reads back as the same value.
+    fn round_trip<T>(values: &[T])
+    where
+        T: Copy + PartialEq + fmt::Debug + fmt::Display + Serialize + for<'de> Deserialize<'de>,
+    {
+        for &v in values {
+            let mut w = csv::WriterBuilder::new()
+                .has_headers(false)
+                .from_writer(Vec::new());
+            w.serialize([v]).unwrap();
+            let text = String::from_utf8(w.into_inner().unwrap()).unwrap();
+            assert_eq!(
+                text.trim_end(),
+                v.to_string(),
+                "{v:?} is written as its as_str"
+            );
+            let mut r = csv::ReaderBuilder::new()
+                .has_headers(false)
+                .from_reader(text.as_bytes());
+            let back: [T; 1] = r.deserialize().next().unwrap().unwrap();
+            assert_eq!(back[0], v, "{text:?} reads back as {v:?}");
+        }
+    }
+
+    #[test]
+    fn enum_spellings_round_trip() {
+        round_trip(&[
+            Class::QuantumVulnerable,
+            Class::PqImplementation,
+            Class::Unknown,
+        ]);
+        round_trip(&[Confidence::Confirmed, Confidence::Review, Confidence::Weak]);
+        round_trip(&[
+            LoaderVersion::V1,
+            LoaderVersion::V2,
+            LoaderVersion::V3,
+            LoaderVersion::V4,
+        ]);
+        round_trip(&[
+            VulnerableKind::Syscall,
+            VulnerableKind::PrecompileRef,
+            VulnerableKind::InlinePieces,
+        ]);
+        round_trip(&[PqKind::Table, PqKind::Constant]);
+    }
+
+    #[test]
+    fn confidence_orders_strongest_first() {
+        assert!(
+            Confidence::Confirmed < Confidence::Review && Confidence::Review < Confidence::Weak
+        );
+    }
+
+    /// Rows survive a CSV write and read, with empty fields for None.
+    #[test]
+    fn rows_round_trip_through_csv() {
+        fn check<T: Serialize + for<'de> Deserialize<'de> + PartialEq + fmt::Debug>(
+            row: T,
+        ) -> String {
+            let mut w = csv::Writer::from_writer(Vec::new());
+            w.serialize(&row).unwrap();
+            let text = String::from_utf8(w.into_inner().unwrap()).unwrap();
+            let back: T = csv::Reader::from_reader(text.as_bytes())
+                .deserialize()
+                .next()
+                .unwrap()
+                .unwrap();
+            assert_eq!(back, row);
+            text
+        }
+        check(SummaryRow {
+            program_id: "P".into(),
+            loader: LoaderVersion::V3,
+            upgradeable: false,
+            e_machine: None,
+            e_flags: None,
+            parse_ok: false,
+            error: "read: missing".into(),
+            parse_note: String::new(),
+            vulnerable: None,
+            post_quantum: Some(Confidence::Weak),
+            instructions_sysvar_compared: false,
+            precompile_ids_unused: "ed25519_precompile:key_list".into(),
+            keccak_table: false,
+            keccak_constants_inline: 0,
+            unresolved_static_hashes: 0,
+            indirect_calls: 0,
+            roots_found: false,
+            unknown_imports: String::new(),
+        });
+        check(VulnerableRow {
+            program_id: "P".into(),
+            kind: VulnerableKind::PrecompileRef,
+            name: "ed25519_precompile".into(),
+            class: Class::QuantumVulnerable,
+            confidence: Confidence::Confirmed,
+            evidence: "id_compared+sysvar_compared".into(),
+            count: 5,
+            selectors: String::new(),
+            unknown_selector_sites: 0,
+            unknown_argument_sites: 7,
+            unreachable_sites: 0,
+            matched: String::new(),
+        });
+        let text = check(PqRow {
+            program_id: "P".into(),
+            kind: PqKind::Constant,
+            scheme: "ml-kem q".into(),
+            class: Class::PqImplementation,
+            confidence: Confidence::Weak,
+            form: None,
+            address: None,
+            windows_matched: None,
+            windows_tried: None,
+            code_refs: None,
+            matched: Some("0xd01".into()),
+            count: Some(3),
+        });
+        assert!(
+            text.lines().nth(1).unwrap().contains(",,,,,"),
+            "None columns are empty fields: {text}"
+        );
+    }
+}

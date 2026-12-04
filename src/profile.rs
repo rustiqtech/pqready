@@ -23,9 +23,9 @@
 //!
 //! Input CSVs are read by header name, so extra columns are ignored.
 
-use crate::class::Confidence;
 use crate::{address, fetch, identity};
 use anyhow::{Context, Result, bail};
+use pqready_schema::Confidence;
 use rayon::prelude::*;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};

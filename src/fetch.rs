@@ -14,12 +14,13 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
-use serde::{Deserialize, Serialize, Serializer};
+use pqready_schema::LoaderVersion;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    fmt, fs,
+    fs,
     path::{Path, PathBuf},
     thread,
     time::Duration,
@@ -33,38 +34,6 @@ pub const LOADER_V4: &str = "LoaderV411111111111111111111111111111111111";
 pub const UPGRADEABLE_PROGRAM_LEN: u64 = 36;
 pub const PROGRAMDATA_HEADER_LEN: usize = 45;
 pub const LOADER_V4_HEADER_LEN: usize = 48;
-
-#[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LoaderVersion {
-    V1,
-    V2,
-    V3,
-    V4,
-}
-
-impl LoaderVersion {
-    pub fn as_str(self) -> &'static str {
-        use LoaderVersion::*;
-        match self {
-            V1 => "v1",
-            V2 => "v2",
-            V3 => "v3",
-            V4 => "v4",
-        }
-    }
-}
-
-impl fmt::Display for LoaderVersion {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-impl Serialize for LoaderVersion {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(self.as_str())
-    }
-}
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ProgramRow {

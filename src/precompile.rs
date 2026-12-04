@@ -1,13 +1,13 @@
 //! Locator of programs that verify signatures through precompiles
 
 use crate::{
-    class::Confidence,
     constprop::{ConstSet, FnSnapshots, Val},
     keys,
     regions::DataRegion,
     sbpf::Call,
 };
 use memchr::memmem;
+use pqready_schema::Confidence;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 

@@ -8,7 +8,6 @@
 //!       --rpc https://api.mainnet.solana.com --labels labels.csv --sort-by authority_flagged_programs
 
 mod address;
-mod class;
 mod constprop;
 mod elf;
 mod fetch;
@@ -23,11 +22,9 @@ mod syscalls;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use class::{Class, Confidence};
-use fetch::LoaderVersion;
+use pqready_schema::{Class, Confidence, PqKind, PqRow, SummaryRow, VulnerableKind, VulnerableRow};
 use precompile::RefName;
 use rayon::prelude::*;
-use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
@@ -107,79 +104,6 @@ enum Cmd {
         #[arg(long)]
         sort_by: Option<String>,
     },
-}
-
-/// One piece of evidence for quantum-vulnerable crypto, in vulnerable.csv.
-#[derive(Serialize)]
-struct VulnerableRow {
-    program_id: String,
-    /// "syscall", "precompile_ref" or "inline_pieces".
-    kind: &'static str,
-    /// Syscall or ID name.
-    name: String,
-    /// QuantumVulnerable, or Unknown for syscalls missing from the table.
-    class: Class,
-    confidence: Confidence,
-    /// How it was found: "relocation", "static_call", ..., or the precompile rule.
-    evidence: String,
-    /// Call sites, rule sites, or pieces seen.
-    count: usize,
-    /// Constant r1 values at the call sites, ';'-separated.
-    selectors: String,
-    unknown_selector_sites: usize,
-    unknown_argument_sites: usize,
-    unreachable_sites: usize,
-    /// Inline pieces seen, in hex, ';'-separated.
-    matched: String,
-}
-
-/// One piece of evidence for a post-quantum implementation, in pq.csv.
-#[derive(Serialize)]
-struct PqRow {
-    program_id: String,
-    /// "table" (found in data) or "constant" (an immediate).
-    kind: &'static str,
-    /// "ml-dsa", "ml-kem", "fn-dsa", or a constant's name.
-    scheme: String,
-    class: Class,
-    confidence: Confidence,
-    /// Tables: the stored form.
-    form: Option<String>,
-    /// Tables: the virtual address, in hex.
-    address: Option<String>,
-    windows_matched: Option<usize>,
-    windows_tried: Option<usize>,
-    /// Tables: reachable code references.
-    code_refs: Option<usize>,
-    /// Constants: the value, in hex.
-    matched: Option<String>,
-    /// Constants: immediates found.
-    count: Option<usize>,
-}
-
-#[derive(Serialize)]
-struct SummaryRow {
-    program_id: String,
-    loader: LoaderVersion,
-    upgradeable: bool,
-    e_machine: Option<u16>,
-    e_flags: Option<u32>,
-    parse_ok: bool,
-    error: String,
-    parse_note: String,
-    /// Strongest confidence among the program's quantum-vulnerable rows.
-    vulnerable: Option<Confidence>,
-    /// Strongest confidence among its PQ implementation rows.
-    post_quantum: Option<Confidence>,
-    instructions_sysvar_compared: bool,
-    /// Vulnerable IDs present but not used, as "name:rule", ';'-separated.
-    precompile_ids_unused: String,
-    keccak_table: bool,
-    keccak_constants_inline: usize,
-    unresolved_static_hashes: usize,
-    indirect_calls: usize,
-    roots_found: bool,
-    unknown_imports: String,
 }
 
 fn main() -> Result<()> {
@@ -313,7 +237,7 @@ fn scan_one(path: &Path) -> Result<()> {
 
     for q in pq_rows(&program_id, &r) {
         match q.kind {
-            "table" => println!(
+            PqKind::Table => println!(
                 "pq {:<8} {:<13} confidence={:<9} form={} at {} windows={}/{} code_refs={}",
                 q.kind,
                 q.scheme,
@@ -442,7 +366,7 @@ fn elf_path(raw: &Path, p: &fetch::ProgramRow) -> PathBuf {
 
 fn vulnerable_row(
     program_id: &str,
-    kind: &'static str,
+    kind: VulnerableKind,
     name: &str,
     class: Class,
     confidence: Confidence,
@@ -506,7 +430,7 @@ fn vulnerable_rows(program_id: &str, r: &elf::ElfReport) -> Vec<VulnerableRow> {
             unreachable_sites: hit.unreachable_sites,
             ..vulnerable_row(
                 &program_id,
-                "syscall",
+                VulnerableKind::Syscall,
                 name,
                 class,
                 indication.confidence(reachable_calls),
@@ -528,7 +452,7 @@ fn vulnerable_rows(program_id: &str, r: &elf::ElfReport) -> Vec<VulnerableRow> {
             unknown_argument_sites: v.unknown_argument_sites,
             ..vulnerable_row(
                 &program_id,
-                "precompile_ref",
+                VulnerableKind::PrecompileRef,
                 v.name.as_str(),
                 Class::QuantumVulnerable,
                 confidence,
@@ -543,7 +467,7 @@ fn vulnerable_rows(program_id: &str, r: &elf::ElfReport) -> Vec<VulnerableRow> {
             matched: hex_list(pieces),
             ..vulnerable_row(
                 &program_id,
-                "inline_pieces",
+                VulnerableKind::InlinePieces,
                 name.as_str(),
                 Class::QuantumVulnerable,
                 Confidence::Weak,
@@ -581,12 +505,12 @@ fn pq_rows(program_id: &str, r: &elf::ElfReport) -> Vec<PqRow> {
             windows_matched: Some(t.windows_matched),
             windows_tried: Some(t.windows_tried),
             code_refs: Some(t.code_refs),
-            ..base("table", t.scheme, Confidence::Confirmed)
+            ..base(PqKind::Table, t.scheme, Confidence::Confirmed)
         });
     let constants = r.pq_weak.iter().map(|w| PqRow {
         matched: Some(format!("{:#x}", w.value)),
         count: Some(w.count),
-        ..base("constant", w.name, Confidence::Weak)
+        ..base(PqKind::Constant, w.name, Confidence::Weak)
     });
     tables.chain(constants).collect()
 }
