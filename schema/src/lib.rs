@@ -158,6 +158,8 @@ pub struct SummaryRow {
     pub precompile_ids_unused: String,
     pub keccak_table: bool,
     pub keccak_constants_inline: usize,
+    /// `sol_curve_validate_point` calls that only to check a derived PDA is off the curve.
+    pub pda_off_curve_checks: Option<usize>,
     pub unresolved_static_hashes: usize,
     pub indirect_calls: usize,
     pub roots_found: bool,

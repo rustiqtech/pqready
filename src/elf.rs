@@ -30,7 +30,7 @@ use crate::precompile::{self, IdFacts, IdVerdict, LocatedId, RefBytes, RefName, 
 use crate::regions::DataRegion;
 use crate::sbpf::{Code, OP_LDDW, RelocCall, classify_calls, has_jmp32, models_alu};
 use crate::syscalls::{Syscall, by_name};
-use crate::{constprop, forwarding, hashchain, pqtables, regions};
+use crate::{constprop, forwarding, hashchain, pda, pqtables, regions};
 use anyhow::{Context, Result, bail};
 use goblin::container::{Container, Ctx};
 use goblin::elf::{Elf, dynamic, header, program_header, reloc::RelocSection, section_header, sym};
@@ -69,6 +69,8 @@ pub struct Hit {
     pub unknown_selector_sites: usize,
     /// Call sites not reachable from any root through direct calls.
     pub unreachable_sites: usize,
+    /// Call sites that only check that a derived PDA is off the curve; not in count.
+    pub off_curve_pda_checks: usize,
 }
 
 #[derive(Debug, Default)]
@@ -393,6 +395,8 @@ pub fn scan_elf(
         for (h, n) in res.unresolved {
             *report.unresolved_static_hashes.entry(h).or_default() += n;
         }
+        let pda_checks = pda::off_curve_checks(&res.snapshots, &calls, &regions);
+
         for site in res.sites {
             let wants_selector = by_name(&site.name).is_some_and(|s| !s.r1_meaning.is_empty());
             let hit = report.syscalls.entry(site.name).or_default();
@@ -401,6 +405,10 @@ pub fn scan_elf(
             } else {
                 Evidence::StaticCall
             });
+            if pda_checks.contains(&site.idx) {
+                hit.off_curve_pda_checks += 1;
+                continue;
+            }
             hit.count += 1;
             if roots_found && !site.reachable {
                 hit.unreachable_sites += 1;

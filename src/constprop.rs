@@ -56,6 +56,17 @@ impl Place {
             _ => false,
         }
     }
+
+    /// The value that every 8-byte store in `fs` to `place` writes, if they agree.
+    pub fn slot(self, fs: &FnSnapshots) -> Option<Val> {
+        let mut values = fs
+            .place_stores
+            .values()
+            .filter(|(p, _, size)| *p == self && *size == 8)
+            .map(|(_, v, _)| v);
+        let first = values.next()?;
+        values.all(|v| v == first).then(|| first.clone())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,6 +87,13 @@ impl Val {
         match self {
             Val::Stack(k) => Some(Place::Frame(*k)),
             Val::Entry(i, k) => Some(Place::Arg(*i, *k)),
+            _ => None,
+        }
+    }
+
+    pub fn single(&self) -> Option<i64> {
+        match self {
+            Val::Consts(s) if s.len() == 1 => s.first().copied(),
             _ => None,
         }
     }
@@ -218,6 +236,17 @@ impl FnSnapshots {
             .values()
             .filter(|body| body.contains(&idx))
             .count()
+    }
+
+    /// The value that every 8-byte store in this function to `place` writes, if they agree.
+    pub fn slot_value(&self, place: Place) -> Option<Val> {
+        let mut values = self
+            .place_stores
+            .values()
+            .filter(|(p, _, size)| *p == place && *size == 8)
+            .map(|(_, v, _)| v);
+        let first = values.next()?;
+        values.all(|v| v == first).then(|| first.clone())
     }
 }
 

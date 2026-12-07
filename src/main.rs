@@ -16,6 +16,7 @@ mod hashchain;
 mod identity;
 mod keys;
 mod loops;
+mod pda;
 mod pqtables;
 mod precompile;
 mod profile;
@@ -300,6 +301,10 @@ fn scan_one(path: &Path) -> Result<()> {
             r.keccak_constants_inline
         );
     }
+    let pda_checks: usize = r.syscalls.values().map(|h| h.off_curve_pda_checks).sum();
+    if pda_checks > 0 {
+        println!("pda off-curve checks: {pda_checks} (not counted as evidence)");
+    }
     for (h, n) in &r.unresolved_static_hashes {
         println!("unresolved static call hash {h:#010x} x{n}");
     }
@@ -429,6 +434,9 @@ fn vulnerable_rows(program_id: &str, r: &elf::ElfReport) -> Vec<VulnerableRow> {
             }) => *ci,
             None => (Class::Unknown, Indication::Ambiguous),
         };
+        if hit.count == 0 && hit.off_curve_pda_checks > 0 {
+            continue;
+        }
         let reachable_calls = hit.count - hit.unreachable_sites;
         rows.push(VulnerableRow {
             evidence: hit
@@ -565,6 +573,7 @@ fn scan_program(
         precompile_ids_unused: String::new(),
         keccak_table: false,
         keccak_constants_inline: 0,
+        pda_off_curve_checks: None,
         unresolved_static_hashes: 0,
         indirect_calls: 0,
         roots_found: false,
@@ -609,6 +618,7 @@ fn scan_program(
         .join(";");
     s.keccak_table = r.pq_tables.iter().any(|t| t.scheme == "keccak-f1600");
     s.keccak_constants_inline = r.keccak_constants_inline;
+    s.pda_off_curve_checks = Some(r.syscalls.values().map(|h| h.off_curve_pda_checks).sum());
     s.unresolved_static_hashes = r.unresolved_static_hashes.len();
     s.indirect_calls = r.indirect_calls;
     s.roots_found = r.roots_found;

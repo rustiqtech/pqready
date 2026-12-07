@@ -72,7 +72,7 @@ pub fn chain_steps(
 /// slice's length. Every slice's length must be known, or a Merkle sibling could not be ruled out.
 fn feeds_back_alone(fs: &FnSnapshots, body: &BTreeSet<usize>, regs: &[Val; 3]) -> bool {
     let [slices, count, output] = regs.clone().map(|v| through_spill(fs, v));
-    let (Some(array), Some(n), Some(out)) = (slices.place(), single(&count), output.place()) else {
+    let (Some(array), Some(n), Some(out)) = (slices.place(), count.single(), output.place()) else {
         return false;
     };
     if !(1..=MAX_SLICES).contains(&n) {
@@ -81,10 +81,15 @@ fn feeds_back_alone(fs: &FnSnapshots, body: &BTreeSet<usize>, regs: &[Val; 3]) -
     let mut lens = Vec::new();
     let mut feedback = Vec::new();
     for i in 0..n {
-        let Some(len) = slot(fs, array.offset(16 * i + 8)).as_ref().and_then(single) else {
+        let Some(len) = array
+            .offset(16 * i + 8)
+            .slot(fs)
+            .as_ref()
+            .and_then(|v| v.single())
+        else {
             return false;
         };
-        let start = slot(fs, array.offset(16 * i)).and_then(|v| v.place());
+        let start = array.offset(16 * i).slot(fs).and_then(|v| v.place());
         let receives = start.is_some_and(|a| {
             a.within(out, HASH_LEN) || out.within(a, len) || copied_into(fs, body, out, a, len)
         });
@@ -115,20 +120,9 @@ fn copied_into(
 /// agree: how a spilled argument is recovered.
 fn through_spill(fs: &FnSnapshots, v: Val) -> Val {
     match v {
-        Val::Loaded(p @ Place::Frame(_)) => slot(fs, p).unwrap_or(Val::Unknown),
+        Val::Loaded(p @ Place::Frame(_)) => p.slot(fs).unwrap_or(Val::Unknown),
         v => v,
     }
-}
-
-/// The value that every 8-byte store in `fs` to `place` writes, if they agree.
-fn slot(fs: &FnSnapshots, place: Place) -> Option<Val> {
-    let mut values = fs
-        .place_stores
-        .values()
-        .filter(|(p, _, size)| *p == place && *size == 8)
-        .map(|(_, v, _)| v);
-    let first = values.next()?;
-    values.all(|v| v == first).then(|| first.clone())
 }
 
 /// Confirmed for chains walked inside another loop, or at two or more places (an outer loop
@@ -138,13 +132,6 @@ pub fn confidence(steps: &[ChainStep]) -> Option<Confidence> {
         [] => None,
         [one] if one.depth < 2 => Some(Confidence::Review),
         _ => Some(Confidence::Confirmed),
-    }
-}
-
-fn single(v: &Val) -> Option<i64> {
-    match v {
-        Val::Consts(s) if s.len() == 1 => s.first().copied(),
-        _ => None,
     }
 }
 
