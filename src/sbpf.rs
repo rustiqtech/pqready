@@ -212,6 +212,11 @@ pub fn is_store(opc: u8) -> bool {
     matches!(opc & CLASS_MASK, CLASS_ST | CLASS_STX)
 }
 
+/// Whether a store writes a register (class STX) rather than an immediate (class ST).
+pub fn stores_register(opc: u8) -> bool {
+    opc & CLASS_MASK == CLASS_STX
+}
+
 /// Intra-procedural successors: calls fall through, exits have none.
 pub fn successors(code: &Code, idx: usize, out: &mut Vec<usize>) {
     out.clear();

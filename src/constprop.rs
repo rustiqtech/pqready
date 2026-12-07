@@ -37,6 +37,8 @@ pub enum Val {
     Entry(u8),
     /// An address in the current function's stack frame: r10 on entry, plus this offset.
     Stack(i64),
+    /// Value read from the stack at this offset.
+    Loaded(i64),
 }
 
 fn consts(c: i64) -> Val {
@@ -95,6 +97,12 @@ fn transfer(i: &Instr, s: &Regs, code: &Code) -> Regs {
             o[d] = add_sets(&s[d], s.get(src).unwrap_or(&Val::Unknown))
         }
         opc if code.is_cond_jump(opc) || sbpf::is_store(opc) => {}
+        opc if writable && model_alu && load_size(opc).is_some() => {
+            o[d] = match offset(&s[src], i64::from(i.off)) {
+                Val::Stack(k) => Val::Loaded(k),
+                _ => Val::Unknown,
+            }
+        }
         _ if writable => o[d] = Val::Unknown,
         _ => {}
     }
@@ -224,7 +232,12 @@ fn record(code: &Code, calls: &HashMap<usize, Call>, idx: usize, s: &Regs, raw: 
         raw.xors.insert(idx, [reg(i.dst), src_operand()]);
     } else if let Some(size) = store_size(i.opc) {
         let addr = offset(&reg(i.dst), i64::from(i.off));
-        raw.stores.insert(idx, (addr, src_operand(), size));
+        let value = if sbpf::stores_register(i.opc) {
+            reg(i.src)
+        } else {
+            consts(i64::from(i.imm))
+        };
+        raw.stores.insert(idx, (addr, value, size));
     } else if load_size(i.opc).is_some() {
         raw.mem_loads
             .insert(idx, offset(&reg(i.src), i64::from(i.off)));
@@ -311,7 +324,7 @@ fn resolve(v: &Val, ev: &EntryVals) -> Option<ConstSet> {
         Val::Consts(s) => Some(s.clone()),
         Val::Entry(i) => ev.get(*i as usize).cloned().flatten(),
         // A stack address is not a constant: it depends on where the frame is.
-        Val::Stack(_) | Val::Unknown => None,
+        Val::Stack(_) | Val::Loaded(_) | Val::Unknown => None,
     }
 }
 
@@ -1077,5 +1090,40 @@ mod tests {
             exit(),
         ];
         assert_eq!(selectors_of(&run(&prog, &[0])), vec![None]);
+    }
+
+    #[test]
+    fn a_value_loaded_from_the_stack_is_stored_as_loaded() {
+        let prog = [
+            instr(0x71, 1, 10, -72, 0), // r1 = *(u8 *)(r10 - 72)
+            instr(0x73, 10, 1, -15, 0), // *(u8 *)(r10 - 15) = r1
+            instr(0x71, 2, 3, 0, 0),    // r2 = *(u8 *)(r3 + 0): r3 is an argument, not the stack
+            instr(0x73, 10, 2, -14, 0), // *(u8 *)(r10 - 14) = r2
+            exit(),
+        ];
+        let mut code = Code::decode(&prog.concat(), 0, 0);
+        code.model_alu = true;
+        let calls = classify_calls(&code, &HashMap::new(), &hash_table());
+        let stores = analyze_function(&code, &calls, 0).raw.stores;
+        assert_eq!(stores[&1], (Val::Stack(-15), Val::Loaded(-72), 1));
+        assert_eq!(stores[&3], (Val::Stack(-14), Val::Unknown, 1));
+    }
+
+    #[test]
+    fn stores_take_register_or_immediate_by_class() {
+        let prog = [
+            mov(1, 7),
+            instr(0x63, 10, 1, -8, 0),  // stxw [r10 - 8], r1
+            instr(0x73, 10, 1, -9, 0),  // stxb [r10 - 9], r1
+            instr(0x6a, 10, 0, -12, 5), // sth  [r10 - 12], 5
+            instr(0x7a, 10, 0, -24, 6), // stdw [r10 - 24], 6
+            exit(),
+        ];
+        let mut code = Code::decode(&prog.concat(), 0, 0);
+        code.model_alu = true;
+        let calls = classify_calls(&code, &HashMap::new(), &hash_table());
+        let stores = analyze_function(&code, &calls, 0).raw.stores;
+        let values: Vec<Val> = (1..=4).map(|i| stores[&i].1.clone()).collect();
+        assert_eq!(values, [consts(7), consts(7), consts(5), consts(6)]);
     }
 }
