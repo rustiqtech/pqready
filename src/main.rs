@@ -12,6 +12,7 @@ mod constprop;
 mod elf;
 mod fetch;
 mod forwarding;
+mod hashchain;
 mod identity;
 mod keys;
 mod loops;
@@ -27,7 +28,7 @@ use clap::{Parser, Subcommand};
 use pqready_schema::{Class, Confidence, PqKind, PqRow, SummaryRow, VulnerableKind, VulnerableRow};
 use precompile::RefName;
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
     fs,
@@ -249,6 +250,15 @@ fn scan_one(path: &Path) -> Result<()> {
                 q.windows_matched.unwrap_or_default(),
                 q.windows_tried.unwrap_or_default(),
                 q.code_refs.unwrap_or_default()
+            ),
+            PqKind::HashChain => println!(
+                "pq {:<8} {:<13} confidence={:<9} form={} at {} count={}",
+                q.kind,
+                q.scheme,
+                q.confidence,
+                q.form.unwrap_or_default(),
+                q.address.unwrap_or_default(),
+                q.count.unwrap_or_default()
             ),
             _ => println!(
                 "pq {:<8} {:<13} confidence={:<9} matched={} count={}",
@@ -514,7 +524,16 @@ fn pq_rows(program_id: &str, r: &elf::ElfReport) -> Vec<PqRow> {
         count: Some(w.count),
         ..base(PqKind::Constant, w.name, Confidence::Weak)
     });
-    tables.chain(constants).collect()
+    let chains = hashchain::confidence(&r.chain_steps).map(|confidence| {
+        let hashes: BTreeSet<&str> = r.chain_steps.iter().map(|s| s.syscall.as_str()).collect();
+        PqRow {
+            form: Some(hashes.into_iter().collect::<Vec<_>>().join(";")),
+            address: r.chain_steps.first().map(|s| format!("{:#x}", s.address)),
+            count: Some(r.chain_steps.len()),
+            ..base(PqKind::HashChain, "winternitz", confidence)
+        }
+    });
+    tables.chain(constants).chain(chains).collect()
 }
 
 /// Scan one program's ELF. Never fails: read and parse errors are recorded in the summary row so

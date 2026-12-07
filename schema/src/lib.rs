@@ -107,6 +107,8 @@ pub enum PqKind {
     Table,
     /// A scheme's constant, found only as an instruction operand.
     Constant,
+    /// hash calls that feed their own output back: walking hash chains.
+    HashChain,
 }
 
 impl PqKind {
@@ -114,6 +116,7 @@ impl PqKind {
         match self {
             PqKind::Table => "table",
             PqKind::Constant => "constant",
+            PqKind::HashChain => "hash_chain",
         }
     }
 }
@@ -255,7 +258,7 @@ mod tests {
             VulnerableKind::PrecompileRef,
             VulnerableKind::InlinePieces,
         ]);
-        round_trip(&[PqKind::Table, PqKind::Constant]);
+        round_trip(&[PqKind::Table, PqKind::Constant, PqKind::HashChain]);
     }
 
     #[test]

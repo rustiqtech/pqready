@@ -30,7 +30,7 @@ use crate::precompile::{self, IdFacts, IdVerdict, LocatedId, RefBytes, RefName, 
 use crate::regions::DataRegion;
 use crate::sbpf::{Code, OP_LDDW, RelocCall, classify_calls, has_jmp32, models_alu};
 use crate::syscalls::{Syscall, by_name};
-use crate::{constprop, forwarding, pqtables, regions};
+use crate::{constprop, forwarding, hashchain, pqtables, regions};
 use anyhow::{Context, Result, bail};
 use goblin::container::{Container, Ctx};
 use goblin::elf::{Elf, dynamic, header, program_header, reloc::RelocSection, section_header, sym};
@@ -104,6 +104,8 @@ pub struct ElfReport {
     pub sysvar_compared: bool,
     /// One entry per ID that the verdicts filter dropped but whose pieces were seen.
     pub inline_pieces: Vec<(RefName, Vec<i64>)>,
+    /// Hash calls walking hash chains (see `hashchain`).
+    pub chain_steps: Vec<hashchain::ChainStep>,
 }
 
 struct Range {
@@ -361,15 +363,22 @@ pub fn scan_elf(
         report.roots_found |= roots_found;
 
         let res = constprop::analyze_range(code, &calls, &roots);
-        let wrappers = forwarding::wrappers(&res.snapshots, &calls, &forwarding::MEMCMP);
+        let memcmp_wrappers = forwarding::wrappers(&res.snapshots, &calls, &forwarding::MEMCMP);
         for (id, f) in report.located_ids.iter().zip(facts.iter_mut()) {
             f.merge(&precompile::region_facts(
                 id,
                 &res.snapshots,
                 &calls,
-                &wrappers,
+                &memcmp_wrappers,
             ));
         }
+        let hash_wrappers = forwarding::wrappers(&res.snapshots, &calls, &forwarding::HASH);
+        report.chain_steps.extend(hashchain::chain_steps(
+            code,
+            &res.snapshots,
+            &calls,
+            &hash_wrappers,
+        ));
 
         #[cfg(test)]
         report.snapshots.push(res.snapshots.clone());
@@ -918,6 +927,25 @@ mod tests {
             })
             .collect();
         assert_eq!(depths, [[2].into(), [1].into()]);
+    }
+
+    #[test]
+    fn chain_walk_is_a_chain_step_and_merkle_proofs_are_not() {
+        // tests/fixtures/chain.c: one hash call walking chains in wots_recover, at depth 2; the
+        // eight hash calls of merkle_batch's unrolled proofs each take a sibling.
+        let mut bytes = include_bytes!("../tests/fixtures/chain.o").to_vec();
+        bytes[0x30..0x34].copy_from_slice(&3u32.to_le_bytes()); // e_flags
+        let r = scan_elf(&bytes, &hash_table(), &[]).unwrap();
+        let found: Vec<(&str, usize)> = r
+            .chain_steps
+            .iter()
+            .map(|s| (s.syscall.as_str(), s.depth))
+            .collect();
+        assert_eq!(found, [("sol_keccak256", 2)]);
+        assert_eq!(
+            hashchain::confidence(&r.chain_steps),
+            Some(pqready_schema::Confidence::Confirmed)
+        );
     }
 
     fn curve_site(bytes: &[u8]) -> (usize, usize, BTreeSet<i64>) {
