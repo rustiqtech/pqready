@@ -18,7 +18,10 @@
 //! - A selector is reported as known only if every path that reaches the
 //!   syscall yields a constant; otherwise the site counts as unknown.
 
-use crate::sbpf::{self, Call, Code, Instr};
+use crate::{
+    loops,
+    sbpf::{self, Call, Code, Instr},
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Larger constant sets collapse to unknown.
@@ -57,7 +60,8 @@ fn join(a: &Val, b: &Val) -> Val {
 
 type Regs = Vec<Val>; // r0..=r10
 
-fn transfer(i: &Instr, s: &Regs, model_alu: bool) -> Regs {
+fn transfer(i: &Instr, s: &Regs, code: &Code) -> Regs {
+    let model_alu = code.model_alu;
     let mut o = s.clone();
     let d = i.dst as usize;
     let src = i.src as usize;
@@ -90,7 +94,7 @@ fn transfer(i: &Instr, s: &Regs, model_alu: bool) -> Regs {
         sbpf::OP_ADD64_REG if writable && model_alu => {
             o[d] = add_sets(&s[d], s.get(src).unwrap_or(&Val::Unknown))
         }
-        opc if sbpf::is_cond_jump(opc) || sbpf::is_store(opc) => {}
+        opc if code.is_cond_jump(opc) || sbpf::is_store(opc) => {}
         _ if writable => o[d] = Val::Unknown,
         _ => {}
     }
@@ -99,6 +103,8 @@ fn transfer(i: &Instr, s: &Regs, model_alu: bool) -> Regs {
 
 pub struct FnInfo {
     pub reached: BTreeSet<usize>,
+    /// Natural loops: header and body.
+    pub loops: BTreeMap<usize, BTreeSet<usize>>,
     /// (call instruction, callee entry, r1..=r5 at the call)
     pub call_args: Vec<(usize, usize, Vec<Val>)>,
     /// (syscall instruction, r1 at the call)
@@ -144,6 +150,18 @@ pub struct FnSnapshots {
     pub raw_calls: BTreeMap<usize, [Val; 3]>,
     /// Stores to this function's stack frame: frame offset, stored value, size in bytes.
     pub stack_stores: BTreeMap<usize, (i64, Val, u8)>,
+    /// Natural loops: header and body.
+    pub loops: BTreeMap<usize, BTreeSet<usize>>,
+}
+
+impl FnSnapshots {
+    /// How many loops contain instruction `idx`: its loop nesting depth.
+    pub fn loops_around(&self, idx: usize) -> usize {
+        self.loops
+            .values()
+            .filter(|body| body.contains(&idx))
+            .count()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,6 +216,8 @@ fn record(code: &Code, calls: &HashMap<usize, Call>, idx: usize, s: &Regs, raw: 
         raw.lddws.insert(idx, i.imm64);
     } else if sbpf::is_cond_jump(i.opc) {
         raw.jumps.insert(idx, [reg(i.dst), src_operand()]);
+    } else if code.is_cond_jump(i.opc) {
+        // 32-bit compares: not recorded, as the rules compare 64-bit values.
     } else if !code.model_alu {
         // Store and xor encodings differ in V2; record nothing rather than guess.
     } else if matches!(i.opc, OP_XOR64_IMM | OP_XOR64_REG) {
@@ -221,7 +241,7 @@ pub fn analyze_function(code: &Code, calls: &HashMap<usize, Call>, entry: usize)
     let mut work = vec![entry];
     let mut succ = Vec::new();
     while let Some(idx) = work.pop() {
-        let out = transfer(&code.instrs[idx], &state[&idx], code.model_alu);
+        let out = transfer(&code.instrs[idx], &state[&idx], code);
         sbpf::successors(code, idx, &mut succ);
         for &n in &succ {
             match state.get_mut(&n) {
@@ -241,6 +261,7 @@ pub fn analyze_function(code: &Code, calls: &HashMap<usize, Call>, entry: usize)
     }
     let mut info = FnInfo {
         reached: BTreeSet::new(),
+        loops: BTreeMap::new(),
         call_args: Vec::new(),
         syscall_r1: HashMap::new(),
         raw: Default::default(),
@@ -256,6 +277,7 @@ pub fn analyze_function(code: &Code, calls: &HashMap<usize, Call>, entry: usize)
             _ => {}
         }
     }
+    info.loops = loops::natural_loops(code, entry, &info.reached);
     info
 }
 
@@ -417,6 +439,7 @@ pub fn analyze_range(
                     _ => None,
                 })
                 .collect(),
+            loops: fns[f].loops.clone(),
         };
         out.snapshots.insert(*f, snap);
     }
@@ -733,6 +756,35 @@ mod tests {
         for v in [2, 5, 0x20] {
             assert!(!sbpf::models_alu(v), "e_flags {v}");
         }
+    }
+
+    #[test]
+    fn sbpf_versions_with_32_bit_jumps() {
+        let with: Vec<u32> = (0..6).filter(|&v| sbpf::has_jmp32(v)).collect();
+        assert_eq!(with, [3, 4]);
+    }
+
+    /// r1 at the call in a program that reaches it only through a 32-bit jump.
+    fn r1_behind_jmp32(jmp32: bool) -> Option<Val> {
+        let prog = [
+            mov(1, 7),
+            instr(0x56, 1, 0, 1, 0), // if w1 != 0 goto 3
+            exit(),
+            syscall(CURVE),
+            exit(),
+        ];
+        let mut code = Code::decode(&prog.concat(), 0, 0);
+        code.model_alu = true;
+        code.jmp32 = jmp32;
+        let calls = classify_calls(&code, &HashMap::new(), &hash_table());
+        let info = analyze_function(&code, &calls, 0);
+        info.raw.calls.get(&3).map(|regs| regs[0].clone())
+    }
+
+    #[test]
+    fn jumps_32_bit_are_followed_where_the_version_has_them() {
+        assert_eq!(r1_behind_jmp32(true), Some(consts(7)));
+        assert_eq!(r1_behind_jmp32(false), None);
     }
 
     const MEMCMP: &str = "sol_memcmp_";

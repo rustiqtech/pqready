@@ -30,6 +30,7 @@ const CLASS_MASK: u8 = 0x07;
 const CLASS_ST: u8 = 0x02;
 const CLASS_STX: u8 = 0x03;
 const CLASS_JMP: u8 = 0x05;
+const CLASS_JMP32: u8 = 0x06;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Instr {
@@ -55,9 +56,16 @@ pub struct Code {
     /// Model 64-bit add/sub (see `models_alu`). False until the caller, which knows the SBPF
     /// version, sets it: unknown versions stay conservative.
     pub model_alu: bool,
+    /// Follow 32-bit conditional jumps (see `has_jmp32`). False until the caller sets it.
+    pub jmp32: bool,
 }
 
 impl Code {
+    /// Whether `opc` is a conditional jump, 64-bit or, where this version has them, 32-bit.
+    pub fn is_cond_jump(&self, opc: u8) -> bool {
+        is_cond_jump(opc) || (self.jmp32 && is_cond_jump32(opc))
+    }
+
     pub fn decode(text: &[u8], file_base: usize, vaddr_base: u64) -> Self {
         let n = text.len() / 8;
         let mut instrs = Vec::with_capacity(n);
@@ -92,6 +100,7 @@ impl Code {
             instrs,
             by_slot,
             model_alu: false,
+            jmp32: false,
         }
     }
 
@@ -193,6 +202,12 @@ pub fn is_cond_jump(opc: u8) -> bool {
         && !matches!(opc, OP_JA | OP_CALL | OP_CALLX | OP_EXIT | OP_RETURN)
 }
 
+/// A conditional jump comparing the low 32 bits of its operands. The class has no unconditional
+/// jump, call or exit in SBPF (sbpf `ebpf.rs`: `JEQ32_IMM` to `JSLE32_REG`).
+fn is_cond_jump32(opc: u8) -> bool {
+    opc & CLASS_MASK == CLASS_JMP32 && !matches!(opc & 0xf0, 0x00 | 0x80 | 0x90)
+}
+
 pub fn is_store(opc: u8) -> bool {
     matches!(opc & CLASS_MASK, CLASS_ST | CLASS_STX)
 }
@@ -206,7 +221,7 @@ pub fn successors(code: &Code, idx: usize, out: &mut Vec<usize>) {
     match i.opc {
         OP_EXIT | OP_RETURN => {}
         OP_JA => out.extend(target()),
-        o if is_cond_jump(o) => {
+        o if code.is_cond_jump(o) => {
             out.extend(target());
             out.extend(fall());
         }
@@ -220,4 +235,11 @@ pub fn successors(code: &Code, idx: usize, out: &mut Vec<usize>) {
 /// (SBPFVersion features) and `elf.rs` (`e_flags` mapping).
 pub fn models_alu(e_flags: u32) -> bool {
     matches!(e_flags, 0 | 1 | 3 | 4)
+}
+
+/// Whether this SBPF version (from `e_flags`) has 32-bit conditional jumps: V3 and V4
+/// (SIMD-0377). V2 uses the same instruction class for memory instructions. Source: sbpf
+/// `program.rs`, `enable_jmp32`.
+pub fn has_jmp32(e_flags: u32) -> bool {
+    matches!(e_flags, 3 | 4)
 }

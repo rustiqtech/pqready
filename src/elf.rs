@@ -4,7 +4,7 @@
 //! Syscall call sites come in two encodings, both handled whatever SBPF version the ELF declares:
 //!
 //! - legacy: the call's immediate is a placeholder and a relocation (R_BPF_64_32) names an
-//! undefined symbol such as `sol_secp256k1_recover`;
+//!   undefined symbol such as `sol_secp256k1_recover`;
 //!
 //! - static syscalls: `call` with src = 0 and imm = murmur3_32(name).
 //!
@@ -28,7 +28,7 @@
 use crate::constprop::FnSnapshots;
 use crate::precompile::{self, IdFacts, IdVerdict, LocatedId, RefBytes, RefName, Rule};
 use crate::regions::DataRegion;
-use crate::sbpf::{Code, OP_LDDW, RelocCall, classify_calls, models_alu};
+use crate::sbpf::{Code, OP_LDDW, RelocCall, classify_calls, has_jmp32, models_alu};
 use crate::syscalls::{Syscall, by_name};
 use crate::{constprop, forwarding, pqtables, regions};
 use anyhow::{Context, Result, bail};
@@ -304,6 +304,7 @@ pub fn scan_elf(
                 r.vaddr_start,
             );
             code.model_alu = models_alu(elf.header.e_flags);
+            code.jmp32 = has_jmp32(elf.header.e_flags);
             let base = code.file_base;
             for i in code
                 .instrs
@@ -893,6 +894,30 @@ mod tests {
     #[test]
     fn no_relocated_lddw_gives_empty_map() {
         assert!(values(include_bytes!("../tests/fixtures/mapped.so")).is_empty());
+    }
+
+    #[test]
+    fn hash_calls_in_nested_and_unrolled_loops() {
+        // tests/fixtures/chain.c, built with
+        // `clang --target=bpf -mcpu=v3 -O2 -fPIC -fno-builtin -c`
+        // and marked as SBPF V3 so that its 32-bit jumps are followed.
+        // wots_recover walks chains inside a loop over chains; merkle_batch's 8-level proof
+        // loop is unrolled inside the loop over proofs. Depths per function, in code order.
+        let mut bytes = include_bytes!("../tests/fixtures/chain.o").to_vec();
+        bytes[0x30..0x34].copy_from_slice(&3u32.to_le_bytes()); // e_flags
+        let r = scan_elf(&bytes, &hash_table(), &[]).unwrap();
+        let depths: Vec<BTreeSet<usize>> = r
+            .snapshots
+            .iter()
+            .flat_map(|m| m.values())
+            .map(|fs| {
+                fs.raw_calls
+                    .keys()
+                    .map(|&site| fs.loops_around(site))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(depths, [[2].into(), [1].into()]);
     }
 
     fn curve_site(bytes: &[u8]) -> (usize, usize, BTreeSet<i64>) {

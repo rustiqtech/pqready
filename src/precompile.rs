@@ -231,7 +231,7 @@ pub fn region_facts(
         _ => false,
     };
     let is_compared = |regs: &[Option<ConstSet>; 3]| {
-        (regs[..2].iter().any(|r| holds_address(&r))) && regs[2].as_ref() == Some(&length_32)
+        (regs[..2].iter().any(holds_address)) && regs[2].as_ref() == Some(&length_32)
     };
 
     let step = |mut facts: IdFacts, fs: &FnSnapshots| {

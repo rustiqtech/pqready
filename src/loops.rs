@@ -1,0 +1,224 @@
+//! Loops in a function's control flow: natural loops, found from dominators.
+
+use crate::sbpf::{self, Code};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+/// The natural loops of the function at `entry`, among its `reached` instructions: each loop's
+/// header and body. Backward edges to one header form one loop. A cycle that can be entered at
+/// more than one point (irreducible control flow) has no header and is not a loop here.
+pub fn natural_loops(
+    code: &Code,
+    entry: usize,
+    reached: &BTreeSet<usize>,
+) -> BTreeMap<usize, BTreeSet<usize>> {
+    let mut succs: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut out = Vec::new();
+    for &i in reached {
+        sbpf::successors(code, i, &mut out);
+        succs.insert(
+            i,
+            out.iter()
+                .copied()
+                .filter(|n| reached.contains(n))
+                .collect(),
+        );
+    }
+    let order = reverse_postorder(entry, &succs);
+    let mut preds: HashMap<usize, Vec<usize>> = HashMap::new();
+    for &i in &order {
+        for &n in &succs[&i] {
+            preds.entry(n).or_default().push(i);
+        }
+    }
+    let idom = immediate_dominators(&order, &preds);
+    let dominates = |h: usize, mut n: usize| loop {
+        if n == h {
+            return true;
+        }
+        match idom.get(&n) {
+            Some(&up) if up != n => n = up,
+            _ => return false,
+        }
+    };
+
+    let mut loops: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for &n in &order {
+        for &h in succs[&n].iter().filter(|&&h| dominates(h, n)) {
+            // The body: the header, and everything that reaches the backward edge without
+            // passing through the header.
+            let body = loops.entry(h).or_insert_with(|| BTreeSet::from([h]));
+            let mut work = vec![n];
+            while let Some(m) = work.pop() {
+                if body.insert(m) {
+                    work.extend(preds.get(&m).into_iter().flatten().copied());
+                }
+            }
+        }
+    }
+    loops
+}
+
+/// Instructions reachable from `entry`, each after all its predecessors except along backward
+/// edges.
+fn reverse_postorder(entry: usize, succs: &HashMap<usize, Vec<usize>>) -> Vec<usize> {
+    let mut post = Vec::new();
+    let mut seen = HashSet::from([entry]);
+    let mut stack = vec![(entry, 0usize)];
+    while let Some(&(n, i)) = stack.last() {
+        match succs.get(&n).and_then(|s| s.get(i)) {
+            Some(&m) => {
+                if let Some(top) = stack.last_mut() {
+                    top.1 += 1;
+                }
+                if seen.insert(m) {
+                    stack.push((m, 0));
+                }
+            }
+            None => {
+                post.push(n);
+                stack.pop();
+            }
+        }
+    }
+    post.reverse();
+    post
+}
+
+/// Each instruction's immediate dominator, the entry being its own: Cooper, Harvey and Kennedy,
+/// "A Simple, Fast Dominance Algorithm" (2001).
+fn immediate_dominators(
+    order: &[usize],
+    preds: &HashMap<usize, Vec<usize>>,
+) -> HashMap<usize, usize> {
+    let rank: HashMap<usize, usize> = order.iter().enumerate().map(|(r, &n)| (n, r)).collect();
+    let mut idom: HashMap<usize, usize> = HashMap::from([(order[0], order[0])]);
+    let intersect = |idom: &HashMap<usize, usize>, mut a: usize, mut b: usize| {
+        while a != b {
+            while rank[&a] > rank[&b] {
+                a = idom[&a];
+            }
+            while rank[&b] > rank[&a] {
+                b = idom[&b];
+            }
+        }
+        a
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &n in &order[1..] {
+            let mut done = preds
+                .get(&n)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|p| idom.contains_key(p));
+            let Some(first) = done.next() else { continue };
+            let new = done.fold(first, |d, p| intersect(&idom, p, d));
+            if idom.get(&n) != Some(&new) {
+                idom.insert(n, new);
+                changed = true;
+            }
+        }
+    }
+    idom
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn instr(opc: u8, dst: u8, off: i16, imm: i32) -> [u8; 8] {
+        let mut b = [0u8; 8];
+        b[0] = opc;
+        b[1] = dst & 0x0f;
+        b[2..4].copy_from_slice(&off.to_le_bytes());
+        b[4..8].copy_from_slice(&imm.to_le_bytes());
+        b
+    }
+
+    const JEQ: u8 = 0x15;
+    const JNE: u8 = 0x55;
+
+    fn loops_of(prog: &[[u8; 8]]) -> BTreeMap<usize, BTreeSet<usize>> {
+        let code = Code::decode(&prog.concat(), 0, 0);
+        let all: BTreeSet<usize> = (0..code.instrs.len()).collect();
+        natural_loops(&code, 0, &all)
+    }
+
+    fn body(idxs: &[usize]) -> BTreeSet<usize> {
+        idxs.iter().copied().collect()
+    }
+
+    #[test]
+    fn nested_loops() {
+        let loops = loops_of(&[
+            instr(sbpf::OP_MOV64_IMM, 1, 0, 0), // 0
+            instr(sbpf::OP_MOV64_IMM, 2, 0, 0), // 1: outer loop
+            instr(sbpf::OP_ADD64_IMM, 2, 0, 1), // 2: inner loop
+            instr(JNE, 2, -2, 8),               // 3: if r2 != 8 goto 2
+            instr(sbpf::OP_ADD64_IMM, 1, 0, 1), // 4
+            instr(JNE, 1, -5, 4),               // 5: if r1 != 4 goto 1
+            instr(sbpf::OP_EXIT, 0, 0, 0),      // 6
+        ]);
+        assert_eq!(
+            loops,
+            [(1, body(&[1, 2, 3, 4, 5])), (2, body(&[2, 3]))].into()
+        );
+    }
+
+    #[test]
+    fn backward_edges_to_one_header_are_one_loop() {
+        let loops = loops_of(&[
+            instr(sbpf::OP_MOV64_IMM, 1, 0, 0), // 0
+            instr(sbpf::OP_ADD64_IMM, 1, 0, 1), // 1: loop
+            instr(JEQ, 1, -2, 2),               // 2: if r1 == 2 goto 1 (`continue`)
+            instr(JNE, 1, -3, 4),               // 3: if r1 != 4 goto 1
+            instr(sbpf::OP_EXIT, 0, 0, 0),      // 4
+        ]);
+        assert_eq!(loops, [(1, body(&[1, 2, 3]))].into());
+    }
+
+    /// The layout clang gave tests/fixtures/chain.c: the inner loop sits after the outer loop's
+    /// backward jump, and leaves through a backward jump into the middle of the outer loop.
+    #[test]
+    fn inner_loop_placed_after_the_outer_one() {
+        let loops = loops_of(&[
+            instr(sbpf::OP_MOV64_IMM, 1, 0, 0), // 0
+            instr(sbpf::OP_ADD64_IMM, 1, 0, 1), // 1: outer loop
+            instr(JNE, 1, 4, 3),                // 2: if r1 != 3 goto 7
+            instr(sbpf::OP_MOV64_IMM, 2, 0, 0), // 3
+            instr(JNE, 1, -4, 8),               // 4: if r1 != 8 goto 1
+            instr(sbpf::OP_EXIT, 0, 0, 0),      // 5
+            instr(sbpf::OP_EXIT, 0, 0, 0),      // 6: never reached
+            instr(sbpf::OP_ADD64_IMM, 2, 0, 1), // 7: inner loop
+            instr(JNE, 2, -2, 5),               // 8: if r2 != 5 goto 7
+            instr(sbpf::OP_JA, 0, -7, 0),       // 9: goto 3, back into the outer loop: no loop
+        ]);
+        assert_eq!(
+            loops,
+            [(1, body(&[1, 2, 3, 4, 7, 8, 9])), (7, body(&[7, 8]))].into()
+        );
+    }
+
+    #[test]
+    fn a_cycle_with_two_entries_is_not_a_loop() {
+        let loops = loops_of(&[
+            instr(JEQ, 1, 1, 0),                // 0: if r1 == 0 goto 2
+            instr(sbpf::OP_ADD64_IMM, 2, 0, 1), // 1: cycle entered here...
+            instr(sbpf::OP_ADD64_IMM, 2, 0, 2), // 2: ...or here
+            instr(JNE, 2, -3, 9),               // 3: if r2 != 9 goto 1
+            instr(sbpf::OP_EXIT, 0, 0, 0),      // 4
+        ]);
+        assert!(loops.is_empty());
+    }
+
+    #[test]
+    fn a_jump_to_itself_is_a_loop() {
+        let loops = loops_of(&[
+            instr(JNE, 1, -1, 0),          // 0: if r1 != 0 goto 0
+            instr(sbpf::OP_EXIT, 0, 0, 0), // 1
+        ]);
+        assert_eq!(loops, [(0, body(&[0]))].into());
+    }
+}

@@ -14,6 +14,7 @@ mod fetch;
 mod forwarding;
 mod identity;
 mod keys;
+mod loops;
 mod pqtables;
 mod precompile;
 mod profile;
@@ -326,7 +327,7 @@ fn scan_all(raw: &Path, out: &Path) -> Result<()> {
         .map(|p| {
             let r = scan_program(p, raw, &table, &refs);
             let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-            if n % step == 0 || n == total {
+            if n.is_multiple_of(step) || n == total {
                 eprintln!("scanned {n}/{total}");
             }
             r
@@ -430,7 +431,7 @@ fn vulnerable_rows(program_id: &str, r: &elf::ElfReport) -> Vec<VulnerableRow> {
             unknown_selector_sites: hit.unknown_selector_sites,
             unreachable_sites: hit.unreachable_sites,
             ..vulnerable_row(
-                &program_id,
+                program_id,
                 VulnerableKind::Syscall,
                 name,
                 class,
@@ -452,7 +453,7 @@ fn vulnerable_rows(program_id: &str, r: &elf::ElfReport) -> Vec<VulnerableRow> {
             count: v.sites,
             unknown_argument_sites: v.unknown_argument_sites,
             ..vulnerable_row(
-                &program_id,
+                program_id,
                 VulnerableKind::PrecompileRef,
                 v.name.as_str(),
                 Class::QuantumVulnerable,
@@ -467,7 +468,7 @@ fn vulnerable_rows(program_id: &str, r: &elf::ElfReport) -> Vec<VulnerableRow> {
             count: pieces.len(),
             matched: hex_list(pieces),
             ..vulnerable_row(
-                &program_id,
+                program_id,
                 VulnerableKind::InlinePieces,
                 name.as_str(),
                 Class::QuantumVulnerable,
