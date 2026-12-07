@@ -57,6 +57,10 @@ enum Cmd {
         /// Metadata only (upgradeability, authorities); no ELF download.
         #[arg(long)]
         skip_elfs: bool,
+        /// A previous fetch output: unchanged ELFs are linked from it instead of being stored as
+        /// duplicates.
+        #[arg(long)]
+        previous: Option<PathBuf>,
     },
     /// Scan downloaded ELFs and write dependency tables.
     Scan {
@@ -116,11 +120,13 @@ fn main() -> Result<()> {
             out,
             batch,
             skip_elfs,
+            previous,
         } => fetch::run(&fetch::FetchOpts {
             rpc,
             out,
             batch,
             skip_elfs,
+            previous,
         }),
         Cmd::Scan { raw, out } => scan_all(&raw, &out),
         Cmd::ScanOne { path } => scan_one(&path),

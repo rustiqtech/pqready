@@ -57,6 +57,33 @@ pub struct FetchOpts {
     pub out: PathBuf,
     pub batch: usize,
     pub skip_elfs: bool,
+    pub previous: Option<PathBuf>,
+}
+
+struct Previous {
+    dir: PathBuf,
+    rows: HashMap<String, ProgramRow>,
+}
+
+impl Previous {
+    /// The previous run's ELF for this program, if it has this hash and is still on disk.
+    fn same_elf(&self, program_id: &str, sha: &str) -> Option<PathBuf> {
+        let prev = self.rows.get(program_id)?;
+        let path = elf_path(&self.dir, program_id);
+        (prev.elf_sha256 == sha && path.exists()).then_some(path)
+    }
+
+    fn load(dir: &Path) -> Result<Self> {
+        let mut r = csv::Reader::from_path(dir.join("programs.csv"))?;
+        let rows = r
+            .deserialize::<ProgramRow>()
+            .map(|row| row.map(|p| (p.program_id.clone(), p)))
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            rows,
+        })
+    }
 }
 
 struct Rpc {
@@ -231,17 +258,28 @@ fn elf_path(out: &Path, program_id: &str) -> PathBuf {
     out.join("elf").join(format!("{program_id}.so"))
 }
 
-/// Write the ELF unless already present (makes reruns resumable).
-fn store_elf(out: &Path, program_id: &str, elf: &[u8]) -> Result<(usize, String)> {
+/// Write the ELF, or hard-link the previous run's copy if it has the same hash.
+fn store_elf(
+    out: &Path,
+    previous: Option<&Previous>,
+    program_id: &str,
+    elf: &[u8],
+) -> Result<(usize, String)> {
     let p = elf_path(out, program_id);
+    let sha = sha256_hex(elf);
     if !p.exists() {
-        fs::write(&p, elf).with_context(|| format!("write {}", p.display()))?;
+        match previous.and_then(|pr| pr.same_elf(program_id, &sha)) {
+            Some(prev_path) => fs::hard_link(&prev_path, &p),
+            None => fs::write(&p, elf),
+        }
+        .with_context(|| format!("store {}", p.display()))?;
     }
-    Ok((elf.len(), sha256_hex(elf)))
+    Ok((elf.len(), sha))
 }
 
 pub fn run(opts: &FetchOpts) -> Result<()> {
     fs::create_dir_all(opts.out.join("elf"))?;
+    let previous = opts.previous.as_deref().map(Previous::load).transpose()?;
     let mut rpc = Rpc::new(&opts.rpc)?;
     let slot = rpc
         .call("getSlot", json!([{"commitment": "finalized"}]))?
@@ -331,6 +369,7 @@ pub fn run(opts: &FetchOpts) -> Result<()> {
                     Some(d) if d.len() > PROGRAMDATA_HEADER_LEN => {
                         let (len, sha) = store_elf(
                             &opts.out,
+                            previous.as_ref(),
                             &rows[i].program_id,
                             &d[PROGRAMDATA_HEADER_LEN..],
                         )?;
@@ -364,7 +403,7 @@ pub fn run(opts: &FetchOpts) -> Result<()> {
             let (elf_len, elf_sha256) = if opts.skip_elfs {
                 (Some(data.len()), sha256_hex(&data))
             } else {
-                let (l, s) = store_elf(&opts.out, &program_id, &data)?;
+                let (l, s) = store_elf(&opts.out, previous.as_ref(), &program_id, &data)?;
                 (Some(l), s)
             };
             rows.push(ProgramRow {
@@ -403,7 +442,7 @@ pub fn run(opts: &FetchOpts) -> Result<()> {
         let (elf_len, elf_sha256) = if opts.skip_elfs || elf.is_empty() {
             (Some(elf.len()), sha256_hex(elf))
         } else {
-            let (l, s) = store_elf(&opts.out, &program_id, elf)?;
+            let (l, s) = store_elf(&opts.out, previous.as_ref(), &program_id, elf)?;
             (Some(l), s)
         };
         rows.push(ProgramRow {
