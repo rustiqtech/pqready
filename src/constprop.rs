@@ -56,17 +56,6 @@ impl Place {
             _ => false,
         }
     }
-
-    /// The value that every 8-byte store in `fs` to `place` writes, if they agree.
-    pub fn slot(self, fs: &FnSnapshots) -> Option<Val> {
-        let mut values = fs
-            .place_stores
-            .values()
-            .filter(|(p, _, size)| *p == self && *size == 8)
-            .map(|(_, v, _)| v);
-        let first = values.next()?;
-        values.all(|v| v == first).then(|| first.clone())
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

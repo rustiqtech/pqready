@@ -81,15 +81,14 @@ fn feeds_back_alone(fs: &FnSnapshots, body: &BTreeSet<usize>, regs: &[Val; 3]) -
     let mut lens = Vec::new();
     let mut feedback = Vec::new();
     for i in 0..n {
-        let Some(len) = array
-            .offset(16 * i + 8)
-            .slot(fs)
+        let Some(len) = fs
+            .slot_value(array.offset(16 * i + 8))
             .as_ref()
             .and_then(|v| v.single())
         else {
             return false;
         };
-        let start = array.offset(16 * i).slot(fs).and_then(|v| v.place());
+        let start = fs.slot_value(array.offset(16 * i)).and_then(|v| v.place());
         let receives = start.is_some_and(|a| {
             a.within(out, HASH_LEN) || out.within(a, len) || copied_into(fs, body, out, a, len)
         });
@@ -120,7 +119,7 @@ fn copied_into(
 /// agree: how a spilled argument is recovered.
 fn through_spill(fs: &FnSnapshots, v: Val) -> Val {
     match v {
-        Val::Loaded(p @ Place::Frame(_)) => p.slot(fs).unwrap_or(Val::Unknown),
+        Val::Loaded(p @ Place::Frame(_)) => fs.slot_value(p).unwrap_or(Val::Unknown),
         v => v,
     }
 }
