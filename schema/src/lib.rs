@@ -3,7 +3,9 @@
 use serde::{Deserialize, Serialize, Serializer};
 use std::fmt;
 
-/// Raised when existing CSV schemata change. Remains the same when new schemata are added.
+/// Raised when files written under the previous version no longer deserialize into these
+/// types. Additions that old files still satisfy (new files, enum values, Option columns) leave it
+/// unchanged.
 pub const SCHEMA_VERSION: u32 = 1;
 
 /// What a piece of evidence is about.

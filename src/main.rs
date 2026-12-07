@@ -11,6 +11,7 @@ mod address;
 mod constprop;
 mod elf;
 mod fetch;
+mod forwarding;
 mod identity;
 mod keys;
 mod pqtables;

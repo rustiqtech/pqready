@@ -32,6 +32,8 @@ pub enum Val {
     Consts(ConstSet),
     /// Value of register r_i on entry to the current function.
     Entry(u8),
+    /// An address in the current function's stack frame: r10 on entry, plus this offset.
+    Stack(i64),
 }
 
 fn consts(c: i64) -> Val {
@@ -77,12 +79,14 @@ fn transfer(i: &Instr, s: &Regs, model_alu: bool) -> Regs {
         sbpf::OP_EXIT | sbpf::OP_RETURN | sbpf::OP_JA => {}
         // 64-bit add/sub; the 32-bit immediate is sign-extended (sbpf interpreter: `i.imm as
         // u64` with a sign-extended imm).
-        sbpf::OP_ADD64_IMM if writable && model_alu => {
-            o[d] = map_consts(&s[d], |c| c.wrapping_add(i64::from(i.imm)))
+        // r10 too: with dynamic stack frames (SBPF V1 and V2 only, SIMD-0166), a function moves its own
+        // frame pointer. Source: sbpf `program.rs`, `manual_stack_frame_bump`.
+        sbpf::OP_ADD64_IMM if (writable || d == 10) && model_alu => {
+            o[d] = offset(&s[d], i64::from(i.imm))
         }
-        sbpf::OP_SUB64_IMM if writable && model_alu => {
-            o[d] = map_consts(&s[d], |c| c.wrapping_sub(i64::from(i.imm)))
-        }
+        sbpf::OP_SUB64_IMM if writable && model_alu => o[d] = offset(&s[d], -i64::from(i.imm)),
+        // Not modelled (V2): stack offsets after this would be wrong, so drop the frame pointer.
+        sbpf::OP_ADD64_IMM if d == 10 => o[10] = Val::Unknown,
         sbpf::OP_ADD64_REG if writable && model_alu => {
             o[d] = add_sets(&s[d], s.get(src).unwrap_or(&Val::Unknown))
         }
@@ -138,6 +142,8 @@ pub struct FnSnapshots {
     /// function's own i-th argument") stays visible.  Argument-forwarding wrappers are recognised
     /// from these.
     pub raw_calls: BTreeMap<usize, [Val; 3]>,
+    /// Stores to this function's stack frame: frame offset, stored value, size in bytes.
+    pub stack_stores: BTreeMap<usize, (i64, Val, u8)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,13 +203,11 @@ fn record(code: &Code, calls: &HashMap<usize, Call>, idx: usize, s: &Regs, raw: 
     } else if matches!(i.opc, OP_XOR64_IMM | OP_XOR64_REG) {
         raw.xors.insert(idx, [reg(i.dst), src_operand()]);
     } else if let Some(size) = store_size(i.opc) {
-        let addr = map_consts(&reg(i.dst), |b| b.wrapping_add(i64::from(i.off)));
+        let addr = offset(&reg(i.dst), i64::from(i.off));
         raw.stores.insert(idx, (addr, src_operand(), size));
     } else if load_size(i.opc).is_some() {
-        raw.mem_loads.insert(
-            idx,
-            map_consts(&reg(i.src), |b| b.wrapping_add(i64::from(i.off))),
-        );
+        raw.mem_loads
+            .insert(idx, offset(&reg(i.src), i64::from(i.off)));
     }
 }
 
@@ -212,6 +216,7 @@ pub fn analyze_function(code: &Code, calls: &HashMap<usize, Call>, entry: usize)
     for (r, v) in init.iter_mut().enumerate().take(6).skip(1) {
         *v = Val::Entry(r as u8);
     }
+    init[10] = Val::Stack(0);
     let mut state: HashMap<usize, Regs> = HashMap::from([(entry, init)]);
     let mut work = vec![entry];
     let mut succ = Vec::new();
@@ -283,7 +288,8 @@ fn resolve(v: &Val, ev: &EntryVals) -> Option<ConstSet> {
     match v {
         Val::Consts(s) => Some(s.clone()),
         Val::Entry(i) => ev.get(*i as usize).cloned().flatten(),
-        Val::Unknown => None,
+        // A stack address is not a constant: it depends on where the frame is.
+        Val::Stack(_) | Val::Unknown => None,
     }
 }
 
@@ -403,6 +409,14 @@ pub fn analyze_range(
             lddws: raw.lddws.clone(),
             mem_loads: raw.mem_loads.iter().map(|(&k, a)| (k, res(a, e))).collect(),
             raw_calls: raw.calls.clone(),
+            stack_stores: raw
+                .stores
+                .iter()
+                .filter_map(|(&k, (addr, value, size))| match addr {
+                    Val::Stack(offset) => Some((k, (*offset, value.clone(), *size))),
+                    _ => None,
+                })
+                .collect(),
         };
         out.snapshots.insert(*f, snap);
     }
@@ -440,18 +454,22 @@ pub fn analyze_range(
     out
 }
 
-/// Apply `f` to every constant; anything but a constant set becomes unknown.
-fn map_consts(v: &Val, f: impl Fn(i64) -> i64) -> Val {
+/// `v + delta`: every constant shifts, and a stack address moves within its frame.
+fn offset(v: &Val, delta: i64) -> Val {
     match v {
-        Val::Consts(set) => Val::Consts(set.iter().map(|&c| f(c)).collect()),
+        Val::Consts(set) => Val::Consts(set.iter().map(|&c| c.wrapping_add(delta)).collect()),
+        Val::Stack(k) => Val::Stack(k.wrapping_add(delta)),
         _ => Val::Unknown,
     }
 }
 
-/// All pairwise sums of two constant sets, or unknown if either is not a constant set or the result
-/// would exceed `MAX_SET`.
+/// All pairwise sums of two constant sets, or a stack address plus one constant; otherwise unknown,
+/// including when the result would exceed `MAX_SET`.
 fn add_sets(a: &Val, b: &Val) -> Val {
     match (a, b) {
+        (Val::Stack(k), Val::Consts(c)) | (Val::Consts(c), Val::Stack(k)) if c.len() == 1 => c
+            .first()
+            .map_or(Val::Unknown, |&d| Val::Stack(k.wrapping_add(d))),
         (Val::Consts(x), Val::Consts(y)) if x.len() * y.len() <= MAX_SET => Val::Consts(
             x.iter()
                 .flat_map(|&p| y.iter().map(move |&q| p.wrapping_add(q)))
@@ -920,5 +938,92 @@ mod tests {
             w.raw_calls[&at_slot(&code, 3)],
             [Val::Entry(1), Val::Unknown, Val::Entry(3)]
         );
+    }
+
+    /// The raw value of `reg` (1 to 3) at the call that ends `prog`, analysed as one function.
+    fn raw_before_last(prog: &[[u8; 8]], reg: usize) -> Val {
+        let text: Vec<u8> = prog.concat();
+        let mut code = Code::decode(&text, 0, 0);
+        code.model_alu = true;
+        let calls = classify_calls(&code, &HashMap::new(), &hash_table());
+        let info = analyze_function(&code, &calls, 0);
+        let last = code.instrs.len() - 1;
+        info.raw.calls[&last][reg - 1].clone()
+    }
+
+    #[test]
+    fn frame_pointer_gives_stack_addresses() {
+        let prog = [
+            instr(sbpf::OP_MOV64_REG, 1, 10, 0, 0),
+            instr(sbpf::OP_ADD64_IMM, 1, 0, 0, -64),
+            mov(4, 16),
+            instr(sbpf::OP_MOV64_REG, 2, 10, 0, 0),
+            instr(sbpf::OP_ADD64_REG, 2, 4, 0, 0),
+            syscall(CURVE),
+        ];
+        assert_eq!(raw_before_last(&prog, 1), Val::Stack(-64));
+        assert_eq!(raw_before_last(&prog, 2), Val::Stack(16));
+    }
+
+    #[test]
+    fn moving_the_frame_pointer_moves_stack_addresses() {
+        let prog = [
+            instr(sbpf::OP_ADD64_IMM, 10, 0, 0, -32),
+            instr(sbpf::OP_MOV64_REG, 1, 10, 0, 0),
+            syscall(CURVE),
+        ];
+        assert_eq!(raw_before_last(&prog, 1), Val::Stack(-32));
+    }
+
+    #[test]
+    fn unmodelled_frame_pointer_move_loses_stack_addresses() {
+        let prog = [
+            instr(sbpf::OP_ADD64_IMM, 10, 0, 0, -32),
+            instr(sbpf::OP_MOV64_REG, 1, 10, 0, 0),
+            syscall(CURVE),
+        ];
+        let text: Vec<u8> = prog.concat();
+        let mut code = Code::decode(&text, 0, 0);
+        code.model_alu = false;
+        let calls = classify_calls(&code, &HashMap::new(), &hash_table());
+        let info = analyze_function(&code, &calls, 0);
+        assert_eq!(info.raw.calls[&2][0], Val::Unknown);
+    }
+
+    #[test]
+    fn different_stack_addresses_join_to_unknown() {
+        let prog = [
+            instr(sbpf::OP_MOV64_REG, 1, 10, 0, 0), // 0
+            instr(0x15, 2, 0, 1, 0),                // 1: if r2 == 0 goto 3
+            instr(sbpf::OP_ADD64_IMM, 1, 0, 0, -8), // 2
+            syscall(CURVE),                         // 3
+        ];
+        assert_eq!(raw_before_last(&prog, 1), Val::Unknown);
+    }
+
+    #[test]
+    fn stores_to_the_stack_record_stack_addresses() {
+        let prog = [
+            instr(sbpf::OP_MOV64_REG, 2, 10, 0, 0),
+            instr(sbpf::OP_ADD64_IMM, 2, 0, 0, -32),
+            instr(0x7b, 10, 2, -48, 0), // stxdw [r10 - 48], r2
+            exit(),
+        ];
+        let text: Vec<u8> = prog.concat();
+        let mut code = Code::decode(&text, 0, 0);
+        code.model_alu = true;
+        let calls = classify_calls(&code, &HashMap::new(), &hash_table());
+        let info = analyze_function(&code, &calls, 0);
+        assert_eq!(info.raw.stores[&2], (Val::Stack(-48), Val::Stack(-32), 8));
+    }
+
+    #[test]
+    fn stack_addresses_are_not_constants() {
+        let prog = [
+            instr(sbpf::OP_MOV64_REG, 1, 10, 0, 0),
+            syscall(CURVE),
+            exit(),
+        ];
+        assert_eq!(selectors_of(&run(&prog, &[0])), vec![None]);
     }
 }

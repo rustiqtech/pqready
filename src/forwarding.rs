@@ -1,0 +1,271 @@
+use crate::{
+    constprop::{FnSnapshots, Val},
+    sbpf::Call,
+};
+use std::collections::{BTreeMap, HashMap};
+
+pub struct Target {
+    pub syscalls: &'static [&'static str],
+    /// Whether r1..r3 at a call are this function's own arguments, in an order the syscall accepts.
+    pub forwards: fn(&[Val; 3]) -> bool,
+}
+
+/// `sol_memcmp_(a, b, n, result)`: comparison is symmetric, so a and b may be swapped.
+pub const MEMCMP: Target = Target {
+    syscalls: &["sol_memcmp_"],
+    forwards: |r| {
+        r[2] == Val::Entry(3)
+            && ((r[0] == Val::Entry(1) && r[1] == Val::Entry(2))
+                || (r[0] == Val::Entry(2) && r[1] == Val::Entry(1)))
+    },
+};
+
+/// `sol_<hash>(slices, slice_count, result)`: arguments passed in order.
+pub const HASH: Target = Target {
+    syscalls: &["sol_sha256", "sol_keccak256", "sol_blake3"],
+    forwards: |r| *r == [Val::Entry(1), Val::Entry(2), Val::Entry(3)],
+};
+
+/// The functions in this code region that forward their arguments to one of `target`'s syscalls,
+/// directly or through another such function: entry instruction index, and the syscall each one
+/// reaches.
+pub fn wrappers(
+    snapshots: &BTreeMap<usize, FnSnapshots>,
+    calls: &HashMap<usize, Call>,
+    target: &Target,
+) -> BTreeMap<usize, String> {
+    let mut wrappers: BTreeMap<usize, String> = BTreeMap::new();
+    loop {
+        let found: Vec<(usize, String)> = snapshots
+            .iter()
+            .filter(|(e, _)| !wrappers.contains_key(*e))
+            .filter_map(|(e, fs)| {
+                forwarded_syscall(fs, calls, &wrappers, target).map(|name| (*e, name))
+            })
+            .collect();
+        if found.is_empty() {
+            return wrappers;
+        }
+        wrappers.extend(found);
+    }
+}
+
+/// The syscall reached by the first call in `fs` that goes to one of `target`'s syscalls, directly
+/// or through one of `wrappers`, with this function's own arguments as `target` requires.
+fn forwarded_syscall(
+    fs: &FnSnapshots,
+    calls: &HashMap<usize, Call>,
+    wrappers: &BTreeMap<usize, String>,
+    target: &Target,
+) -> Option<String> {
+    fs.raw_calls.iter().find_map(|(site, regs)| {
+        let reached = match calls.get(site) {
+            Some(Call::Syscall { name, .. }) if target.syscalls.contains(&name.as_str()) => name,
+            Some(Call::Internal(i)) => wrappers.get(i)?,
+            _ => return None,
+        };
+        (target.forwards)(regs).then(|| reached.clone())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::constprop::ConstSet;
+    use Val::{Entry, Unknown};
+    use std::collections::BTreeSet;
+
+    const FORWARDS: [Val; 3] = [Entry(1), Entry(2), Entry(3)];
+
+    fn memcmp() -> Call {
+        Call::Syscall {
+            name: "sol_memcmp_".into(),
+            via_reloc: true,
+        }
+    }
+    fn consts(v: i64) -> Val {
+        Val::Consts(ConstSet::from([v]))
+    }
+
+    /// A function: its entry and, per call site, (site, callee, r1..r3).
+    type Function<'a> = (usize, &'a [(usize, Call, [Val; 3])]);
+
+    fn region(fns: &[Function]) -> (BTreeMap<usize, FnSnapshots>, HashMap<usize, Call>) {
+        let mut snapshots = BTreeMap::new();
+        let mut calls = HashMap::new();
+        for (entry, sites) in fns {
+            let mut f = FnSnapshots::default();
+            for (site, callee, regs) in sites.iter().cloned() {
+                f.raw_calls.insert(site, regs);
+                calls.insert(site, callee);
+            }
+            snapshots.insert(*entry, f);
+        }
+        (snapshots, calls)
+    }
+
+    fn wrapper_set(fns: &[Function]) -> BTreeSet<usize> {
+        let (s, c) = region(fns);
+        wrappers(&s, &c, &MEMCMP).into_keys().collect()
+    }
+
+    #[test]
+    fn direct_forwarding_to_the_syscall() {
+        assert_eq!(
+            wrapper_set(&[(10, &[(14, memcmp(), FORWARDS)])]),
+            [10].into()
+        );
+    }
+
+    #[test]
+    fn r1_and_r2_may_be_swapped() {
+        assert_eq!(
+            wrapper_set(&[(10, &[(14, memcmp(), [Entry(2), Entry(1), Entry(3)])])]),
+            [10].into()
+        );
+    }
+
+    #[test]
+    fn wrapper_of_a_wrapper_at_a_lower_index() {
+        // 0 calls 10 calls 20 calls sol_memcmp_: the map is visited 0, 10, 20,
+        // so each outer wrapper is checked before the one it calls is known.
+        let found = wrapper_set(&[
+            (0, &[(3, Call::Internal(10), FORWARDS)]),
+            (
+                10,
+                &[(13, Call::Internal(20), [Entry(2), Entry(1), Entry(3)])],
+            ),
+            (20, &[(24, memcmp(), FORWARDS)]),
+        ]);
+        assert_eq!(found, [0, 10, 20].into());
+    }
+
+    fn syscall(name: &str) -> Call {
+        Call::Syscall {
+            name: name.into(),
+            via_reloc: true,
+        }
+    }
+
+    #[test]
+    fn hash_wrappers_pass_arguments_in_order() {
+        let (s, c) = region(&[
+            (0, &[(3, syscall("sol_keccak256"), FORWARDS)]),
+            (
+                10,
+                &[(13, syscall("sol_sha256"), [Entry(2), Entry(1), Entry(3)])],
+            ),
+        ]);
+        let found = wrappers(&s, &c, &HASH);
+        assert_eq!(found, [(0, "sol_keccak256".to_string())].into());
+    }
+
+    #[test]
+    fn targets_do_not_mix() {
+        let (s, c) = region(&[
+            (0, &[(3, memcmp(), FORWARDS)]),
+            (10, &[(13, syscall("sol_blake3"), FORWARDS)]),
+        ]);
+        let memcmp_wrappers: Vec<usize> = wrappers(&s, &c, &MEMCMP).into_keys().collect();
+        let hash_wrappers: Vec<usize> = wrappers(&s, &c, &HASH).into_keys().collect();
+        assert_eq!((memcmp_wrappers, hash_wrappers), (vec![0], vec![10]));
+    }
+
+    #[test]
+    fn wrappers_name_the_syscall_they_reach() {
+        let (s, c) = region(&[
+            (0, &[(3, Call::Internal(10), FORWARDS)]),
+            (10, &[(14, memcmp(), FORWARDS)]),
+        ]);
+        let found = wrappers(&s, &c, &MEMCMP);
+        assert_eq!(found.get(&0).map(String::as_str), Some("sol_memcmp_"));
+        assert_eq!(found.get(&10).map(String::as_str), Some("sol_memcmp_"));
+    }
+
+    #[test]
+    fn caller_passing_constants_is_not_a_wrapper() {
+        // 0 is the rules' typical caller: memcmp(key, &ID, 32) through wrapper 10.
+        let found = wrapper_set(&[
+            (
+                0,
+                &[(
+                    3,
+                    Call::Internal(10),
+                    [Entry(1), consts(0x1000), consts(32)],
+                )],
+            ),
+            (10, &[(14, memcmp(), FORWARDS)]),
+        ]);
+        assert_eq!(found, [10].into());
+    }
+
+    #[test]
+    fn changed_or_missing_arguments_do_not_forward() {
+        for regs in [
+            [Entry(1), Unknown, Entry(3)], // r2 changed (rule_wrapper_rearranged)
+            [Entry(1), Entry(2), consts(32)], // fixed length
+            [Entry(1), Entry(1), Entry(3)], // same pointer twice
+            [Entry(3), Entry(2), Entry(1)], // length moved
+        ] {
+            assert!(
+                wrapper_set(&[(10, &[(14, memcmp(), regs.clone())])]).is_empty(),
+                "{regs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_callees_do_not_count() {
+        let memcpy = Call::Syscall {
+            name: "sol_memcpy_".into(),
+            via_reloc: true,
+        };
+        assert!(wrapper_set(&[(10, &[(14, memcpy, FORWARDS)])]).is_empty());
+        // Forwarding to a function that is not a wrapper (it only logs).
+        let found = wrapper_set(&[
+            (0, &[(3, Call::Internal(10), FORWARDS)]),
+            (
+                10,
+                &[(
+                    14,
+                    Call::Syscall {
+                        name: "sol_log_".into(),
+                        via_reloc: true,
+                    },
+                    FORWARDS,
+                )],
+            ),
+        ]);
+        assert!(found.is_empty());
+        for c in [Call::Indirect, Call::Unknown, Call::Unresolved(0x1234)] {
+            assert!(wrapper_set(&[(10, &[(14, c, FORWARDS)])]).is_empty());
+        }
+    }
+
+    #[test]
+    fn one_forwarding_site_is_enough() {
+        // A memcmp with a short inline path and a forwarding call, like the
+        // toolchain's memcmp (Zynko..., instruction 78726).
+        let found = wrapper_set(&[(
+            10,
+            &[
+                (12, memcmp(), [Entry(1), Unknown, Entry(3)]),
+                (18, memcmp(), FORWARDS),
+            ],
+        )]);
+        assert_eq!(found, [10].into());
+    }
+
+    #[test]
+    fn call_site_missing_from_calls_is_ignored() {
+        let (s, mut c) = region(&[(10, &[(14, memcmp(), FORWARDS)])]);
+        c.clear();
+        assert!(wrappers(&s, &c, &MEMCMP).is_empty());
+    }
+
+    #[test]
+    fn recursion_terminates() {
+        // 10 forwards to itself only: never a wrapper, and the loop ends.
+        assert!(wrapper_set(&[(10, &[(14, Call::Internal(10), FORWARDS)])]).is_empty());
+    }
+}
