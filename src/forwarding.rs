@@ -14,16 +14,16 @@ pub struct Target {
 pub const MEMCMP: Target = Target {
     syscalls: &["sol_memcmp_"],
     forwards: |r| {
-        r[2] == Val::Entry(3)
-            && ((r[0] == Val::Entry(1) && r[1] == Val::Entry(2))
-                || (r[0] == Val::Entry(2) && r[1] == Val::Entry(1)))
+        r[2] == Val::Entry(3, 0)
+            && ((r[0] == Val::Entry(1, 0) && r[1] == Val::Entry(2, 0))
+                || (r[0] == Val::Entry(2, 0) && r[1] == Val::Entry(1, 0)))
     },
 };
 
 /// `sol_<hash>(slices, slice_count, result)`: arguments passed in order.
 pub const HASH: Target = Target {
     syscalls: &["sol_sha256", "sol_keccak256", "sol_blake3"],
-    forwards: |r| *r == [Val::Entry(1), Val::Entry(2), Val::Entry(3)],
+    forwards: |r| *r == [Val::Entry(1, 0), Val::Entry(2, 0), Val::Entry(3, 0)],
 };
 
 /// The functions in this code region that forward their arguments to one of `target`'s syscalls,
@@ -75,7 +75,7 @@ mod tests {
     use Val::{Entry, Unknown};
     use std::collections::BTreeSet;
 
-    const FORWARDS: [Val; 3] = [Entry(1), Entry(2), Entry(3)];
+    const FORWARDS: [Val; 3] = [Entry(1, 0), Entry(2, 0), Entry(3, 0)];
 
     fn memcmp() -> Call {
         Call::Syscall {
@@ -120,7 +120,10 @@ mod tests {
     #[test]
     fn r1_and_r2_may_be_swapped() {
         assert_eq!(
-            wrapper_set(&[(10, &[(14, memcmp(), [Entry(2), Entry(1), Entry(3)])])]),
+            wrapper_set(&[(
+                10,
+                &[(14, memcmp(), [Entry(2, 0), Entry(1, 0), Entry(3, 0)])]
+            )]),
             [10].into()
         );
     }
@@ -133,7 +136,11 @@ mod tests {
             (0, &[(3, Call::Internal(10), FORWARDS)]),
             (
                 10,
-                &[(13, Call::Internal(20), [Entry(2), Entry(1), Entry(3)])],
+                &[(
+                    13,
+                    Call::Internal(20),
+                    [Entry(2, 0), Entry(1, 0), Entry(3, 0)],
+                )],
             ),
             (20, &[(24, memcmp(), FORWARDS)]),
         ]);
@@ -153,7 +160,11 @@ mod tests {
             (0, &[(3, syscall("sol_keccak256"), FORWARDS)]),
             (
                 10,
-                &[(13, syscall("sol_sha256"), [Entry(2), Entry(1), Entry(3)])],
+                &[(
+                    13,
+                    syscall("sol_sha256"),
+                    [Entry(2, 0), Entry(1, 0), Entry(3, 0)],
+                )],
             ),
         ]);
         let found = wrappers(&s, &c, &HASH);
@@ -191,7 +202,7 @@ mod tests {
                 &[(
                     3,
                     Call::Internal(10),
-                    [Entry(1), consts(0x1000), consts(32)],
+                    [Entry(1, 0), consts(0x1000), consts(32)],
                 )],
             ),
             (10, &[(14, memcmp(), FORWARDS)]),
@@ -202,10 +213,10 @@ mod tests {
     #[test]
     fn changed_or_missing_arguments_do_not_forward() {
         for regs in [
-            [Entry(1), Unknown, Entry(3)], // r2 changed (rule_wrapper_rearranged)
-            [Entry(1), Entry(2), consts(32)], // fixed length
-            [Entry(1), Entry(1), Entry(3)], // same pointer twice
-            [Entry(3), Entry(2), Entry(1)], // length moved
+            [Entry(1, 0), Unknown, Entry(3, 0)], // r2 changed (rule_wrapper_rearranged)
+            [Entry(1, 0), Entry(2, 0), consts(32)], // fixed length
+            [Entry(1, 0), Entry(1, 0), Entry(3, 0)], // same pointer twice
+            [Entry(3, 0), Entry(2, 0), Entry(1, 0)], // length moved
         ] {
             assert!(
                 wrapper_set(&[(10, &[(14, memcmp(), regs.clone())])]).is_empty(),
@@ -249,7 +260,7 @@ mod tests {
         let found = wrapper_set(&[(
             10,
             &[
-                (12, memcmp(), [Entry(1), Unknown, Entry(3)]),
+                (12, memcmp(), [Entry(1, 0), Unknown, Entry(3, 0)]),
                 (18, memcmp(), FORWARDS),
             ],
         )]);

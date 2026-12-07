@@ -3,7 +3,7 @@
 //! verified. A Merkle proof also feeds a hash back, but together with a sibling of the same length.
 
 use crate::{
-    constprop::{FnSnapshots, Val},
+    constprop::{FnSnapshots, Place, Val},
     forwarding,
     sbpf::{Call, Code},
 };
@@ -72,7 +72,7 @@ pub fn chain_steps(
 /// slice's length. Every slice's length must be known, or a Merkle sibling could not be ruled out.
 fn feeds_back_alone(fs: &FnSnapshots, body: &BTreeSet<usize>, regs: &[Val; 3]) -> bool {
     let [slices, count, output] = regs.clone().map(|v| through_spill(fs, v));
-    let (Val::Stack(array), Some(n), Val::Stack(out)) = (slices, single(&count), output) else {
+    let (Some(array), Some(n), Some(out)) = (slices.place(), single(&count), output.place()) else {
         return false;
     };
     if !(1..=MAX_SLICES).contains(&n) {
@@ -81,11 +81,13 @@ fn feeds_back_alone(fs: &FnSnapshots, body: &BTreeSet<usize>, regs: &[Val; 3]) -
     let mut lens = Vec::new();
     let mut feedback = Vec::new();
     for i in 0..n {
-        let Some(len) = slot(fs, array + 16 * i + 8).as_ref().and_then(single) else {
+        let Some(len) = slot(fs, array.offset(16 * i + 8)).as_ref().and_then(single) else {
             return false;
         };
-        let receives = matches!(slot(fs, array + 16 * i), Some(Val::Stack(a))
-            if (a < out + HASH_LEN && out < a + len) || copied_into(fs, body, out, a, len));
+        let start = slot(fs, array.offset(16 * i)).and_then(|v| v.place());
+        let receives = start.is_some_and(|a| {
+            a.within(out, HASH_LEN) || out.within(a, len) || copied_into(fs, body, out, a, len)
+        });
         lens.push(len);
         if receives {
             feedback.push(len);
@@ -94,12 +96,18 @@ fn feeds_back_alone(fs: &FnSnapshots, body: &BTreeSet<usize>, regs: &[Val; 3]) -
     matches!(feedback[..], [l] if lens.iter().filter(|&&x| x == l).count() == 1)
 }
 
-/// Whether a store in `body` copies a byte of the output into `[a, a + len)`.
-fn copied_into(fs: &FnSnapshots, body: &BTreeSet<usize>, out: i64, a: i64, len: i64) -> bool {
-    fs.stack_stores.iter().any(|(idx, (j, value, _))| {
+/// Whether a store in `body` copies a byte of the output into the slice's `len` bytes.
+fn copied_into(
+    fs: &FnSnapshots,
+    body: &BTreeSet<usize>,
+    out: Place,
+    slice: Place,
+    len: i64,
+) -> bool {
+    fs.place_stores.iter().any(|(idx, (to, value, _))| {
         body.contains(idx)
-            && (a..a + len).contains(j)
-            && matches!(value, Val::Loaded(k) if (out..out + HASH_LEN).contains(k))
+            && to.within(slice, len)
+            && matches!(value, Val::Loaded(from) if from.within(out, HASH_LEN))
     })
 }
 
@@ -107,9 +115,20 @@ fn copied_into(fs: &FnSnapshots, body: &BTreeSet<usize>, out: i64, a: i64, len: 
 /// agree: how a spilled argument is recovered.
 fn through_spill(fs: &FnSnapshots, v: Val) -> Val {
     match v {
-        Val::Loaded(k) => slot(fs, k).unwrap_or(Val::Unknown),
+        Val::Loaded(p @ Place::Frame(_)) => slot(fs, p).unwrap_or(Val::Unknown),
         v => v,
     }
+}
+
+/// The value that every 8-byte store in `fs` to `place` writes, if they agree.
+fn slot(fs: &FnSnapshots, place: Place) -> Option<Val> {
+    let mut values = fs
+        .place_stores
+        .values()
+        .filter(|(p, _, size)| *p == place && *size == 8)
+        .map(|(_, v, _)| v);
+    let first = values.next()?;
+    values.all(|v| v == first).then(|| first.clone())
 }
 
 /// Confirmed for chains walked inside another loop, or at two or more places (an outer loop
@@ -122,17 +141,6 @@ pub fn confidence(steps: &[ChainStep]) -> Option<Confidence> {
     }
 }
 
-/// The value that every 8-byte store in `fs` to the stack slot at `offset` writes, if they agree.
-fn slot(fs: &FnSnapshots, offset: i64) -> Option<Val> {
-    let mut values = fs
-        .stack_stores
-        .values()
-        .filter(|(o, _, size)| *o == offset && *size == 8)
-        .map(|(_, v, _)| v);
-    let first = values.next()?;
-    values.all(|v| v == first).then(|| first.clone())
-}
-
 fn single(v: &Val) -> Option<i64> {
     match v {
         Val::Consts(s) if s.len() == 1 => s.first().copied(),
@@ -143,7 +151,7 @@ fn single(v: &Val) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::constprop::ConstSet;
+    use crate::constprop::{ConstSet, Val::Entry};
     use Val::{Loaded, Stack, Unknown};
     use std::collections::BTreeSet;
 
@@ -169,7 +177,8 @@ mod tests {
         let mut fs = FnSnapshots::default();
         fs.raw_calls.insert(5, regs);
         for (k, (offset, value)) in slots.iter().enumerate() {
-            fs.stack_stores.insert(100 + k, (*offset, value.clone(), 8));
+            fs.place_stores
+                .insert(100 + k, (Place::Frame(*offset), value.clone(), 8));
         }
         for body in loop_bodies {
             fs.loops
@@ -333,8 +342,8 @@ mod tests {
         // A byte of the output, loaded and stored into the slice.
         s.get_mut(&0)
             .unwrap()
-            .stack_stores
-            .insert(copy_at, (-15, Loaded(from), 1));
+            .place_stores
+            .insert(copy_at, (Place::Frame(-15), Loaded(Place::Frame(from)), 1));
         chain_steps(&code, &s, &c, &BTreeMap::new())
     }
 
@@ -357,11 +366,33 @@ mod tests {
     fn a_spilled_slice_array_is_recovered_through_its_slot() {
         let found = steps(
             keccak(),
-            [Loaded(-104), consts(1), Stack(-32)],
+            [Loaded(Place::Frame(-104)), consts(1), Stack(-32)],
             &[(-104, Stack(-48)), (-48, Stack(-32)), (-40, consts(32))],
             IN_A_LOOP,
             &BTreeMap::new(),
         );
         assert_eq!(found.len(), 1);
+    }
+
+    #[test]
+    fn output_copied_into_an_argument_buffer_is_feedback() {
+        // As in solana-winternitz: the 48-byte chain buffer is the second argument's memory,
+        // and 23 digest bytes are copied to offset 25 onwards.
+        let (code, mut s, c) = region(
+            keccak(),
+            [Stack(-96), consts(1), Stack(-80)],
+            &[(-96, Entry(2, 0)), (-88, consts(48))],
+            IN_A_LOOP,
+        );
+        let fs = s.get_mut(&0).unwrap();
+        fs.place_stores
+            .insert(4, (Place::Arg(2, 40), Loaded(Place::Frame(-65)), 8));
+        assert_eq!(chain_steps(&code, &s, &c, &BTreeMap::new()).len(), 1);
+
+        // The same copy into another argument's memory is not feedback.
+        let fs = s.get_mut(&0).unwrap();
+        fs.place_stores
+            .insert(4, (Place::Arg(3, 40), Loaded(Place::Frame(-65)), 8));
+        assert!(chain_steps(&code, &s, &c, &BTreeMap::new()).is_empty());
     }
 }

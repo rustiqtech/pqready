@@ -29,16 +29,66 @@ pub const MAX_SET: usize = 16;
 
 pub type ConstSet = BTreeSet<i64>;
 
+/// An address the function can name.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// Address in the function's own stack frame.
+    Frame(i64),
+    /// Address in the memory one of function's arguments points to.
+    Arg(u8, i64),
+}
+
+impl Place {
+    /// The same base, `delta` bytes further.
+    pub fn offset(self, delta: i64) -> Place {
+        match self {
+            Place::Frame(k) => Place::Frame(k.wrapping_add(delta)),
+            Place::Arg(i, k) => Place::Arg(i, k.wrapping_add(delta)),
+        }
+    }
+
+    /// Whether this place is one of the `len` bytes from `start`: the same base, and an offset
+    /// in range.
+    pub fn within(self, start: Place, len: i64) -> bool {
+        match (self, start) {
+            (Place::Frame(k), Place::Frame(s)) => (s..s + len).contains(&k),
+            (Place::Arg(i, k), Place::Arg(j, s)) => i == j && (s..s + len).contains(&k),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Val {
     Unknown,
     Consts(ConstSet),
-    /// Value of register r_i on entry to the current function.
-    Entry(u8),
-    /// An address in the current function's stack frame: r10 on entry, plus this offset.
+    /// Register r_i on entry to the current function, plus this offset.
+    Entry(u8, i64),
+    /// An address in the function's own stack frame: r10 on entry, plus this offset.
     Stack(i64),
-    /// Value read from the stack at this offset.
-    Loaded(i64),
+    /// The value read from this place.
+    Loaded(Place),
+}
+
+impl Val {
+    /// The place this value points to, when it is used as an address.
+    pub fn place(&self) -> Option<Place> {
+        match self {
+            Val::Stack(k) => Some(Place::Frame(*k)),
+            Val::Entry(i, k) => Some(Place::Arg(*i, *k)),
+            _ => None,
+        }
+    }
+}
+
+/// `v + delta`: every constant shifts, and a stack address moves within its frame.
+fn offset(v: &Val, delta: i64) -> Val {
+    match v {
+        Val::Consts(set) => Val::Consts(set.iter().map(|&c| c.wrapping_add(delta)).collect()),
+        Val::Stack(k) => Val::Stack(k.wrapping_add(delta)),
+        Val::Entry(i, k) => Val::Entry(*i, k.wrapping_add(delta)),
+        _ => Val::Unknown,
+    }
 }
 
 fn consts(c: i64) -> Val {
@@ -98,10 +148,9 @@ fn transfer(i: &Instr, s: &Regs, code: &Code) -> Regs {
         }
         opc if code.is_cond_jump(opc) || sbpf::is_store(opc) => {}
         opc if writable && model_alu && load_size(opc).is_some() => {
-            o[d] = match offset(&s[src], i64::from(i.off)) {
-                Val::Stack(k) => Val::Loaded(k),
-                _ => Val::Unknown,
-            }
+            o[d] = offset(&s[src], i64::from(i.off))
+                .place()
+                .map_or(Val::Unknown, Val::Loaded)
         }
         _ if writable => o[d] = Val::Unknown,
         _ => {}
@@ -156,8 +205,8 @@ pub struct FnSnapshots {
     /// function's own i-th argument") stays visible.  Argument-forwarding wrappers are recognised
     /// from these.
     pub raw_calls: BTreeMap<usize, [Val; 3]>,
-    /// Stores to this function's stack frame: frame offset, stored value, size in bytes.
-    pub stack_stores: BTreeMap<usize, (i64, Val, u8)>,
+    /// Stores to places this function can name: place, stored value, size in bytes.
+    pub place_stores: BTreeMap<usize, (Place, Val, u8)>,
     /// Natural loops: header and body.
     pub loops: BTreeMap<usize, BTreeSet<usize>>,
 }
@@ -247,7 +296,7 @@ fn record(code: &Code, calls: &HashMap<usize, Call>, idx: usize, s: &Regs, raw: 
 pub fn analyze_function(code: &Code, calls: &HashMap<usize, Call>, entry: usize) -> FnInfo {
     let mut init = vec![Val::Unknown; 11];
     for (r, v) in init.iter_mut().enumerate().take(6).skip(1) {
-        *v = Val::Entry(r as u8);
+        *v = Val::Entry(r as u8, 0);
     }
     init[10] = Val::Stack(0);
     let mut state: HashMap<usize, Regs> = HashMap::from([(entry, init)]);
@@ -322,7 +371,10 @@ type EntryVals = Vec<Option<ConstSet>>; // index = register 0..=5
 fn resolve(v: &Val, ev: &EntryVals) -> Option<ConstSet> {
     match v {
         Val::Consts(s) => Some(s.clone()),
-        Val::Entry(i) => ev.get(*i as usize).cloned().flatten(),
+        Val::Entry(i, 0) => ev.get(*i as usize).cloned().flatten(),
+        // An argument plus an offset could resolve to the callers' constants plus the offset.
+        // Left unresolved for now, so that existing results do not change.
+        Val::Entry(_, _) => None,
         // A stack address is not a constant: it depends on where the frame is.
         Val::Stack(_) | Val::Loaded(_) | Val::Unknown => None,
     }
@@ -444,12 +496,11 @@ pub fn analyze_range(
             lddws: raw.lddws.clone(),
             mem_loads: raw.mem_loads.iter().map(|(&k, a)| (k, res(a, e))).collect(),
             raw_calls: raw.calls.clone(),
-            stack_stores: raw
+            place_stores: raw
                 .stores
                 .iter()
-                .filter_map(|(&k, (addr, value, size))| match addr {
-                    Val::Stack(offset) => Some((k, (*offset, value.clone(), *size))),
-                    _ => None,
+                .filter_map(|(&k, (addr, value, size))| {
+                    addr.place().map(|p| (k, (p, value.clone(), *size)))
                 })
                 .collect(),
             loops: fns[f].loops.clone(),
@@ -490,22 +541,16 @@ pub fn analyze_range(
     out
 }
 
-/// `v + delta`: every constant shifts, and a stack address moves within its frame.
-fn offset(v: &Val, delta: i64) -> Val {
-    match v {
-        Val::Consts(set) => Val::Consts(set.iter().map(|&c| c.wrapping_add(delta)).collect()),
-        Val::Stack(k) => Val::Stack(k.wrapping_add(delta)),
-        _ => Val::Unknown,
-    }
-}
-
-/// All pairwise sums of two constant sets, or a stack address plus one constant; otherwise unknown,
-/// including when the result would exceed `MAX_SET`.
+/// All pairwise sums of two constant sets, or a stack address or an argument plus one
+/// constant; otherwise unknown, including when the result would exceed `MAX_SET`.
 fn add_sets(a: &Val, b: &Val) -> Val {
     match (a, b) {
-        (Val::Stack(k), Val::Consts(c)) | (Val::Consts(c), Val::Stack(k)) if c.len() == 1 => c
-            .first()
-            .map_or(Val::Unknown, |&d| Val::Stack(k.wrapping_add(d))),
+        (base @ (Val::Stack(_) | Val::Entry(..)), Val::Consts(c))
+        | (Val::Consts(c), base @ (Val::Stack(_) | Val::Entry(..)))
+            if c.len() == 1 =>
+        {
+            c.first().map_or(Val::Unknown, |&d| offset(base, d))
+        }
         (Val::Consts(x), Val::Consts(y)) if x.len() * y.len() <= MAX_SET => Val::Consts(
             x.iter()
                 .flat_map(|&p| y.iter().map(move |&q| p.wrapping_add(q)))
@@ -978,7 +1023,7 @@ mod tests {
         let w = &r.snapshots[&at_slot(&code, 5)];
         assert_eq!(
             w.raw_calls[&at_slot(&code, 8)],
-            [Val::Entry(1), Val::Entry(2), Val::Entry(3)]
+            [Val::Entry(1, 0), Val::Entry(2, 0), Val::Entry(3, 0)]
         );
         // Resolved through the caller, r2 and r3 are the constants it passed.
         assert_eq!(w.calls[&at_slot(&code, 8)][1..], [set(&[X]), set(&[32])]);
@@ -1001,7 +1046,7 @@ mod tests {
         let w = &r.snapshots[&at_slot(&code, 2)];
         assert_eq!(
             w.raw_calls[&at_slot(&code, 3)],
-            [Val::Entry(1), Val::Unknown, Val::Entry(3)]
+            [Val::Entry(1, 0), Val::Entry(2, 8), Val::Entry(3, 0)]
         );
     }
 
@@ -1093,20 +1138,29 @@ mod tests {
     }
 
     #[test]
-    fn a_value_loaded_from_the_stack_is_stored_as_loaded() {
+    fn values_loaded_from_places_are_stored_as_loaded() {
         let prog = [
-            instr(0x71, 1, 10, -72, 0), // r1 = *(u8 *)(r10 - 72)
+            instr(0x71, 1, 10, -72, 0), // r1 = *(u8 *)(r10 - 72): the frame
             instr(0x73, 10, 1, -15, 0), // *(u8 *)(r10 - 15) = r1
-            instr(0x71, 2, 3, 0, 0),    // r2 = *(u8 *)(r3 + 0): r3 is an argument, not the stack
+            instr(0x71, 2, 3, 4, 0),    // r2 = *(u8 *)(r3 + 4): memory an argument points to
             instr(0x73, 10, 2, -14, 0), // *(u8 *)(r10 - 14) = r2
+            instr(0x71, 4, 0, 0, 0),    // r4 = *(u8 *)(r0 + 0): r0 is unknown on entry
+            instr(0x73, 10, 4, -13, 0), // *(u8 *)(r10 - 13) = r4
             exit(),
         ];
         let mut code = Code::decode(&prog.concat(), 0, 0);
         code.model_alu = true;
         let calls = classify_calls(&code, &HashMap::new(), &hash_table());
         let stores = analyze_function(&code, &calls, 0).raw.stores;
-        assert_eq!(stores[&1], (Val::Stack(-15), Val::Loaded(-72), 1));
-        assert_eq!(stores[&3], (Val::Stack(-14), Val::Unknown, 1));
+        assert_eq!(
+            stores[&1],
+            (Val::Stack(-15), Val::Loaded(Place::Frame(-72)), 1)
+        );
+        assert_eq!(
+            stores[&3],
+            (Val::Stack(-14), Val::Loaded(Place::Arg(3, 4)), 1)
+        );
+        assert_eq!(stores[&5], (Val::Stack(-13), Val::Unknown, 1));
     }
 
     #[test]

@@ -1145,7 +1145,7 @@ mod rule_fixture_tests {
     fn forwards(fs: &[FnSnapshots]) -> bool {
         fs.iter()
             .flat_map(|f| f.raw_calls.values())
-            .any(|c| *c == [Val::Entry(1), Val::Entry(2), Val::Entry(3)])
+            .any(|c| *c == [Val::Entry(1, 0), Val::Entry(2, 0), Val::Entry(3, 0)])
     }
 
     #[test]
