@@ -8,6 +8,8 @@ use std::fmt;
 /// unchanged.
 pub const SCHEMA_VERSION: u32 = 1;
 
+pub const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
+
 /// What a piece of evidence is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 #[serde(rename_all = "snake_case")]

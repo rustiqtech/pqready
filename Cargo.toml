@@ -4,6 +4,7 @@ version = "0.2.0"
 edition = "2024"
 description = "Census of Solana on-chain programs that depend on quantum-vulnerable public-key cryptography"
 license = "Apache-2.0"
+repository.workspace = true
 
 [profile.release]
 lto = "fat"
@@ -12,6 +13,9 @@ panic = "abort"
 
 [workspace]
 members = ["schema"]
+
+[workspace.package]
+repository = "https://github.com/rustiqtech/pqready"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

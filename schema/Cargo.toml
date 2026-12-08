@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "pqready output schema"
 license = "Apache-2.0"
+repository.workspace = true
 
 [dependencies]
 serde = { workspace = true }
