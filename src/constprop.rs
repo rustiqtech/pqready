@@ -22,6 +22,7 @@ use crate::{
     forwarding, loops,
     sbpf::{self, Call, Code, Instr},
 };
+use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Larger constant sets collapse to unknown.
@@ -428,7 +429,7 @@ pub fn analyze_function(code: &Code, calls: &HashMap<usize, Call>, entry: usize)
         regs: init,
         slots: BTreeMap::new(),
     };
-    let mut state: HashMap<usize, State> = HashMap::from([(entry, init)]);
+    let mut state: FxHashMap<usize, State> = [(entry, init)].into_iter().collect();
     let mut work = vec![entry];
     let mut succ = Vec::new();
     while let Some(idx) = work.pop() {

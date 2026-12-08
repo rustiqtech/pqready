@@ -5,7 +5,7 @@ Finds Solana on-chain programs that depend on elliptic-curve and other quantum-v
 ## Usage
 
 ```sh
-cargo build --release
+RUSTFLAGS="-C target-cpu=native" cargo build --release
 
 # 1. Pull program metadata and ELFs from an RPC node (resumable: existing ELFs are skipped)
 ./target/release/pqready fetch --rpc https://api.mainnet.solana.com --out data/raw

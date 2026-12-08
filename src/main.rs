@@ -26,11 +26,12 @@ mod syscalls;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use indicatif::{ParallelProgressIterator, ProgressBar, ProgressStyle};
 use pqready_schema::{Class, Confidence, PqKind, PqRow, SummaryRow, VulnerableKind, VulnerableRow};
 use precompile::RefName;
 use rayon::prelude::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -320,6 +321,48 @@ fn scan_one(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// How many programs reached each counted confidence level.
+#[derive(Default)]
+struct Tally {
+    confirmed: usize,
+    review: usize,
+    weak: usize,
+}
+
+impl Tally {
+    fn add(&mut self, confidence: Option<Confidence>) {
+        match confidence {
+            Some(Confidence::Confirmed) => self.confirmed += 1,
+            Some(Confidence::Review) => self.review += 1,
+            Some(Confidence::Weak) => self.weak += 1,
+            None => {}
+        }
+    }
+}
+
+/// One program's scan: its summary, vulnerable and PQ rows.
+type Scan = (SummaryRow, Vec<VulnerableRow>, Vec<PqRow>);
+
+/// A scan of the same ELF, as program `p`'s: its ID, loader and upgradeability.
+fn with_identity((s, vs, ps): &Scan, p: &fetch::ProgramRow) -> Scan {
+    let id = &p.program_id;
+    let summary = SummaryRow {
+        program_id: id.clone(),
+        loader: p.loader,
+        upgradeable: p.upgradeable,
+        ..s.clone()
+    };
+    let vulnerable = vs.iter().map(|v| VulnerableRow {
+        program_id: id.clone(),
+        ..v.clone()
+    });
+    let pq = ps.iter().map(|q| PqRow {
+        program_id: id.clone(),
+        ..q.clone()
+    });
+    (summary, vulnerable.collect(), pq.collect())
+}
+
 fn scan_all(raw: &Path, out: &Path) -> Result<()> {
     fs::create_dir_all(out)?;
     let table = syscalls::hash_table();
@@ -338,31 +381,42 @@ fn scan_all(raw: &Path, out: &Path) -> Result<()> {
     let mut seen = HashSet::new();
     programs.retain(|p| seen.insert(p.program_id.clone()));
 
-    // Programs are independent: scan them in parallel. `collect` keeps input
-    // order, so the CSVs are identical to a sequential run.
-    let total = programs.len();
-    let done = AtomicUsize::new(0);
-    let step = (total / 20).max(1);
-    let results: Vec<(SummaryRow, Vec<VulnerableRow>, Vec<PqRow>)> = programs
-        .par_iter()
-        .map(|p| {
-            let r = scan_program(p, raw, &table, &refs);
-            let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-            if n.is_multiple_of(step) || n == total {
-                eprintln!("scanned {n}/{total}");
-            }
-            r
+    // Clones share the ELF: analyse each distinct one once. Rows without a hash (--skip-elfs) are
+    // scanned individually.
+    let mut first: HashMap<&str, usize> = HashMap::new();
+    let source: Vec<usize> = programs
+        .iter()
+        .enumerate()
+        .map(|(i, p)| match p.elf_sha256.as_str() {
+            "" => i,
+            sha => *first.entry(sha).or_insert(i),
         })
+        .collect();
+    let unique: Vec<usize> = (0..programs.len()).filter(|&i| source[i] == i).collect();
+    let total = unique.len();
+    let bar = ProgressBar::new(total as u64).with_style(ProgressStyle::with_template(
+        "{wide_bar} {pos:>6}/{len:6} {percent:>3}% {per_sec:>11} eta {eta_precise}",
+    )?);
+    let started = Instant::now();
+    let scanned: HashMap<_, _> = unique
+        .par_iter()
+        .progress_with(bar)
+        .map(|&i| (i, scan_program(&programs[i], raw, &table, &refs)))
+        .collect();
+    let elapsed = started.elapsed();
+    let results: Vec<_> = programs
+        .iter()
+        .zip(&source)
+        .map(|(p, &i)| with_identity(&scanned[&i], p))
         .collect();
 
     let mut summary = csv::Writer::from_path(out.join("scan_summary.csv"))?;
     let mut vulnerable = csv::Writer::from_path(out.join("vulnerable.csv"))?;
     let mut pq = csv::Writer::from_path(out.join("pq.csv"))?;
-    let mut v_confirmed = 0;
-    let mut pq_confirmed = 0;
+    let (mut vtally, mut ptally) = (Tally::default(), Tally::default());
     for (s, vs, ps) in &results {
-        v_confirmed += usize::from(s.vulnerable == Some(Confidence::Confirmed));
-        pq_confirmed += usize::from(s.post_quantum == Some(Confidence::Confirmed));
+        vtally.add(s.vulnerable);
+        ptally.add(s.post_quantum);
         summary.serialize(s)?;
         for v in vs {
             vulnerable.serialize(v)?;
@@ -376,10 +430,20 @@ fn scan_all(raw: &Path, out: &Path) -> Result<()> {
     pq.flush()?;
 
     println!(
-        "scanned {total} ELFs; \
-         {v_confirmed} with confirmed quantum-vulnerable dependencies; \
-         {pq_confirmed} with confirmed post-quantum implementations"
+        "scanned {} programs ({} distinct ELFs) in {}",
+        programs.len(),
+        unique.len(),
+        indicatif::HumanDuration(elapsed)
     );
+    println!();
+    println!(
+        "{:<22}{:>11}{:>9}{:>7}",
+        "programs", "confirmed", "review", "weak"
+    );
+    for (label, t) in [("quantum-vulnerable", &vtally), ("post-quantum", &ptally)] {
+        println!("{label:<22}{:>11}{:>9}{:>7}", t.confirmed, t.review, t.weak);
+    }
+
     Ok(())
 }
 

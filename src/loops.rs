@@ -1,7 +1,8 @@
 //! Loops in a function's control flow: natural loops, found from dominators.
 
 use crate::sbpf::{self, Code};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The natural loops of the function at `entry`, among its `reached` instructions: each loop's
 /// header and body. Backward edges to one header form one loop. A cycle that can be entered at
@@ -11,7 +12,7 @@ pub fn natural_loops(
     entry: usize,
     reached: &BTreeSet<usize>,
 ) -> BTreeMap<usize, BTreeSet<usize>> {
-    let mut succs: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut succs: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
     let mut out = Vec::new();
     for &i in reached {
         sbpf::successors(code, i, &mut out);
@@ -24,7 +25,7 @@ pub fn natural_loops(
         );
     }
     let order = reverse_postorder(entry, &succs);
-    let mut preds: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut preds: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
     for &i in &order {
         for &n in &succs[&i] {
             preds.entry(n).or_default().push(i);
@@ -60,9 +61,9 @@ pub fn natural_loops(
 
 /// Instructions reachable from `entry`, each after all its predecessors except along backward
 /// edges.
-fn reverse_postorder(entry: usize, succs: &HashMap<usize, Vec<usize>>) -> Vec<usize> {
+fn reverse_postorder(entry: usize, succs: &FxHashMap<usize, Vec<usize>>) -> Vec<usize> {
     let mut post = Vec::new();
-    let mut seen = HashSet::from([entry]);
+    let mut seen = FxHashSet::from_iter([entry]);
     let mut stack = vec![(entry, 0usize)];
     while let Some(&(n, i)) = stack.last() {
         match succs.get(&n).and_then(|s| s.get(i)) {
@@ -88,11 +89,11 @@ fn reverse_postorder(entry: usize, succs: &HashMap<usize, Vec<usize>>) -> Vec<us
 /// "A Simple, Fast Dominance Algorithm" (2001).
 fn immediate_dominators(
     order: &[usize],
-    preds: &HashMap<usize, Vec<usize>>,
-) -> HashMap<usize, usize> {
-    let rank: HashMap<usize, usize> = order.iter().enumerate().map(|(r, &n)| (n, r)).collect();
-    let mut idom: HashMap<usize, usize> = HashMap::from([(order[0], order[0])]);
-    let intersect = |idom: &HashMap<usize, usize>, mut a: usize, mut b: usize| {
+    preds: &FxHashMap<usize, Vec<usize>>,
+) -> FxHashMap<usize, usize> {
+    let rank: FxHashMap<usize, usize> = order.iter().enumerate().map(|(r, &n)| (n, r)).collect();
+    let mut idom: FxHashMap<usize, usize> = [(order[0], order[0])].into_iter().collect();
+    let intersect = |idom: &FxHashMap<usize, usize>, mut a: usize, mut b: usize| {
         while a != b {
             while rank[&a] > rank[&b] {
                 a = idom[&a];
