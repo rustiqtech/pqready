@@ -22,6 +22,8 @@ use crate::{
     forwarding, loops,
     sbpf::{self, Call, Code, Instr},
 };
+use imbl::{OrdMap, ordmap::DiffItem};
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -120,38 +122,72 @@ fn join(a: &Val, b: &Val) -> Val {
 
 type Regs = Vec<Val>; // r0..=r10
 
+type Slots = OrdMap<i64, Val>;
+
 /// The abstract state before an instruction: r0..=r10, and the values of the 8-byte stack
 /// slots that are known there (frame offset and value).
 #[derive(Clone, Debug, PartialEq)]
 struct State {
     regs: Regs,
-    slots: BTreeMap<i64, Val>,
+    slots: Slots,
 }
 
-/// Both paths' values: registers joined, and the slots known with a known value on both.
-fn join_states(a: &State, b: &State) -> State {
-    State {
-        regs: a
-            .regs
-            .iter()
-            .zip(&b.regs)
-            .map(|(x, y)| join(x, y))
-            .collect(),
-        slots: a
-            .slots
-            .iter()
-            .filter_map(|(k, x)| {
-                let v = join(x, b.slots.get(k)?);
-                (v != Val::Unknown).then_some((*k, v))
-            })
-            .collect(),
+impl State {
+    /// Join `new` into `cur`: registers joined, and only the slots known, with a known value, on
+    /// both paths kept. Returns whether `cur` changed.
+    fn join_into(&mut self, new: &State) -> bool {
+        let mut changed = false;
+        for (a, b) in self.regs.iter_mut().zip(&new.regs) {
+            if a != b {
+                let j = join(a, b);
+                if j != *a {
+                    *a = j;
+                    changed = true;
+                }
+            }
+        }
+        // Only the entries that differ; subtrees both maps share are skipped.
+        let mut drop = Vec::new();
+        let mut widen = Vec::new();
+        for item in self.slots.diff(&new.slots) {
+            match item {
+                // Known on `new`'s path only: stays unknown here.
+                DiffItem::Add(..) => {}
+                DiffItem::Remove(&k, _) => drop.push(k),
+                DiffItem::Update {
+                    old: (&k, a),
+                    new: (_, b),
+                } => match join(a, b) {
+                    Val::Unknown => drop.push(k),
+                    j if j != *a => widen.push((k, j)),
+                    _ => {}
+                },
+            }
+        }
+        changed |= !drop.is_empty() || !widen.is_empty();
+        for k in drop {
+            self.slots.remove(&k);
+        }
+        for (k, v) in widen {
+            self.slots.insert(k, v);
+        }
+        changed
     }
 }
 
 /// Forget the slots overlapping `len` bytes from frame offset `start`, or, with no length,
 /// everything from `start` up.
-fn forget(slots: &mut BTreeMap<i64, Val>, start: i64, len: Option<i64>) {
-    slots.retain(|&k, _| k + 8 <= start || len.is_some_and(|n| start + n <= k));
+fn forget(slots: &mut Slots, start: i64, len: Option<i64>) {
+    // A slot at `k` covers `k..k + 8`, so it overlaps when it starts less than 8 bytes before
+    // `start`, and before the end.
+    let end = len.map_or(i64::MAX, |n| start.saturating_add(n));
+    let overlapping: Vec<i64> = slots
+        .range(start.saturating_sub(7)..end)
+        .map(|(&k, _)| k)
+        .collect();
+    for k in overlapping {
+        slots.remove(&k);
+    }
 }
 
 /// The stack memory a call may write, as `forget` arguments: a hash's 32-byte output, a
@@ -427,25 +463,23 @@ pub fn analyze_function(code: &Code, calls: &HashMap<usize, Call>, entry: usize)
     init[10] = Val::Stack(0);
     let init = State {
         regs: init,
-        slots: BTreeMap::new(),
+        slots: OrdMap::new(),
     };
     let mut state: FxHashMap<usize, State> = [(entry, init)].into_iter().collect();
-    let mut work = vec![entry];
     let mut succ = Vec::new();
-    while let Some(idx) = work.pop() {
+    let mut work = BTreeSet::from([entry]);
+    while let Some(idx) = work.pop_first() {
         let out = transfer(&code.instrs[idx], &state[&idx], code, calls.get(&idx));
         sbpf::successors(code, idx, &mut succ);
         for &n in &succ {
             match state.get_mut(&n) {
                 None => {
                     state.insert(n, out.clone());
-                    work.push(n);
+                    work.insert(n);
                 }
                 Some(cur) => {
-                    let joined = join_states(cur, &out);
-                    if joined != *cur {
-                        *cur = joined;
-                        work.push(n);
+                    if cur.join_into(&out) {
+                        work.insert(n);
                     }
                 }
             }
@@ -531,7 +565,7 @@ pub fn analyze_range(
         _ => None,
     }));
     let fns: BTreeMap<usize, FnInfo> = entries
-        .iter()
+        .par_iter()
         .map(|&e| (e, analyze_function(code, calls, e)))
         .collect();
 
@@ -1422,5 +1456,88 @@ mod tests {
             syscall("sol_sha256"),
         ]);
         assert_eq!(slots, [(-32, Val::Stack(-64)), (-24, consts(32))].into());
+    }
+
+    /// A state with `regs` set (register, value), the rest unknown, and `slots` known.
+    fn state(regs: &[(usize, Val)], slots: &[(i64, Val)]) -> State {
+        let mut r = vec![Val::Unknown; 11];
+        for (i, v) in regs {
+            r[*i] = v.clone();
+        }
+        State {
+            regs: r,
+            slots: slots.iter().cloned().collect(),
+        }
+    }
+
+    fn consts_of(values: &[i64]) -> Val {
+        Val::Consts(values.iter().copied().collect())
+    }
+
+    #[test]
+    fn joining_a_state_that_shares_everything_changes_nothing() {
+        let mut cur = state(
+            &[(1, consts(7))],
+            &[(-8, consts(1)), (-16, Val::Stack(-64))],
+        );
+        let new = State {
+            regs: cur.regs.clone(),
+            slots: cur.slots.clone(),
+        };
+        assert!(!cur.join_into(&new));
+    }
+
+    #[test]
+    fn equal_slots_in_separate_maps_change_nothing() {
+        let mut cur = state(&[], &[(-8, consts(1)), (-16, consts(2))]);
+        let new = state(&[], &[(-8, consts(1)), (-16, consts(2))]);
+        assert!(!cur.join_into(&new));
+        assert_eq!(cur.slots.len(), 2);
+    }
+
+    #[test]
+    fn registers_are_joined() {
+        let mut cur = state(&[(1, consts(1)), (2, Val::Stack(-8))], &[]);
+        let new = state(&[(1, consts(2)), (2, Val::Stack(-16))], &[]);
+        assert!(cur.join_into(&new));
+        assert_eq!(cur.regs[1], consts_of(&[1, 2]));
+        assert_eq!(cur.regs[2], Val::Unknown);
+    }
+
+    #[test]
+    fn a_slot_known_on_this_path_only_is_dropped() {
+        let mut cur = state(&[], &[(-8, consts(1)), (-16, consts(2))]);
+        let new = state(&[], &[(-8, consts(1))]);
+        assert!(cur.join_into(&new));
+        assert_eq!(cur.slots, state(&[], &[(-8, consts(1))]).slots);
+    }
+
+    #[test]
+    fn a_slot_known_on_the_other_path_only_is_not_added() {
+        let mut cur = state(&[], &[(-8, consts(1))]);
+        let new = state(&[], &[(-8, consts(1)), (-16, consts(2))]);
+        assert!(!cur.join_into(&new));
+        assert_eq!(cur.slots, state(&[], &[(-8, consts(1))]).slots);
+    }
+
+    #[test]
+    fn differing_slots_are_joined_or_dropped() {
+        let mut cur = state(&[], &[(-8, consts(1)), (-16, Val::Stack(-64))]);
+        let new = state(&[], &[(-8, consts(2)), (-16, Val::Stack(-72))]);
+        assert!(cur.join_into(&new));
+        // Constants join into a set; two different addresses join to unknown, so that slot goes.
+        assert_eq!(cur.slots, state(&[], &[(-8, consts_of(&[1, 2]))]).slots);
+    }
+
+    #[test]
+    fn joining_the_same_state_again_changes_nothing() {
+        // After the first join, the slot holds {1, 2} and the register {3, 4}: joining the same
+        // incoming state again leaves both as they are, so the fixpoint loop can stop.
+        let mut cur = state(&[(1, consts(3))], &[(-8, consts(1))]);
+        let new = state(&[(1, consts(4))], &[(-8, consts(2))]);
+        assert!(cur.join_into(&new));
+        assert!(!cur.join_into(&new));
+        assert_eq!(cur.regs[1], consts_of(&[3, 4]));
+        assert_eq!(cur.slots, state(&[], &[(-8, consts_of(&[1, 2]))]).slots);
     }
 }

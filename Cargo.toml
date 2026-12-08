@@ -26,6 +26,7 @@ curve25519-dalek = "4"
 flate2 = "1"
 goblin = { version = "0.9", default-features = false, features = ["elf32", "elf64", "endian_fd", "std"] }
 hex = "0.4"
+imbl = "7.0"
 indicatif = { version = "0.17", features = ["rayon"] }
 memchr = "2"
 pqready-schema = { path = "schema" }
