@@ -956,6 +956,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn winterwallet_walks_chains_and_derives_pdas() {
+        // tests/fixtures/winterwallet.so: mainnet program
+        // winter5vMwvf51xrSVPTxbAAD6qiSTmPeRTSizMCQCa (SHA-256 9c27f60e…5068), SBPF V0.
+        // Its chain walks reuse stack slots that other hashes in the same function also use,
+        // so the slice arrays are only known flow-sensitively.
+        let r = scan_elf(
+            include_bytes!("../tests/fixtures/winterwallet.so"),
+            &hash_table(),
+            &[],
+        )
+        .unwrap();
+        assert!(r.chain_steps.iter().all(|s| s.syscall == "sol_sha256"));
+        assert_eq!(r.chain_steps.len(), 6);
+        assert_eq!(
+            hashchain::confidence(&r.chain_steps),
+            Some(pqready_schema::Confidence::Confirmed)
+        );
+        let curve = &r.syscalls["sol_curve_validate_point"];
+        assert_eq!((curve.count, curve.off_curve_pda_checks), (0, 2));
+    }
+
     fn curve_site(bytes: &[u8]) -> (usize, usize, BTreeSet<i64>) {
         let r = scan_elf(bytes, &hash_table(), &[]).unwrap();
         let h = &r.syscalls["sol_curve_group_op"];

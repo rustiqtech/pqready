@@ -29,7 +29,7 @@ pub fn off_curve_checks(
             .raw_calls
             .iter()
             .filter(|(site, regs)| {
-                calls_syscall(site, "sol_sha256") && hashes_marker(fs, regs, data)
+                calls_syscall(site, "sol_sha256") && hashes_marker(fs, **site, regs, data)
             })
             .filter_map(|(_, regs)| regs[2].place())
             .collect();
@@ -48,14 +48,16 @@ pub fn off_curve_checks(
 }
 
 /// Whether a hash call's slices (r1 = array, r2 = count) include the PDA marker in loaded data.
-fn hashes_marker(fs: &FnSnapshots, regs: &[Val; 3], data: &[DataRegion]) -> bool {
+fn hashes_marker(fs: &FnSnapshots, site: usize, regs: &[Val; 3], data: &[DataRegion]) -> bool {
     let (Some(array), Some(n)) = (regs[0].place(), regs[1].single()) else {
         return false;
     };
     (0..n.min(MAX_SLICES)).any(|i| {
-        let address = fs.slot_value(array.offset(16 * i)).and_then(|v| v.single());
+        let address = fs
+            .slot_at_call(site, array.offset(16 * i))
+            .and_then(|v| v.single());
         let len = fs
-            .slot_value(array.offset(16 * i + 8))
+            .slot_at_call(site, array.offset(16 * i + 8))
             .and_then(|v| v.single());
         matches!((address, len), (Some(a), Some(l))
             if l == PDA_MARKER.len() as i64

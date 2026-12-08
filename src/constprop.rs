@@ -19,7 +19,7 @@
 //!   syscall yields a constant; otherwise the site counts as unknown.
 
 use crate::{
-    loops,
+    forwarding, loops,
     sbpf::{self, Call, Code, Instr},
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -119,9 +119,73 @@ fn join(a: &Val, b: &Val) -> Val {
 
 type Regs = Vec<Val>; // r0..=r10
 
-fn transfer(i: &Instr, s: &Regs, code: &Code) -> Regs {
+/// The abstract state before an instruction: r0..=r10, and the values of the 8-byte stack
+/// slots that are known there (frame offset and value).
+#[derive(Clone, Debug, PartialEq)]
+struct State {
+    regs: Regs,
+    slots: BTreeMap<i64, Val>,
+}
+
+/// Both paths' values: registers joined, and the slots known with a known value on both.
+fn join_states(a: &State, b: &State) -> State {
+    State {
+        regs: a
+            .regs
+            .iter()
+            .zip(&b.regs)
+            .map(|(x, y)| join(x, y))
+            .collect(),
+        slots: a
+            .slots
+            .iter()
+            .filter_map(|(k, x)| {
+                let v = join(x, b.slots.get(k)?);
+                (v != Val::Unknown).then_some((*k, v))
+            })
+            .collect(),
+    }
+}
+
+/// Forget the slots overlapping `len` bytes from frame offset `start`, or, with no length,
+/// everything from `start` up.
+fn forget(slots: &mut BTreeMap<i64, Val>, start: i64, len: Option<i64>) {
+    slots.retain(|&k, _| k + 8 <= start || len.is_some_and(|n| start + n <= k));
+}
+
+/// The stack memory a call may write, as `forget` arguments: a hash's 32-byte output, a
+/// memcpy's, memmove's or memset's destination, and for any other call everything from each
+/// stack address it is passed. A callee has its own frame, so it reaches the caller's only through
+/// those.
+fn call_writes(call: Option<&Call>, regs: &Regs) -> Vec<(i64, Option<i64>)> {
+    let stack = |r: usize| match regs[r] {
+        Val::Stack(k) => Some(k),
+        _ => None,
+    };
+    match call {
+        Some(Call::Syscall { name, .. }) if forwarding::HASH.syscalls.contains(&name.as_str()) => {
+            stack(3).map(|k| (k, Some(32))).into_iter().collect()
+        }
+        Some(Call::Syscall { name, .. })
+            if matches!(
+                name.as_str(),
+                "sol_memcpy_" | "sol_memmove_" | "sol_memset_"
+            ) =>
+        {
+            stack(1)
+                .map(|k| (k, regs[3].single()))
+                .into_iter()
+                .collect()
+        }
+        _ => (1..=5).filter_map(stack).map(|k| (k, None)).collect(),
+    }
+}
+
+fn transfer(i: &Instr, st: &State, code: &Code, call: Option<&Call>) -> State {
     let model_alu = code.model_alu;
-    let mut o = s.clone();
+    let s = &st.regs;
+    let mut out = st.clone();
+    let (o, slots) = (&mut out.regs, &mut out.slots);
     let d = i.dst as usize;
     let src = i.src as usize;
     let writable = d <= 9;
@@ -138,7 +202,12 @@ fn transfer(i: &Instr, s: &Regs, code: &Code) -> Regs {
                 _ => Val::Unknown,
             }
         }
-        sbpf::OP_CALL | sbpf::OP_CALLX => o[0..=5].fill(Val::Unknown),
+        sbpf::OP_CALL | sbpf::OP_CALLX => {
+            for (start, len) in call_writes(call, s) {
+                forget(slots, start, len);
+            }
+            o[0..=5].fill(Val::Unknown)
+        }
         sbpf::OP_EXIT | sbpf::OP_RETURN | sbpf::OP_JA => {}
         // 64-bit add/sub; the 32-bit immediate is sign-extended (sbpf interpreter: `i.imm as
         // u64` with a sign-extended imm).
@@ -153,16 +222,37 @@ fn transfer(i: &Instr, s: &Regs, code: &Code) -> Regs {
         sbpf::OP_ADD64_REG if writable && model_alu => {
             o[d] = add_sets(&s[d], s.get(src).unwrap_or(&Val::Unknown))
         }
-        opc if code.is_cond_jump(opc) || sbpf::is_store(opc) => {}
+        opc if code.is_cond_jump(opc) => {}
+        // A store to the stack sets an 8-byte slot, or forgets those a narrower store overlaps.
+        opc if sbpf::is_store(opc) => {
+            if let (true, Some(size), Val::Stack(k)) =
+                (model_alu, store_size(opc), offset(&s[d], i64::from(i.off)))
+            {
+                forget(slots, k, Some(i64::from(size)));
+                if size == 8 {
+                    let value = if sbpf::stores_register(opc) {
+                        s.get(src).cloned().unwrap_or(Val::Unknown)
+                    } else {
+                        consts(i64::from(i.imm))
+                    };
+                    slots.insert(k, value);
+                }
+            }
+        }
+        // A load gives what is known to be in the slot, such as a spilled register, or else the
+        // place it was read from.
         opc if writable && model_alu && load_size(opc).is_some() => {
-            o[d] = offset(&s[src], i64::from(i.off))
-                .place()
-                .map_or(Val::Unknown, Val::Loaded)
+            let place = offset(&s[src], i64::from(i.off)).place();
+            o[d] = match (place, load_size(opc)) {
+                (Some(Place::Frame(k)), Some(8)) if slots.contains_key(&k) => slots[&k].clone(),
+                (Some(p), _) => Val::Loaded(p),
+                (None, _) => Val::Unknown,
+            }
         }
         _ if writable => o[d] = Val::Unknown,
         _ => {}
     }
-    o
+    out
 }
 
 pub struct FnInfo {
@@ -194,7 +284,13 @@ pub struct RawSnapshots {
     pub lddws: BTreeMap<usize, i64>,
     /// Address of every load from memory: base + offset.
     pub mem_loads: BTreeMap<usize, Val>,
+    /// At each call whose r1 is a stack address: the known 8-byte slots from there up, within
+    /// `CALL_MEMORY` bytes (frame offset and value).
+    pub call_slots: BTreeMap<usize, BTreeMap<i64, Val>>,
 }
+
+/// How much of the stack above a call's r1 is recorded: enough for 32 slices of a hash call.
+const CALL_MEMORY: i64 = 32 * 16;
 
 /// Values recorded within one reachable function, parameters resolved: a set
 /// of constants, or None where some path gives a non-constant value.
@@ -216,6 +312,8 @@ pub struct FnSnapshots {
     pub place_stores: BTreeMap<usize, (Place, Val, u8)>,
     /// Natural loops: header and body.
     pub loops: BTreeMap<usize, BTreeSet<usize>>,
+    /// At each call whose r1 is a stack address: the known 8-byte slots from there up.
+    pub call_slots: BTreeMap<usize, BTreeMap<i64, Val>>,
 }
 
 impl FnSnapshots {
@@ -227,15 +325,12 @@ impl FnSnapshots {
             .count()
     }
 
-    /// The value that every 8-byte store in this function to `place` writes, if they agree.
-    pub fn slot_value(&self, place: Place) -> Option<Val> {
-        let mut values = self
-            .place_stores
-            .values()
-            .filter(|(p, _, size)| *p == place && *size == 8)
-            .map(|(_, v, _)| v);
-        let first = values.next()?;
-        values.all(|v| v == first).then(|| first.clone())
+    /// What the 8-byte stack slot at `place` holds just before call `site`, if known there.
+    pub fn slot_at_call(&self, site: usize, place: Place) -> Option<Val> {
+        match place {
+            Place::Frame(k) => self.call_slots.get(&site)?.get(&k).cloned(),
+            Place::Arg(..) => None,
+        }
     }
 }
 
@@ -275,8 +370,15 @@ fn store_size(opc: u8) -> Option<u8> {
 }
 
 /// Record the values `raw` keeps for instruction `idx`, from the state `s` just before it executes.
-fn record(code: &Code, calls: &HashMap<usize, Call>, idx: usize, s: &Regs, raw: &mut RawSnapshots) {
+fn record(
+    code: &Code,
+    calls: &HashMap<usize, Call>,
+    idx: usize,
+    st: &State,
+    raw: &mut RawSnapshots,
+) {
     let i = &code.instrs[idx];
+    let s = &st.regs;
     let reg = |r: u8| s.get(r as usize).cloned().unwrap_or(Val::Unknown);
     let src_operand = || {
         if i.opc & 0x08 != 0 {
@@ -287,6 +389,11 @@ fn record(code: &Code, calls: &HashMap<usize, Call>, idx: usize, s: &Regs, raw: 
     };
     if calls.contains_key(&idx) {
         raw.calls.insert(idx, [reg(1), reg(2), reg(3)]);
+        if let Val::Stack(k) = reg(1) {
+            let known = st.slots.range(k..k + CALL_MEMORY);
+            raw.call_slots
+                .insert(idx, known.map(|(&k, v)| (k, v.clone())).collect());
+        }
     } else if i.opc == sbpf::OP_LDDW && i.len == 2 {
         raw.lddws.insert(idx, i.imm64);
     } else if sbpf::is_cond_jump(i.opc) {
@@ -317,11 +424,15 @@ pub fn analyze_function(code: &Code, calls: &HashMap<usize, Call>, entry: usize)
         *v = Val::Entry(r as u8, 0);
     }
     init[10] = Val::Stack(0);
-    let mut state: HashMap<usize, Regs> = HashMap::from([(entry, init)]);
+    let init = State {
+        regs: init,
+        slots: BTreeMap::new(),
+    };
+    let mut state: HashMap<usize, State> = HashMap::from([(entry, init)]);
     let mut work = vec![entry];
     let mut succ = Vec::new();
     while let Some(idx) = work.pop() {
-        let out = transfer(&code.instrs[idx], &state[&idx], code);
+        let out = transfer(&code.instrs[idx], &state[&idx], code, calls.get(&idx));
         sbpf::successors(code, idx, &mut succ);
         for &n in &succ {
             match state.get_mut(&n) {
@@ -330,7 +441,7 @@ pub fn analyze_function(code: &Code, calls: &HashMap<usize, Call>, entry: usize)
                     work.push(n);
                 }
                 Some(cur) => {
-                    let joined: Regs = cur.iter().zip(&out).map(|(a, b)| join(a, b)).collect();
+                    let joined = join_states(cur, &out);
                     if joined != *cur {
                         *cur = joined;
                         work.push(n);
@@ -351,9 +462,9 @@ pub fn analyze_function(code: &Code, calls: &HashMap<usize, Call>, entry: usize)
         record(code, calls, idx, s, &mut info.raw);
         match calls.get(&idx) {
             Some(Call::Syscall { .. }) => {
-                info.syscall_r1.insert(idx, s[1].clone());
+                info.syscall_r1.insert(idx, s.regs[1].clone());
             }
-            Some(Call::Internal(t)) => info.call_args.push((idx, *t, s[1..=5].to_vec())),
+            Some(Call::Internal(t)) => info.call_args.push((idx, *t, s.regs[1..=5].to_vec())),
             _ => {}
         }
     }
@@ -522,6 +633,7 @@ pub fn analyze_range(
                 })
                 .collect(),
             loops: fns[f].loops.clone(),
+            call_slots: raw.call_slots.clone(),
         };
         out.snapshots.insert(*f, snap);
     }
@@ -1197,5 +1309,117 @@ mod tests {
         let stores = analyze_function(&code, &calls, 0).raw.stores;
         let values: Vec<Val> = (1..=4).map(|i| stores[&i].1.clone()).collect();
         assert_eq!(values, [consts(7), consts(7), consts(5), consts(6)]);
+    }
+
+    /// r1..r3 at the call that ends `prog`, and the stack slots recorded there.
+    fn at_last_call(prog: &[[u8; 8]]) -> ([Val; 3], BTreeMap<i64, Val>) {
+        let mut code = Code::decode(&prog.concat(), 0, 0);
+        code.model_alu = true;
+        let calls = classify_calls(&code, &HashMap::new(), &hash_table());
+        let raw = analyze_function(&code, &calls, 0).raw;
+        let last = code.instrs.len() - 1;
+        let slots = raw.call_slots.get(&last).cloned().unwrap_or_default();
+        (raw.calls[&last].clone(), slots)
+    }
+
+    const STXDW: u8 = 0x7b;
+    const LDXDW: u8 = 0x79;
+
+    #[test]
+    fn a_spilled_register_reloads_as_its_value() {
+        let (regs, _) = at_last_call(&[
+            instr(sbpf::OP_MOV64_REG, 1, 10, 0, 0),
+            instr(sbpf::OP_ADD64_IMM, 1, 0, 0, -64),
+            instr(STXDW, 10, 1, -8, 0), // spill r1 = r10 - 64
+            mov(1, 0),
+            instr(LDXDW, 2, 10, -8, 0), // reload into r2
+            syscall(CURVE),
+        ]);
+        assert_eq!(regs[1], Val::Stack(-64));
+    }
+
+    #[test]
+    fn a_narrower_store_forgets_the_slot_it_overlaps() {
+        let (regs, _) = at_last_call(&[
+            mov(1, 7),
+            instr(STXDW, 10, 1, -8, 0),
+            instr(0x72, 10, 0, -5, 9), // stb [r10 - 5], 9: inside the slot at -8
+            instr(LDXDW, 2, 10, -8, 0),
+            syscall(CURVE),
+        ]);
+        assert_eq!(regs[1], Val::Loaded(Place::Frame(-8)));
+    }
+
+    #[test]
+    fn a_slot_known_on_one_path_only_is_not_known_after_they_meet() {
+        let (regs, _) = at_last_call(&[
+            mov(1, 7),                  // 0
+            instr(0x15, 3, 0, 1, 0),    // 1: if r3 == 0 goto 3
+            instr(STXDW, 10, 1, -8, 0), // 2
+            instr(LDXDW, 2, 10, -8, 0), // 3
+            syscall(CURVE),             // 4
+        ]);
+        assert_eq!(regs[1], Val::Loaded(Place::Frame(-8)));
+    }
+
+    #[test]
+    fn a_hash_forgets_only_its_output() {
+        // Slots at -64 and -24, then sol_sha256 writing 32 bytes at r10 - 40: the slot at -24 is
+        // inside the output, the one at -64 is not.
+        let prog = [
+            mov(1, 7),
+            instr(STXDW, 10, 1, -64, 0),
+            instr(STXDW, 10, 1, -24, 0),
+            instr(sbpf::OP_MOV64_REG, 3, 10, 0, 0),
+            instr(sbpf::OP_ADD64_IMM, 3, 0, 0, -40),
+            syscall("sol_sha256"),
+            instr(LDXDW, 1, 10, -64, 0),
+            instr(LDXDW, 2, 10, -24, 0),
+            syscall(CURVE),
+        ];
+        let (regs, _) = at_last_call(&prog);
+        assert_eq!(regs[0], consts(7));
+        assert_eq!(regs[1], Val::Loaded(Place::Frame(-24)));
+    }
+
+    #[test]
+    fn an_internal_call_forgets_the_stack_it_is_passed() {
+        // r1 = r10 - 32 is passed: the slot at -16 (above it) may be written, the one at -48
+        // (below it) may not.
+        let prog = [
+            mov(2, 7),
+            instr(STXDW, 10, 2, -48, 0),
+            instr(STXDW, 10, 2, -16, 0),
+            instr(sbpf::OP_MOV64_REG, 1, 10, 0, 0),
+            instr(sbpf::OP_ADD64_IMM, 1, 0, 0, -32),
+            call_to(5, 9),
+            instr(LDXDW, 1, 10, -48, 0),
+            instr(LDXDW, 2, 10, -16, 0),
+            syscall(CURVE),
+            exit(),
+        ];
+        let mut code = Code::decode(&prog.concat(), 0, 0);
+        code.model_alu = true;
+        let calls = classify_calls(&code, &HashMap::new(), &hash_table());
+        let raw = analyze_function(&code, &calls, 0).raw;
+        assert_eq!(
+            raw.calls[&8][..2],
+            [consts(7), Val::Loaded(Place::Frame(-16))]
+        );
+    }
+
+    #[test]
+    fn a_call_records_the_slots_above_its_r1() {
+        let (_, slots) = at_last_call(&[
+            instr(sbpf::OP_MOV64_REG, 2, 10, 0, 0),
+            instr(sbpf::OP_ADD64_IMM, 2, 0, 0, -64),
+            instr(STXDW, 10, 2, -32, 0), // a slice's address
+            instr(0x7a, 10, 0, -24, 32), // stdw [r10 - 24], 32: its length
+            instr(0x7a, 10, 0, -72, 5),  // below r1: not recorded
+            instr(sbpf::OP_MOV64_REG, 1, 10, 0, 0),
+            instr(sbpf::OP_ADD64_IMM, 1, 0, 0, -32),
+            syscall("sol_sha256"),
+        ]);
+        assert_eq!(slots, [(-32, Val::Stack(-64)), (-24, consts(32))].into());
     }
 }

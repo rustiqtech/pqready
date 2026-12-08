@@ -55,7 +55,7 @@ pub fn chain_steps(
             else {
                 continue;
             };
-            if feeds_back_alone(fs, body, regs) {
+            if feeds_back_alone(fs, site, body, regs) {
                 steps.push(ChainStep {
                     address: code.vaddr_base + 8 * code.instrs[site].slot as u64,
                     syscall: syscall.clone(),
@@ -70,8 +70,12 @@ pub fn chain_steps(
 /// Whether a hash call with r1 = slice array, r2 = slice count and r3 = output has exactly one
 /// slice that receives its output, directly or copied within `body`, and no other slice of that
 /// slice's length. Every slice's length must be known, or a Merkle sibling could not be ruled out.
-fn feeds_back_alone(fs: &FnSnapshots, body: &BTreeSet<usize>, regs: &[Val; 3]) -> bool {
-    let [slices, count, output] = regs.clone().map(|v| through_spill(fs, v));
+fn feeds_back_alone(
+    fs: &FnSnapshots,
+    site: usize,
+    body: &BTreeSet<usize>,
+    [slices, count, output]: &[Val; 3],
+) -> bool {
     let (Some(array), Some(n), Some(out)) = (slices.place(), count.single(), output.place()) else {
         return false;
     };
@@ -82,13 +86,14 @@ fn feeds_back_alone(fs: &FnSnapshots, body: &BTreeSet<usize>, regs: &[Val; 3]) -
     let mut feedback = Vec::new();
     for i in 0..n {
         let Some(len) = fs
-            .slot_value(array.offset(16 * i + 8))
-            .as_ref()
+            .slot_at_call(site, array.offset(16 * i + 8))
             .and_then(|v| v.single())
         else {
             return false;
         };
-        let start = fs.slot_value(array.offset(16 * i)).and_then(|v| v.place());
+        let start = fs
+            .slot_at_call(site, array.offset(16 * i))
+            .and_then(|v| v.place());
         let receives = start.is_some_and(|a| {
             a.within(out, HASH_LEN) || out.within(a, len) || copied_into(fs, body, out, a, len)
         });
@@ -113,15 +118,6 @@ fn copied_into(
             && to.within(slice, len)
             && matches!(value, Val::Loaded(from) if from.within(out, HASH_LEN))
     })
-}
-
-/// A value reloaded from a stack slot is the value every store to that slot writes, if they
-/// agree: how a spilled argument is recovered.
-fn through_spill(fs: &FnSnapshots, v: Val) -> Val {
-    match v {
-        Val::Loaded(p @ Place::Frame(_)) => fs.slot_value(p).unwrap_or(Val::Unknown),
-        v => v,
-    }
 }
 
 /// Confirmed for chains walked inside another loop, or at two or more places (an outer loop
@@ -152,8 +148,8 @@ mod tests {
         }
     }
 
-    /// One function: a call at instruction 5 inside `loop_bodies`, with r1..r3 = `regs`, after
-    /// 8-byte stores of `slots` (stack offset, value).
+    /// One function: a call at instruction 5 inside `loop_bodies`, with r1..r3 = `regs`, and the
+    /// 8-byte stack slots `slots` (frame offset, value) known at the call.
     fn region(
         callee: Call,
         regs: [Val; 3],
@@ -162,10 +158,7 @@ mod tests {
     ) -> (Code, BTreeMap<usize, FnSnapshots>, HashMap<usize, Call>) {
         let mut fs = FnSnapshots::default();
         fs.raw_calls.insert(5, regs);
-        for (k, (offset, value)) in slots.iter().enumerate() {
-            fs.place_stores
-                .insert(100 + k, (Place::Frame(*offset), value.clone(), 8));
-        }
+        fs.call_slots.insert(5, slots.iter().cloned().collect());
         for body in loop_bodies {
             fs.loops
                 .insert(body[0], body.iter().copied().collect::<BTreeSet<_>>());
@@ -259,10 +252,9 @@ mod tests {
     }
 
     #[test]
-    fn unknown_or_disagreeing_slots_are_not_a_step() {
+    fn unknown_slots_are_not_a_step() {
         for slots in [
             vec![(-48, Stack(-32)), (-40, Unknown)],
-            vec![(-48, Stack(-32)), (-40, consts(32)), (-40, consts(64))],
             vec![(-48, Stack(-32))],
         ] {
             let found = steps(keccak(), args(1), &slots, IN_A_LOOP, &BTreeMap::new());
@@ -346,18 +338,6 @@ mod tests {
     #[test]
     fn a_copy_from_outside_the_output_is_not_feedback() {
         assert!(copy_case(4, -100).is_empty());
-    }
-
-    #[test]
-    fn a_spilled_slice_array_is_recovered_through_its_slot() {
-        let found = steps(
-            keccak(),
-            [Loaded(Place::Frame(-104)), consts(1), Stack(-32)],
-            &[(-104, Stack(-48)), (-48, Stack(-32)), (-40, consts(32))],
-            IN_A_LOOP,
-            &BTreeMap::new(),
-        );
-        assert_eq!(found.len(), 1);
     }
 
     #[test]
