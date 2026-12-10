@@ -363,13 +363,11 @@ fn read_by_program<T: for<'de> Deserialize<'de>>(
     Ok(out)
 }
 
-/// Whether a program belongs in profile.csv: some vulnerable evidence at
-/// confirmed or review confidence, or a confirmed PQ implementation.
+/// Whether a program belongs in profile.csv: some evidence, vulnerable or PQ, at confirmed or
+/// review confidence.
 fn selected(s: &SummaryEvidence) -> bool {
-    matches!(
-        s.vulnerable,
-        Some(Confidence::Confirmed | Confidence::Review)
-    ) || s.post_quantum == Some(Confidence::Confirmed)
+    let counted = |c| matches!(c, Some(Confidence::Confirmed | Confidence::Review));
+    counted(s.vulnerable) || counted(s.post_quantum)
 }
 
 /// Label columns for a program: matched by program ID first, then by its upgrade authority. Returns
@@ -547,11 +545,13 @@ pub fn run(o: &ProfileOpts) -> Result<()> {
             })
             .flat_map(|d| roles(&d))
             .collect();
+        // PQ implementations, like roles, come from confirmed or review evidence; weak rows
+        // are hints only.
         let pq_impls: BTreeSet<String> = pq
             .get(p)
             .unwrap_or(&no_pq)
             .iter()
-            .filter(|q| q.confidence == Confidence::Confirmed)
+            .filter(|q| q.confidence != Confidence::Weak)
             .map(|q| match &q.form {
                 Some(f) => format!("{} [{f}]", q.scheme),
                 None => q.scheme.clone(),
@@ -757,6 +757,7 @@ mod tests {
             "weak vulnerable evidence only"
         );
         assert!(selected(&s(None, Some(Confirmed))));
+        assert!(selected(&s(None, Some(Review))));
         assert!(!selected(&s(None, Some(Weak))), "weak PQ evidence only");
         assert!(!selected(&s(None, None)));
     }
