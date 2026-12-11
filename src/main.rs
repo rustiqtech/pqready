@@ -244,6 +244,12 @@ fn scan_one(path: &Path) -> Result<()> {
         if !v.matched.is_empty() {
             print!(" matched={}", v.matched);
         }
+        if let Some(id) = r.located_ids.iter().find(|l| l.r.name.as_str() == v.name)
+            && !id.addresses.is_empty()
+        {
+            let at: Vec<String> = id.addresses.iter().map(|a| format!("{a:#x}")).collect();
+            print!(" at={}", at.join(";"));
+        }
         println!();
     }
 
