@@ -343,6 +343,15 @@ pub fn region_facts(
             .chain(fs.lddws.values().copied())
             .collect();
 
+        // Argument register `r` holds a value not known here: not a constant, and not a stack address
+        // (whose contents `stack_id` checks).
+        let unknown = |fs: &FnSnapshots, site: usize, regs: &[Option<ConstSet>; 5], r: u8| {
+            regs[r as usize - 1].is_none()
+                && !matches!(
+                    fs.raw_calls.get(&site).map(|args| &args[r as usize - 1]),
+                    Some(Val::Stack(_))
+                )
+        };
         let unknown_argument_sites = fs
             .calls
             .iter()
@@ -354,15 +363,14 @@ pub fn region_facts(
                             .as_ref()
                             .is_none_or(|l| *l == length_32),
                     };
-                    [c.regs.0, c.regs.1]
-                        .iter()
-                        .map(|&r| &regs[r as usize - 1])
-                        .any(|r| r.is_none() || holds_address(r))
-                        && length_open
+                    [c.regs.0, c.regs.1].into_iter().any(|r| {
+                        unknown(fs, **site, regs, r) || holds_address(&regs[r as usize - 1])
+                    }) && length_open
                         && !is_compared(fs, **site, regs, c)
                 })
             })
             .count();
+        let mentions_id = !referencing.is_empty() || !chunk_set.is_disjoint(&constants);
 
         let fact = IdFacts {
             compared_sites,
@@ -371,7 +379,11 @@ pub fn region_facts(
             referencing_instructions: referencing.len(),
             points_into_own_entry,
             chunks_seen: !chunk_set.is_disjoint(&constants),
-            unknown_argument_sites,
+            unknown_argument_sites: if mentions_id {
+                unknown_argument_sites
+            } else {
+                0
+            },
         };
         facts.merge(&fact);
         facts
@@ -549,8 +561,8 @@ mod tests {
         let f = facts_for(ED25519, &region, KEY_EQ);
         assert_eq!(f.compared_sites, 0);
         assert_eq!(
-            f.unknown_argument_sites, 1,
-            "a stack address is not a constant"
+            f.unknown_argument_sites, 0,
+            "r2 is unknown, so it could be the ID's address"
         );
     }
 
