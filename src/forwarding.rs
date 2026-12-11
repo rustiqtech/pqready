@@ -31,6 +31,9 @@ pub const HASH: Target = Target {
 pub struct Comparator {
     /// The argument registers holding the two pointers, lower first.
     pub regs: (u8, u8),
+    /// Pointer loads from each of `regs` to the compared memory: 0 when the register points at it,
+    /// 1 when it points at a pointer to it (as for `&&Pubkey`).
+    pub derefs: (u8, u8),
     pub len: Len,
 }
 
@@ -68,6 +71,7 @@ pub fn compared_args(raw: &RawSnapshots) -> Option<Comparator> {
         .max_by_key(|&(_, len)| len)
         .map(|(regs, len)| Comparator {
             regs,
+            derefs: (0, 0),
             len: Len::Fixed(len),
         })
 }
@@ -118,6 +122,7 @@ fn forwarded_syscall(
 pub fn syscall_comparator(name: &str) -> Option<Comparator> {
     MEMCMP.syscalls.contains(&name).then_some(Comparator {
         regs: (1, 2),
+        derefs: (0, 0),
         len: Len::Reg(3),
     })
 }
@@ -156,16 +161,21 @@ pub fn comparators(
     }
 }
 
+/// The most pointer loads a comparator may take to reach the compared memory.
+pub const MAX_DEREFS: u8 = 1;
+
 /// The comparison a call makes in terms of the calling function's own arguments: the callee's
-/// compared registers hold two different arguments of the caller, and its length is fixed, a
-/// constant at the call, or another argument of the caller.
+/// compared registers hold two different arguments of the caller, or what they point to, and its
+/// length is fixed, a constant at the call, or another argument of the caller.
 fn passed_comparison(regs: &[Val; 5], callee: Comparator) -> Option<Comparator> {
     let own = |r: u8| match regs[r as usize - 1] {
-        Val::Entry(i, 0) => Some(i),
+        Val::Entry(i, 0) => Some((i, 0)),
+        Val::Loaded(Place::Arg(i, 0)) => Some((i, 1)),
         _ => None,
     };
-    let (a, b) = (own(callee.regs.0)?, own(callee.regs.1)?);
-    if a == b {
+    let ((a, load_a), (b, load_b)) = (own(callee.regs.0)?, own(callee.regs.1)?);
+    let (da, db) = (callee.derefs.0 + load_a, callee.derefs.1 + load_b);
+    if a == b || da.max(db) > MAX_DEREFS {
         return None;
     }
     let len = match callee.len {
@@ -175,10 +185,12 @@ fn passed_comparison(regs: &[Val; 5], callee: Comparator) -> Option<Comparator> 
             v => Len::Fixed(v.single()?),
         },
     };
-    Some(Comparator {
-        regs: (a.min(b), a.max(b)),
-        len,
-    })
+    let (regs, derefs) = if a < b {
+        ((a, b), (da, db))
+    } else {
+        ((b, a), (db, da))
+    };
+    Some(Comparator { regs, derefs, len })
 }
 
 #[cfg(test)]
@@ -451,6 +463,7 @@ mod tests {
 
     const KEY_EQ: Comparator = Comparator {
         regs: (2, 3),
+        derefs: (0, 0),
         len: Len::Fixed(32),
     };
 
@@ -471,6 +484,7 @@ mod tests {
                 10,
                 Comparator {
                     regs: (1, 2),
+                    derefs: (0, 0),
                     len: Len::Reg(3)
                 }
             )]
@@ -499,6 +513,7 @@ mod tests {
             found[&20],
             Comparator {
                 regs: (1, 3),
+                derefs: (0, 0),
                 len: Len::Fixed(32)
             }
         );
@@ -518,6 +533,49 @@ mod tests {
         );
         assert_eq!(found.keys().copied().collect::<Vec<_>>(), [0, 10, 20]);
         assert_eq!(found[&0].regs, (1, 2));
+    }
+
+    /// What argument `i` points to.
+    fn pointee(i: u8) -> Val {
+        Val::Loaded(Place::Arg(i, 0))
+    }
+
+    #[test]
+    fn passing_what_the_arguments_point_to_adds_a_pointer_load() {
+        // 20 loads *r2 and *r1 and passes them to 10's compared registers r2 and r3.
+        let regs = [Unknown, pointee(2), pointee(1), Unknown, Unknown];
+        let found = comparators_with_body(&[(20, &[(24, Call::Internal(10), regs)])], 10);
+        assert_eq!(
+            found[&20],
+            Comparator {
+                regs: (1, 2),
+                derefs: (1, 1),
+                len: Len::Fixed(32)
+            }
+        );
+    }
+
+    #[test]
+    fn pointer_loads_follow_their_registers_when_reordered() {
+        // r3 itself and what r1 points to, in 10's r2 and r3: lower register first, with its load.
+        let regs = [Unknown, Entry(3, 0), pointee(1), Unknown, Unknown];
+        let found = comparators_with_body(&[(20, &[(24, Call::Internal(10), regs)])], 10);
+        assert_eq!((found[&20].regs, found[&20].derefs), ((1, 3), (1, 0)));
+    }
+
+    #[test]
+    fn more_pointer_loads_than_the_limit_are_not_a_comparison() {
+        // 30 passes what its arguments point to into 20, which already loads once.
+        let to_10 = [Unknown, pointee(1), pointee(2), Unknown, Unknown];
+        let to_20 = [pointee(1), pointee(2), Unknown, Unknown, Unknown];
+        let found = comparators_with_body(
+            &[
+                (20, &[(24, Call::Internal(10), to_10)]),
+                (30, &[(34, Call::Internal(20), to_20)]),
+            ],
+            10,
+        );
+        assert_eq!(found.keys().copied().collect::<Vec<_>>(), [10, 20]);
     }
 
     #[test]
@@ -576,6 +634,7 @@ mod tests {
             compared_args(&r),
             Some(Comparator {
                 regs: (2, 3),
+                derefs: (0, 0),
                 len: Len::Fixed(32)
             })
         );

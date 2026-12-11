@@ -436,6 +436,22 @@ fn record(code: &Code, calls: &Calls, idx: usize, st: &State, raw: &mut RawSnaps
                 known.extend(st.slots.range(k..k + window).map(|(&k, v)| (k, v.clone())));
             }
         }
+        // One level deeper: the key a recorded slot points to, for arguments passed as a pointer to
+        // a pointer (`&&Pubkey`).
+        let pointed: Vec<i64> = known
+            .values()
+            .filter_map(|v| match v {
+                Val::Stack(k) => Some(*k),
+                _ => None,
+            })
+            .collect();
+        for k in pointed {
+            known.extend(
+                st.slots
+                    .range(k..k + KEY_MEMORY)
+                    .map(|(&k, v)| (k, v.clone())),
+            );
+        }
         if !known.is_empty() {
             raw.call_slots.insert(idx, known);
         }
@@ -1388,6 +1404,26 @@ mod tests {
     const LDXDW: u8 = 0x79;
 
     #[test]
+    fn slots_behind_a_recorded_pointer_are_recorded() {
+        // *(r10 - 64) = 7; *(r10 - 8) = r10 - 64; r2 = r10 - 8; call: r2 is a pointer to a
+        // pointer, and the slot it reaches is recorded too.
+        let (regs, slots) = at_last_call(&[
+            mov(1, 7),
+            instr(STXDW, 10, 1, -64, 0),
+            instr(sbpf::OP_MOV64_REG, 1, 10, 0, 0),
+            instr(sbpf::OP_ADD64_IMM, 1, 0, 0, -64),
+            instr(STXDW, 10, 1, -8, 0),
+            instr(sbpf::OP_MOV64_REG, 2, 10, 0, 0),
+            instr(sbpf::OP_ADD64_IMM, 2, 0, 0, -8),
+            mov(1, 0),
+            syscall(CURVE),
+        ]);
+        assert_eq!(regs[1], Val::Stack(-8));
+        assert_eq!(slots[&-8], Val::Stack(-64));
+        assert_eq!(slots[&-64], consts(7));
+    }
+
+    #[test]
     fn a_spilled_register_reloads_as_its_value() {
         let (regs, _) = at_last_call(&[
             instr(sbpf::OP_MOV64_REG, 1, 10, 0, 0),
@@ -1592,6 +1628,7 @@ mod tests {
             compares(&prog),
             Some(Comparator {
                 regs: (1, 2),
+                derefs: (0, 0),
                 len: Len::Fixed(16)
             })
         );

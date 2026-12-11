@@ -179,7 +179,7 @@ pub struct IdFacts {
     pub points_into_own_entry: bool,
     /// Some inline chunk of the ID appears as a jump operand, xor operand or lddw value.
     pub chunks_seen: bool,
-    /// Call sites where a needed argument is not constant on every path.
+    /// Unresolved compare sites in functions that mention this ID.
     pub unknown_argument_sites: usize,
 }
 
@@ -232,31 +232,41 @@ pub fn region_facts(
         Some(Call::Internal(i)) => comparators.get(i).copied(),
         _ => None,
     };
-    // Argument register `r` points at the ID assembled on the stack: a frame address whose four
-    // 8-byte slots hold the ID's chunks, in order, at the call.
-    let stack_id = |fs: &FnSnapshots, site: usize, r: u8| match fs
-        .raw_calls
-        .get(&site)
-        .map(|args| &args[r as usize - 1])
-    {
-        Some(Val::Stack(k)) => (0..4).all(|i| {
+
+    // The ID's four chunks, in order, in the 8-byte stack slots from frame offset `k` at the call:
+    // the ID assembled on the stack.
+    let chunks_at = |fs: &FnSnapshots, site: usize, k: i64| {
+        (0..4).all(|i| {
             fs.slot_at_call(site, Place::Frame(k + 8 * i))
                 .and_then(|v| v.single())
                 == Some(id.chunks[i as usize])
-        }),
-        _ => false,
+        })
     };
-    // Argument register `r` holds the ID: one of its data addresses, or its copy on the stack.
-    let holds_id = |fs: &FnSnapshots, site: usize, regs: &[Option<ConstSet>; 5], r: u8| {
-        holds_address(&regs[r as usize - 1]) || stack_id(fs, site, r)
-    };
+    // Argument register `r`, after `derefs` pointer loads, reaches the ID: one of its data
+    // addresses, or its copy on the stack. With one load, `r` is a stack address whose slot holds
+    // such a pointer.
+    let holds_id =
+        |fs: &FnSnapshots, site: usize, regs: &[Option<ConstSet>; 5], r: u8, derefs: u8| {
+            let arg = fs.raw_calls.get(&site).map(|args| &args[r as usize - 1]);
+            match (derefs, arg) {
+                (0, Some(Val::Stack(k))) => chunks_at(fs, site, *k),
+                (0, _) => holds_address(&regs[r as usize - 1]),
+                (1, Some(Val::Stack(k))) => match fs.slot_at_call(site, Place::Frame(*k)) {
+                    Some(Val::Consts(s)) => !s.is_disjoint(&addresses),
+                    Some(Val::Stack(p)) => chunks_at(fs, site, p),
+                    _ => false,
+                },
+                _ => false,
+            }
+        };
     let compares_32 = |c: Comparator, regs: &[Option<ConstSet>; 5]| match c.len {
         Len::Fixed(n) => n == 32,
         Len::Reg(r) => regs[r as usize - 1].as_ref() == Some(&length_32),
     };
     let is_compared =
         |fs: &FnSnapshots, site: usize, regs: &[Option<ConstSet>; 5], c: Comparator| {
-            (holds_id(fs, site, regs, c.regs.0) || holds_id(fs, site, regs, c.regs.1))
+            (holds_id(fs, site, regs, c.regs.0, c.derefs.0)
+                || holds_id(fs, site, regs, c.regs.1, c.derefs.1))
                 && compares_32(c, regs)
         };
 
@@ -522,6 +532,7 @@ mod tests {
 
     const KEY_EQ: Comparator = Comparator {
         regs: (1, 2),
+        derefs: (0, 0),
         len: Len::Fixed(32),
     };
 
@@ -579,6 +590,7 @@ mod tests {
         let region = one_call(Call::Internal(100), raw, resolved, &id_on_stack(-96, None));
         let short = Comparator {
             regs: (1, 2),
+            derefs: (0, 0),
             len: Len::Fixed(16),
         };
         assert_eq!(facts_for(ED25519, &region, short).compared_sites, 0);
@@ -589,6 +601,42 @@ mod tests {
         let (raw, resolved) = stack_call(None);
         let region = one_call(Call::Internal(100), raw, resolved, &id_on_stack(-96, None));
         assert_eq!(facts_for(SYSVAR, &region, KEY_EQ).compared_sites, 0);
+    }
+
+    /// r2 = frame offset -24, whose slot points to the ID's copy at -1624 (`&&ID`).
+    fn pointer_to_stack_id() -> (BTreeMap<usize, FnSnapshots>, Calls) {
+        let raw = [
+            Val::Unknown,
+            Val::Stack(-24),
+            Val::Unknown,
+            Val::Unknown,
+            Val::Unknown,
+        ];
+        let mut slots = id_on_stack(-1624, None);
+        slots.push((-24, Val::Stack(-1624)));
+        one_call(Call::Internal(100), raw, [const { None }; 5], &slots)
+    }
+
+    #[test]
+    fn id_behind_a_pointer_compared_by_a_comparator_that_loads_it() {
+        let loads = Comparator {
+            regs: (1, 2),
+            derefs: (1, 1),
+            len: Len::Fixed(32),
+        };
+        assert_eq!(
+            facts_for(ED25519, &pointer_to_stack_id(), loads).compared_sites,
+            1
+        );
+    }
+
+    #[test]
+    fn a_pointer_to_the_id_is_not_the_id() {
+        // The same call, to a comparator that compares the pointers' own slots.
+        assert_eq!(
+            facts_for(ED25519, &pointer_to_stack_id(), KEY_EQ).compared_sites,
+            0
+        );
     }
 
     /// A file of `len` filler bytes with the given IDs written at the given offsets.
