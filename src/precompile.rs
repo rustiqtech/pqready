@@ -1,7 +1,8 @@
 //! Locator of programs that verify signatures through precompiles
 
 use crate::{
-    constprop::{ConstSet, FnSnapshots},
+    constprop::{ConstSet, FnSnapshots, Place, Val},
+    forwarding::{self, Comparator, Len},
     keys,
     regions::DataRegion,
     sbpf::{Call, Calls},
@@ -211,7 +212,7 @@ pub fn region_facts(
     id: &LocatedId,
     snapshots: &BTreeMap<usize, FnSnapshots>,
     calls: &Calls,
-    wrappers: &BTreeMap<usize, String>,
+    comparators: &BTreeMap<usize, Comparator>,
 ) -> IdFacts {
     const REGISTER_PAIRS: [(usize, usize); 6] = [(0, 1), (0, 2), (1, 0), (1, 2), (2, 0), (2, 1)];
 
@@ -225,20 +226,47 @@ pub fn region_facts(
     };
     let chunk_set: ConstSet = id.chunks.into();
     let length_32 = ConstSet::from([32]);
-    let is_compare_site = |site: &usize| match calls.get(site) {
-        Some(Call::Syscall { name, .. }) => name == "sol_memcmp_",
-        Some(Call::Internal(i)) => wrappers.contains_key(i),
+    // The comparison a call makes: `sol_memcmp_`, or a call to a comparing function.
+    let comparator_at = |site: &usize| match calls.get(site) {
+        Some(Call::Syscall { name, .. }) => forwarding::syscall_comparator(name),
+        Some(Call::Internal(i)) => comparators.get(i).copied(),
+        _ => None,
+    };
+    // Argument register `r` points at the ID assembled on the stack: a frame address whose four
+    // 8-byte slots hold the ID's chunks, in order, at the call.
+    let stack_id = |fs: &FnSnapshots, site: usize, r: u8| match fs
+        .raw_calls
+        .get(&site)
+        .map(|args| &args[r as usize - 1])
+    {
+        Some(Val::Stack(k)) => (0..4).all(|i| {
+            fs.slot_at_call(site, Place::Frame(k + 8 * i))
+                .and_then(|v| v.single())
+                == Some(id.chunks[i as usize])
+        }),
         _ => false,
     };
-    let is_compared = |regs: &[Option<ConstSet>; 5]| {
-        (regs[..2].iter().any(holds_address)) && regs[2].as_ref() == Some(&length_32)
+    // Argument register `r` holds the ID: one of its data addresses, or its copy on the stack.
+    let holds_id = |fs: &FnSnapshots, site: usize, regs: &[Option<ConstSet>; 5], r: u8| {
+        holds_address(&regs[r as usize - 1]) || stack_id(fs, site, r)
     };
+    let compares_32 = |c: Comparator, regs: &[Option<ConstSet>; 5]| match c.len {
+        Len::Fixed(n) => n == 32,
+        Len::Reg(r) => regs[r as usize - 1].as_ref() == Some(&length_32),
+    };
+    let is_compared =
+        |fs: &FnSnapshots, site: usize, regs: &[Option<ConstSet>; 5], c: Comparator| {
+            (holds_id(fs, site, regs, c.regs.0) || holds_id(fs, site, regs, c.regs.1))
+                && compares_32(c, regs)
+        };
 
     let step = |mut facts: IdFacts, fs: &FnSnapshots| {
         let compared_sites = fs
             .calls
             .iter()
-            .filter(|(site, regs)| is_compare_site(site) && is_compared(regs))
+            .filter(|(site, regs)| {
+                comparator_at(site).is_some_and(|c| is_compared(fs, **site, regs, c))
+            })
             .count();
 
         let operands = fs.jumps.values().chain(fs.xors.values());
@@ -254,7 +282,7 @@ pub fn region_facts(
             .calls
             .iter()
             .filter(|(site, regs)| {
-                matches!(calls.get(site), Some(Call::Internal(i)) if !wrappers.contains_key(i))
+                matches!(calls.get(site), Some(Call::Internal(i)) if !comparators.contains_key(i))
                     && (REGISTER_PAIRS.into_iter().any(|(r1, r2)| {
                         holds_address(&regs[r1]) && regs[r2].as_ref() == Some(&length_32)
                     }))
@@ -319,10 +347,20 @@ pub fn region_facts(
             .calls
             .iter()
             .filter(|(site, regs)| {
-                is_compare_site(site)
-                    && (regs[..2].iter().any(|r| r.is_none() || holds_address(r)))
-                    && (regs[2].is_none() || regs[2].as_ref() == Some(&length_32))
-                    && !is_compared(regs)
+                comparator_at(site).is_some_and(|c| {
+                    let length_open = match c.len {
+                        Len::Fixed(n) => n == 32,
+                        Len::Reg(r) => regs[r as usize - 1]
+                            .as_ref()
+                            .is_none_or(|l| *l == length_32),
+                    };
+                    [c.regs.0, c.regs.1]
+                        .iter()
+                        .map(|&r| &regs[r as usize - 1])
+                        .any(|r| r.is_none() || holds_address(r))
+                        && length_open
+                        && !is_compared(fs, **site, regs, c)
+                })
             })
             .count();
 
@@ -413,6 +451,132 @@ mod tests {
         let hits = find_refs(&blob, &ns);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].0.name, RefName::Secp256r1Precompile);
+    }
+
+    /// One function with one call, at instruction 5, to `callee`: r1..r5 as `raw` before parameters
+    /// are resolved, as `resolved` after, and the stack slots `slots` known at the call.
+    fn one_call(
+        callee: Call,
+        raw: [Val; 5],
+        resolved: [Option<ConstSet>; 5],
+        slots: &[(i64, Val)],
+    ) -> (BTreeMap<usize, FnSnapshots>, Calls) {
+        let mut fs = FnSnapshots::default();
+        fs.raw_calls.insert(5, raw);
+        fs.calls.insert(5, resolved);
+        fs.call_slots.insert(5, slots.iter().cloned().collect());
+        ([(0, fs)].into(), [(5, callee)].into_iter().collect())
+    }
+
+    /// The Ed25519 ID's chunks in the four 8-byte slots from frame offset `k`, with chunk `wrong`
+    /// (if any) replaced.
+    fn id_on_stack(k: i64, wrong: Option<usize>) -> Vec<(i64, Val)> {
+        let ids = locate_ids(&[], &[], &decoded_refs());
+        (0..4)
+            .map(|i| {
+                let c = ids[ED25519].chunks[i] ^ i64::from(wrong == Some(i));
+                (k + 8 * i as i64, Val::Consts([c].into()))
+            })
+            .collect()
+    }
+
+    /// r1 = the ID's copy at frame offset -96, r2 = another key, r3 = `len`.
+    fn stack_call(len: Option<i64>) -> ([Val; 5], [Option<ConstSet>; 5]) {
+        let raw = [
+            Val::Stack(-96),
+            Val::Unknown,
+            Val::Unknown,
+            Val::Unknown,
+            Val::Unknown,
+        ];
+        let resolved = [None, None, len.map(|n| [n].into()), None, None];
+        (raw, resolved)
+    }
+
+    /// Facts for ID `which` in the region, with one comparing function at 100.
+    fn facts_for(
+        which: usize,
+        region: &(BTreeMap<usize, FnSnapshots>, Calls),
+        compares_at_100: Comparator,
+    ) -> IdFacts {
+        let ids = locate_ids(&[], &[], &decoded_refs());
+        region_facts(
+            &ids[which],
+            &region.0,
+            &region.1,
+            &[(100, compares_at_100)].into(),
+        )
+    }
+
+    const KEY_EQ: Comparator = Comparator {
+        regs: (1, 2),
+        len: Len::Fixed(32),
+    };
+
+    fn memcmp() -> Call {
+        Call::Syscall {
+            name: "sol_memcmp_".into(),
+            via_reloc: true,
+        }
+    }
+
+    #[test]
+    fn id_on_the_stack_compared_by_a_comparator() {
+        let (raw, resolved) = stack_call(None);
+        let region = one_call(Call::Internal(100), raw, resolved, &id_on_stack(-96, None));
+        let f = facts_for(ED25519, &region, KEY_EQ);
+        assert_eq!(f.compared_sites, 1);
+        assert_eq!(f.unknown_argument_sites, 0);
+        assert_eq!(rule_for(&f, 0), Rule::IdCompared);
+    }
+
+    #[test]
+    fn id_on_the_stack_compared_by_memcmp_over_32_bytes() {
+        let (raw, resolved) = stack_call(Some(32));
+        let region = one_call(memcmp(), raw, resolved, &id_on_stack(-96, None));
+        assert_eq!(facts_for(ED25519, &region, KEY_EQ).compared_sites, 1);
+    }
+
+    #[test]
+    fn one_wrong_chunk_is_not_the_id() {
+        let (raw, resolved) = stack_call(None);
+        let region = one_call(
+            Call::Internal(100),
+            raw,
+            resolved,
+            &id_on_stack(-96, Some(2)),
+        );
+        let f = facts_for(ED25519, &region, KEY_EQ);
+        assert_eq!(f.compared_sites, 0);
+        assert_eq!(
+            f.unknown_argument_sites, 1,
+            "a stack address is not a constant"
+        );
+    }
+
+    #[test]
+    fn chunks_elsewhere_on_the_stack_are_not_the_argument() {
+        let (raw, resolved) = stack_call(None);
+        let region = one_call(Call::Internal(100), raw, resolved, &id_on_stack(-64, None));
+        assert_eq!(facts_for(ED25519, &region, KEY_EQ).compared_sites, 0);
+    }
+
+    #[test]
+    fn a_comparison_of_another_length_is_not_an_id_comparison() {
+        let (raw, resolved) = stack_call(None);
+        let region = one_call(Call::Internal(100), raw, resolved, &id_on_stack(-96, None));
+        let short = Comparator {
+            regs: (1, 2),
+            len: Len::Fixed(16),
+        };
+        assert_eq!(facts_for(ED25519, &region, short).compared_sites, 0);
+    }
+
+    #[test]
+    fn another_ids_chunks_do_not_count() {
+        let (raw, resolved) = stack_call(None);
+        let region = one_call(Call::Internal(100), raw, resolved, &id_on_stack(-96, None));
+        assert_eq!(facts_for(SYSVAR, &region, KEY_EQ).compared_sites, 0);
     }
 
     /// A file of `len` filler bytes with the given IDs written at the given offsets.

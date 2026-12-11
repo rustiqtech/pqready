@@ -114,6 +114,73 @@ fn forwarded_syscall(
     })
 }
 
+/// The comparison a syscall makes: `sol_memcmp_` compares r1 and r2 over r3 bytes.
+pub fn syscall_comparator(name: &str) -> Option<Comparator> {
+    MEMCMP.syscalls.contains(&name).then_some(Comparator {
+        regs: (1, 2),
+        len: Len::Reg(3),
+    })
+}
+
+/// The functions in this code region that compare memory through two of their arguments: in their
+/// own body (`FnSnapshots::compares_args`), or by passing two of their arguments to the compared
+/// registers of `sol_memcmp_` or of another such function. A length the callee takes from a
+/// register is the caller's own argument (still taken from a register) or a constant (now fixed).
+pub fn comparators(
+    snapshots: &BTreeMap<usize, FnSnapshots>,
+    calls: &Calls,
+) -> BTreeMap<usize, Comparator> {
+    let mut found: BTreeMap<usize, Comparator> = snapshots
+        .iter()
+        .filter_map(|(e, fs)| fs.compares_args.map(|c| (*e, c)))
+        .collect();
+    loop {
+        let new: Vec<(usize, Comparator)> = snapshots
+            .iter()
+            .filter(|(e, _)| !found.contains_key(*e))
+            .filter_map(|(e, fs)| {
+                fs.raw_calls.iter().find_map(|(site, regs)| {
+                    let callee = match calls.get(site)? {
+                        Call::Syscall { name, .. } => syscall_comparator(name)?,
+                        Call::Internal(i) => *found.get(i)?,
+                        _ => return None,
+                    };
+                    passed_comparison(regs, callee).map(|c| (*e, c))
+                })
+            })
+            .collect();
+        if new.is_empty() {
+            return found;
+        }
+        found.extend(new);
+    }
+}
+
+/// The comparison a call makes in terms of the calling function's own arguments: the callee's
+/// compared registers hold two different arguments of the caller, and its length is fixed, a
+/// constant at the call, or another argument of the caller.
+fn passed_comparison(regs: &[Val; 5], callee: Comparator) -> Option<Comparator> {
+    let own = |r: u8| match regs[r as usize - 1] {
+        Val::Entry(i, 0) => Some(i),
+        _ => None,
+    };
+    let (a, b) = (own(callee.regs.0)?, own(callee.regs.1)?);
+    if a == b {
+        return None;
+    }
+    let len = match callee.len {
+        Len::Fixed(n) => Len::Fixed(n),
+        Len::Reg(r) => match &regs[r as usize - 1] {
+            Val::Entry(i, 0) => Len::Reg(*i),
+            v => Len::Fixed(v.single()?),
+        },
+    };
+    Some(Comparator {
+        regs: (a.min(b), a.max(b)),
+        len,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,6 +447,92 @@ mod tests {
     fn recursion_terminates() {
         // 10 forwards to itself only: never a wrapper, and the loop ends.
         assert!(wrapper_set(&[(10, &[(14, Call::Internal(10), FORWARDS)])]).is_empty());
+    }
+
+    const KEY_EQ: Comparator = Comparator {
+        regs: (2, 3),
+        len: Len::Fixed(32),
+    };
+
+    /// The comparators found in a region whose function at `body_entry` compares (2, 3) over 32
+    /// bytes in its own body.
+    fn comparators_with_body(fns: &[Function], body_entry: usize) -> BTreeMap<usize, Comparator> {
+        let (mut s, c) = region(fns);
+        s.entry(body_entry).or_default().compares_args = Some(KEY_EQ);
+        comparators(&s, &c)
+    }
+
+    #[test]
+    fn memcmp_wrapper_compares_through_r1_and_r2_over_r3() {
+        let (s, c) = region(&[(10, &[(14, memcmp(), FORWARDS)])]);
+        assert_eq!(
+            comparators(&s, &c),
+            [(
+                10,
+                Comparator {
+                    regs: (1, 2),
+                    len: Len::Reg(3)
+                }
+            )]
+            .into()
+        );
+    }
+
+    #[test]
+    fn memcmp_with_a_constant_length_is_a_fixed_comparison() {
+        let regs = [Entry(1, 0), Entry(2, 0), consts(32), Unknown, Unknown];
+        let (s, c) = region(&[(10, &[(14, memcmp(), regs)])]);
+        assert_eq!(comparators(&s, &c)[&10].len, Len::Fixed(32));
+    }
+
+    #[test]
+    fn a_body_comparison_is_a_comparator() {
+        assert_eq!(comparators_with_body(&[], 10), [(10, KEY_EQ)].into());
+    }
+
+    #[test]
+    fn wrapper_maps_the_compared_registers_to_its_own() {
+        // 20 passes its r3 and r1 to 10's compared registers r2 and r3.
+        let regs = [Unknown, Entry(3, 0), Entry(1, 0), Unknown, Unknown];
+        let found = comparators_with_body(&[(20, &[(24, Call::Internal(10), regs)])], 10);
+        assert_eq!(
+            found[&20],
+            Comparator {
+                regs: (1, 3),
+                len: Len::Fixed(32)
+            }
+        );
+    }
+
+    #[test]
+    fn wrapper_of_a_comparator_at_a_higher_index() {
+        // 0 calls 20 calls 10: found on the second pass.
+        let to_20 = [Unknown, Entry(1, 0), Entry(2, 0), Unknown, Unknown];
+        let to_10 = [Unknown, Entry(2, 0), Entry(3, 0), Unknown, Unknown];
+        let found = comparators_with_body(
+            &[
+                (0, &[(3, Call::Internal(20), to_20)]),
+                (20, &[(24, Call::Internal(10), to_10)]),
+            ],
+            10,
+        );
+        assert_eq!(found.keys().copied().collect::<Vec<_>>(), [0, 10, 20]);
+        assert_eq!(found[&0].regs, (1, 2));
+    }
+
+    #[test]
+    fn passing_something_other_than_own_arguments_is_not_a_comparison() {
+        // The same argument twice, and a constant, in the compared registers.
+        let same = [Unknown, Entry(1, 0), Entry(1, 0), Unknown, Unknown];
+        let constant = [Unknown, Entry(1, 0), consts(5), Unknown, Unknown];
+        let found = comparators_with_body(
+            &[
+                (20, &[(24, Call::Internal(10), same)]),
+                (30, &[(34, Call::Internal(10), constant)]),
+            ],
+            10,
+        );
+        assert_eq!(found.keys().copied().collect::<Vec<_>>(), [10]);
     }
 
     /// Raw snapshots whose jumps compare these operand pairs.

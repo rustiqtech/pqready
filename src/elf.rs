@@ -366,13 +366,13 @@ pub fn scan_elf(
         report.roots_found |= roots_found;
 
         let res = constprop::analyze_range(code, &calls, &roots);
-        let memcmp_wrappers = forwarding::wrappers(&res.snapshots, &calls, &forwarding::MEMCMP);
+        let comparators = forwarding::comparators(&res.snapshots, &calls);
         for (id, f) in report.located_ids.iter().zip(facts.iter_mut()) {
             f.merge(&precompile::region_facts(
                 id,
                 &res.snapshots,
                 &calls,
-                &memcmp_wrappers,
+                &comparators,
             ));
         }
         let hash_wrappers = forwarding::wrappers(&res.snapshots, &calls, &forwarding::HASH);
