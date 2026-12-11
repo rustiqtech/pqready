@@ -19,7 +19,7 @@
 //!   syscall yields a constant; otherwise the site counts as unknown.
 
 use crate::{
-    forwarding::{self, Comparator},
+    forwarding::{self, ComparedArgs},
     loops,
     sbpf::{self, Call, Calls, Code, Instr},
 };
@@ -354,10 +354,11 @@ pub struct FnSnapshots {
     pub loops: BTreeMap<usize, BTreeSet<usize>>,
     /// At each call whose r1 is a stack address: the known 8-byte slots from there up.
     pub call_slots: BTreeMap<usize, BTreeMap<i64, Val>>,
-    /// The comparison this function's own body makes between two of its pointer arguments: 8-byte
-    /// loads at the same offsets through both, compared as jump or xor operands, at offsets i·8
-    /// with no gaps.
-    pub compares_args: Option<Comparator>,
+    /// The arguments this function's own body compares: 8-byte loads at the same offsets through
+    /// two of them, compared as jump or xor operands, at offsets i·8 with no gaps. Each of the two
+    /// counts, with no pointer loads. Comparisons made through calls are added by
+    /// `forwarding::comparators`.
+    pub compares_args: ComparedArgs,
 }
 
 impl FnSnapshots {
@@ -752,7 +753,7 @@ fn add_sets(a: &Val, b: &Val) -> Val {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::forwarding::{Comparator, Len};
+    use crate::forwarding::{ComparedArg, Len};
     use crate::sbpf::{Code, RelocCalls, classify_calls};
     use crate::syscalls::{hash_table, syscall_hash};
 
@@ -1604,10 +1605,10 @@ mod tests {
         assert_eq!(cur.slots, state(&[], &[(-8, consts_of(&[1, 2]))]).slots);
     }
 
-    /// The comparison found in a one-function program.
-    fn compares(prog: &[[u8; 8]]) -> Option<Comparator> {
+    /// The arguments compared in a one-function program.
+    fn compares(prog: &[[u8; 8]]) -> ComparedArgs {
         let (_, r) = snaps(prog, &[0], true);
-        r.snapshots[&0].compares_args
+        r.snapshots[&0].compares_args.clone()
     }
 
     #[test]
@@ -1626,11 +1627,13 @@ mod tests {
         ];
         assert_eq!(
             compares(&prog),
-            Some(Comparator {
-                regs: (1, 2),
-                derefs: (0, 0),
-                len: Len::Fixed(16)
-            })
+            [1, 2]
+                .map(|reg| ComparedArg {
+                    reg,
+                    derefs: 0,
+                    len: Len::Fixed(16)
+                })
+                .into()
         );
     }
 }

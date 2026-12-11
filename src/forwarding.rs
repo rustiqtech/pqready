@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub struct Target {
     pub syscalls: &'static [&'static str],
-    /// Whether r1..r3 at a call are this function's own arguments, in an order the syscall accepts.
+    /// Whether r1..r5 at a call are this function's own arguments, in an order the syscall accepts.
     pub forwards: fn(&[Val; 5]) -> bool,
 }
 
@@ -26,18 +26,17 @@ pub const HASH: Target = Target {
     forwards: |r| r[..3] == [Val::Entry(1, 0), Val::Entry(2, 0), Val::Entry(3, 0)],
 };
 
-/// A function that compares memory through two of its arguments.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Comparator {
-    /// The argument registers holding the two pointers, lower first.
-    pub regs: (u8, u8),
-    /// Pointer loads from each of `regs` to the compared memory: 0 when the register points at it,
-    /// 1 when it points at a pointer to it (as for `&&Pubkey`).
-    pub derefs: (u8, u8),
+/// A function that compares memory through its argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ComparedArg {
+    pub reg: u8,
+    pub derefs: u8,
     pub len: Len,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub type ComparedArgs = BTreeSet<ComparedArg>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Len {
     /// Fixed in the body: 8 bytes per unrolled pair.
     Fixed(i64),
@@ -46,7 +45,7 @@ pub enum Len {
 }
 
 /// The argument pair a function compares in unrolled 8-byte steps from offset 0, if any.
-pub fn compared_args(raw: &RawSnapshots) -> Option<Comparator> {
+pub fn compared_args(raw: &RawSnapshots) -> ComparedArgs {
     let mut offsets: BTreeMap<(u8, u8), BTreeSet<i64>> = BTreeMap::new();
     for [a, b] in raw.jumps.values().chain(raw.xors.values()) {
         if let (Val::Loaded(Place::Arg(i, x)), Val::Loaded(Place::Arg(j, y))) = (a, b)
@@ -69,11 +68,17 @@ pub fn compared_args(raw: &RawSnapshots) -> Option<Comparator> {
                 .then_some((regs, 8 * n))
         })
         .max_by_key(|&(_, len)| len)
-        .map(|(regs, len)| Comparator {
-            regs,
-            derefs: (0, 0),
-            len: Len::Fixed(len),
+        .map(|((a, b), len)| {
+            [a, b]
+                .into_iter()
+                .map(|reg| ComparedArg {
+                    reg,
+                    derefs: 0,
+                    len: Len::Fixed(len),
+                })
+                .collect()
         })
+        .unwrap_or_default()
 }
 
 /// The functions in this code region that forward their arguments to one of `target`'s syscalls,
@@ -119,78 +124,82 @@ fn forwarded_syscall(
 }
 
 /// The comparison a syscall makes: `sol_memcmp_` compares r1 and r2 over r3 bytes.
-pub fn syscall_comparator(name: &str) -> Option<Comparator> {
-    MEMCMP.syscalls.contains(&name).then_some(Comparator {
-        regs: (1, 2),
-        derefs: (0, 0),
-        len: Len::Reg(3),
-    })
+pub fn syscall_compared_args(name: &str) -> ComparedArgs {
+    if !MEMCMP.syscalls.contains(&name) {
+        return BTreeSet::new();
+    }
+    [1, 2]
+        .map(|reg| ComparedArg {
+            reg,
+            derefs: 0,
+            len: Len::Reg(3),
+        })
+        .into()
 }
 
-/// The functions in this code region that compare memory through two of their arguments: in their
-/// own body (`FnSnapshots::compares_args`), or by passing two of their arguments to the compared
-/// registers of `sol_memcmp_` or of another such function. A length the callee takes from a
-/// register is the caller's own argument (still taken from a register) or a constant (now fixed).
+/// What each function in this code region compares: its own body's comparison and every argument it
+/// passes, or whose pointee it passes, to a register that `sol_memcmp_` or another function
+/// compares.
 pub fn comparators(
     snapshots: &BTreeMap<usize, FnSnapshots>,
     calls: &Calls,
-) -> BTreeMap<usize, Comparator> {
-    let mut found: BTreeMap<usize, Comparator> = snapshots
-        .iter()
-        .filter_map(|(e, fs)| fs.compares_args.map(|c| (*e, c)))
-        .collect();
+) -> BTreeMap<usize, ComparedArgs> {
+    let mut found: BTreeMap<usize, ComparedArgs> = BTreeMap::new();
+    // Sets only grow, and are bounded (five registers, MAX_DEREFS, the lengths seen), so the
+    // passes end.
     loop {
-        let new: Vec<(usize, Comparator)> = snapshots
-            .iter()
-            .filter(|(e, _)| !found.contains_key(*e))
-            .filter_map(|(e, fs)| {
-                fs.raw_calls.iter().find_map(|(site, regs)| {
-                    let callee = match calls.get(site)? {
-                        Call::Syscall { name, .. } => syscall_comparator(name)?,
-                        Call::Internal(i) => *found.get(i)?,
-                        _ => return None,
-                    };
-                    passed_comparison(regs, callee).map(|c| (*e, c))
-                })
-            })
-            .collect();
-        if new.is_empty() {
+        let mut changed = false;
+        for (e, fs) in snapshots {
+            let callee_args = |site: &usize| match calls.get(site) {
+                Some(Call::Syscall { name, .. }) => syscall_compared_args(name),
+                Some(Call::Internal(i)) => found.get(i).cloned().unwrap_or_default(),
+                _ => ComparedArgs::new(),
+            };
+            let args: ComparedArgs = fs
+                .compares_args
+                .iter()
+                .copied()
+                .chain(fs.raw_calls.iter().flat_map(|(site, regs)| {
+                    callee_args(site)
+                        .into_iter()
+                        .filter_map(move |c| passed_compared_arg(regs, c))
+                }))
+                .collect();
+            if !args.is_empty() && found.get(e) != Some(&args) {
+                found.insert(*e, args);
+                changed = true;
+            }
+        }
+        if !changed {
             return found;
         }
-        found.extend(new);
     }
 }
 
-/// The most pointer loads a comparator may take to reach the compared memory.
+/// The most pointer loads allowed on the way to compared memory.
 pub const MAX_DEREFS: u8 = 1;
 
-/// The comparison a call makes in terms of the calling function's own arguments: the callee's
-/// compared registers hold two different arguments of the caller, or what they point to, and its
-/// length is fixed, a constant at the call, or another argument of the caller.
-fn passed_comparison(regs: &[Val; 5], callee: Comparator) -> Option<Comparator> {
-    let own = |r: u8| match regs[r as usize - 1] {
-        Val::Entry(i, 0) => Some((i, 0)),
-        Val::Loaded(Place::Arg(i, 0)) => Some((i, 1)),
-        _ => None,
+/// The callee's fact `c` in terms of the calling function's own arguments: register `c.reg` holds
+/// one of the caller's arguments, or what it points to, and the length is fixed, a constant at the
+/// call, or another of the caller's arguments.
+fn passed_compared_arg(regs: &[Val; 5], c: ComparedArg) -> Option<ComparedArg> {
+    let (reg, load) = match regs[c.reg as usize - 1] {
+        Val::Entry(i, 0) => (i, 0),
+        Val::Loaded(Place::Arg(i, 0)) => (i, 1),
+        _ => return None,
     };
-    let ((a, load_a), (b, load_b)) = (own(callee.regs.0)?, own(callee.regs.1)?);
-    let (da, db) = (callee.derefs.0 + load_a, callee.derefs.1 + load_b);
-    if a == b || da.max(db) > MAX_DEREFS {
+    let derefs = c.derefs + load;
+    if derefs > MAX_DEREFS {
         return None;
     }
-    let len = match callee.len {
+    let len = match c.len {
         Len::Fixed(n) => Len::Fixed(n),
         Len::Reg(r) => match &regs[r as usize - 1] {
             Val::Entry(i, 0) => Len::Reg(*i),
             v => Len::Fixed(v.single()?),
         },
     };
-    let (regs, derefs) = if a < b {
-        ((a, b), (da, db))
-    } else {
-        ((b, a), (db, da))
-    };
-    Some(Comparator { regs, derefs, len })
+    Some(ComparedArg { reg, derefs, len })
 }
 
 #[cfg(test)]
@@ -461,34 +470,26 @@ mod tests {
         assert!(wrapper_set(&[(10, &[(14, Call::Internal(10), FORWARDS)])]).is_empty());
     }
 
-    const KEY_EQ: Comparator = Comparator {
-        regs: (2, 3),
-        derefs: (0, 0),
-        len: Len::Fixed(32),
-    };
+    /// A fact: argument `reg`, after `derefs` pointer loads, compared over `len`.
+    fn fact(reg: u8, derefs: u8, len: Len) -> ComparedArg {
+        ComparedArg { reg, derefs, len }
+    }
 
-    /// The comparators found in a region whose function at `body_entry` compares (2, 3) over 32
+    /// The comparisons found in a region whose function at `body_entry` compares r2 and r3 over 32
     /// bytes in its own body.
-    fn comparators_with_body(fns: &[Function], body_entry: usize) -> BTreeMap<usize, Comparator> {
+    fn comparators_with_body(fns: &[Function], body_entry: usize) -> BTreeMap<usize, ComparedArgs> {
         let (mut s, c) = region(fns);
-        s.entry(body_entry).or_default().compares_args = Some(KEY_EQ);
+        s.entry(body_entry).or_default().compares_args =
+            [fact(2, 0, Len::Fixed(32)), fact(3, 0, Len::Fixed(32))].into();
         comparators(&s, &c)
     }
 
     #[test]
-    fn memcmp_wrapper_compares_through_r1_and_r2_over_r3() {
+    fn memcmp_wrapper_compares_r1_and_r2_over_r3() {
         let (s, c) = region(&[(10, &[(14, memcmp(), FORWARDS)])]);
         assert_eq!(
-            comparators(&s, &c),
-            [(
-                10,
-                Comparator {
-                    regs: (1, 2),
-                    derefs: (0, 0),
-                    len: Len::Reg(3)
-                }
-            )]
-            .into()
+            comparators(&s, &c)[&10],
+            [fact(1, 0, Len::Reg(3)), fact(2, 0, Len::Reg(3))].into()
         );
     }
 
@@ -496,31 +497,42 @@ mod tests {
     fn memcmp_with_a_constant_length_is_a_fixed_comparison() {
         let regs = [Entry(1, 0), Entry(2, 0), consts(32), Unknown, Unknown];
         let (s, c) = region(&[(10, &[(14, memcmp(), regs)])]);
-        assert_eq!(comparators(&s, &c)[&10].len, Len::Fixed(32));
+        assert!(
+            comparators(&s, &c)[&10]
+                .iter()
+                .all(|a| a.len == Len::Fixed(32))
+        );
     }
 
     #[test]
-    fn a_body_comparison_is_a_comparator() {
-        assert_eq!(comparators_with_body(&[], 10), [(10, KEY_EQ)].into());
+    fn a_body_comparison_compares_both_registers() {
+        assert_eq!(
+            comparators_with_body(&[], 10)[&10],
+            [fact(2, 0, Len::Fixed(32)), fact(3, 0, Len::Fixed(32))].into()
+        );
     }
 
     #[test]
-    fn wrapper_maps_the_compared_registers_to_its_own() {
+    fn wrapper_compares_the_arguments_it_passes() {
         // 20 passes its r3 and r1 to 10's compared registers r2 and r3.
         let regs = [Unknown, Entry(3, 0), Entry(1, 0), Unknown, Unknown];
         let found = comparators_with_body(&[(20, &[(24, Call::Internal(10), regs)])], 10);
         assert_eq!(
             found[&20],
-            Comparator {
-                regs: (1, 3),
-                derefs: (0, 0),
-                len: Len::Fixed(32)
-            }
+            [fact(1, 0, Len::Fixed(32)), fact(3, 0, Len::Fixed(32))].into()
         );
     }
 
     #[test]
-    fn wrapper_of_a_comparator_at_a_higher_index() {
+    fn one_argument_compared_with_something_of_the_function_s_own() {
+        // 20 passes its r4 to 10's r3, and a buffer of its own to 10's r2: only r4 is compared.
+        let regs = [Unknown, Val::Stack(-64), Entry(4, 0), Unknown, Unknown];
+        let found = comparators_with_body(&[(20, &[(24, Call::Internal(10), regs)])], 10);
+        assert_eq!(found[&20], [fact(4, 0, Len::Fixed(32))].into());
+    }
+
+    #[test]
+    fn a_wrapper_of_a_wrapper_at_a_lower_index() {
         // 0 calls 20 calls 10: found on the second pass.
         let to_20 = [Unknown, Entry(1, 0), Entry(2, 0), Unknown, Unknown];
         let to_10 = [Unknown, Entry(2, 0), Entry(3, 0), Unknown, Unknown];
@@ -532,7 +544,33 @@ mod tests {
             10,
         );
         assert_eq!(found.keys().copied().collect::<Vec<_>>(), [0, 10, 20]);
-        assert_eq!(found[&0].regs, (1, 2));
+        assert_eq!(
+            found[&0],
+            [fact(1, 0, Len::Fixed(32)), fact(2, 0, Len::Fixed(32))].into()
+        );
+    }
+
+    #[test]
+    fn facts_from_a_later_pass_are_added_to_a_function_already_found() {
+        // 0 calls memcmp with its r1 (found on the first pass), and 20 with its r2. 20 calls 10
+        // further down, so it is found later in the same pass, and 0 gains r2 on the next one.
+        let memcmp_r1 = [Entry(1, 0), Unknown, consts(32), Unknown, Unknown];
+        let to_20 = [Unknown, Entry(2, 0), Unknown, Unknown, Unknown];
+        let to_10 = [Unknown, Entry(2, 0), Unknown, Unknown, Unknown];
+        let found = comparators_with_body(
+            &[
+                (
+                    0,
+                    &[(3, memcmp(), memcmp_r1), (5, Call::Internal(20), to_20)],
+                ),
+                (20, &[(24, Call::Internal(10), to_10)]),
+            ],
+            10,
+        );
+        assert_eq!(
+            found[&0],
+            [fact(1, 0, Len::Fixed(32)), fact(2, 0, Len::Fixed(32))].into()
+        );
     }
 
     /// What argument `i` points to.
@@ -541,30 +579,18 @@ mod tests {
     }
 
     #[test]
-    fn passing_what_the_arguments_point_to_adds_a_pointer_load() {
-        // 20 loads *r2 and *r1 and passes them to 10's compared registers r2 and r3.
-        let regs = [Unknown, pointee(2), pointee(1), Unknown, Unknown];
+    fn passing_what_an_argument_points_to_adds_a_pointer_load() {
+        // 20 passes *r2 to 10's r2, and its own r3 to 10's r3.
+        let regs = [Unknown, pointee(2), Entry(3, 0), Unknown, Unknown];
         let found = comparators_with_body(&[(20, &[(24, Call::Internal(10), regs)])], 10);
         assert_eq!(
             found[&20],
-            Comparator {
-                regs: (1, 2),
-                derefs: (1, 1),
-                len: Len::Fixed(32)
-            }
+            [fact(2, 1, Len::Fixed(32)), fact(3, 0, Len::Fixed(32))].into()
         );
     }
 
     #[test]
-    fn pointer_loads_follow_their_registers_when_reordered() {
-        // r3 itself and what r1 points to, in 10's r2 and r3: lower register first, with its load.
-        let regs = [Unknown, Entry(3, 0), pointee(1), Unknown, Unknown];
-        let found = comparators_with_body(&[(20, &[(24, Call::Internal(10), regs)])], 10);
-        assert_eq!((found[&20].regs, found[&20].derefs), ((1, 3), (1, 0)));
-    }
-
-    #[test]
-    fn more_pointer_loads_than_the_limit_are_not_a_comparison() {
+    fn more_pointer_loads_than_the_limit_are_not_compared() {
         // 30 passes what its arguments point to into 20, which already loads once.
         let to_10 = [Unknown, pointee(1), pointee(2), Unknown, Unknown];
         let to_20 = [pointee(1), pointee(2), Unknown, Unknown, Unknown];
@@ -579,18 +605,19 @@ mod tests {
     }
 
     #[test]
-    fn passing_something_other_than_own_arguments_is_not_a_comparison() {
-        // The same argument twice, and a constant, in the compared registers.
-        let same = [Unknown, Entry(1, 0), Entry(1, 0), Unknown, Unknown];
-        let constant = [Unknown, Entry(1, 0), consts(5), Unknown, Unknown];
+    fn only_the_function_s_own_arguments_are_compared() {
+        // 20 passes a constant and a stack buffer; 30 passes a constant and its own r1.
+        let none = [Unknown, consts(5), Val::Stack(-64), Unknown, Unknown];
+        let one = [Unknown, consts(5), Entry(1, 0), Unknown, Unknown];
         let found = comparators_with_body(
             &[
-                (20, &[(24, Call::Internal(10), same)]),
-                (30, &[(34, Call::Internal(10), constant)]),
+                (20, &[(24, Call::Internal(10), none)]),
+                (30, &[(34, Call::Internal(10), one)]),
             ],
             10,
         );
-        assert_eq!(found.keys().copied().collect::<Vec<_>>(), [10]);
+        assert!(!found.contains_key(&20));
+        assert_eq!(found[&30], [fact(1, 0, Len::Fixed(32))].into());
     }
 
     /// Raw snapshots whose jumps compare these operand pairs.
@@ -613,13 +640,13 @@ mod tests {
             (arg(2, 8), arg(3, 8)),
             (arg(2, 24), arg(3, 24)),
         ]);
-        assert_eq!(compared_args(&r), None);
+        assert!(compared_args(&r).is_empty());
     }
 
     #[test]
     fn different_offsets_are_not_a_comparison() {
         let r = raw_jumps(&[(arg(2, 0), arg(3, 8)), (arg(2, 8), arg(3, 16))]);
-        assert_eq!(compared_args(&r), None);
+        assert!(compared_args(&r).is_empty());
     }
 
     #[test]
@@ -632,17 +659,28 @@ mod tests {
         ]);
         assert_eq!(
             compared_args(&r),
-            Some(Comparator {
-                regs: (2, 3),
-                derefs: (0, 0),
-                len: Len::Fixed(32)
-            })
+            [2, 3]
+                .map(|reg| ComparedArg {
+                    reg,
+                    derefs: 0,
+                    len: Len::Fixed(32)
+                })
+                .into()
         );
     }
 
     #[test]
     fn compared_registers_are_ordered_lower_first() {
         let r = raw_jumps(&[(arg(3, 0), arg(2, 0)), (arg(3, 8), arg(2, 8))]);
-        assert_eq!(compared_args(&r).map(|c| c.regs), Some((2, 3)));
+        assert_eq!(
+            compared_args(&r),
+            [2, 3]
+                .map(|reg| ComparedArg {
+                    reg,
+                    derefs: 0,
+                    len: Len::Fixed(16)
+                })
+                .into()
+        );
     }
 }

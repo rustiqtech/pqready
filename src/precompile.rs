@@ -2,7 +2,7 @@
 
 use crate::{
     constprop::{ConstSet, FnSnapshots, Place, Val},
-    forwarding::{self, Comparator, Len},
+    forwarding::{self, ComparedArg, ComparedArgs, Len},
     keys,
     regions::DataRegion,
     sbpf::{Call, Calls},
@@ -207,12 +207,12 @@ impl IdFacts {
 }
 
 /// Facts for `id` in one code region. Called in scan_elf's region loop, after `analyze_range` and
-/// `forwarding_wrappers`.
+/// `forwarding::comparators`.
 pub fn region_facts(
     id: &LocatedId,
     snapshots: &BTreeMap<usize, FnSnapshots>,
     calls: &Calls,
-    comparators: &BTreeMap<usize, Comparator>,
+    comparators: &BTreeMap<usize, ComparedArgs>,
 ) -> IdFacts {
     const REGISTER_PAIRS: [(usize, usize); 6] = [(0, 1), (0, 2), (1, 0), (1, 2), (2, 0), (2, 1)];
 
@@ -226,11 +226,11 @@ pub fn region_facts(
     };
     let chunk_set: ConstSet = id.chunks.into();
     let length_32 = ConstSet::from([32]);
-    // The comparison a call makes: `sol_memcmp_`, or a call to a comparing function.
-    let comparator_at = |site: &usize| match calls.get(site) {
-        Some(Call::Syscall { name, .. }) => forwarding::syscall_comparator(name),
-        Some(Call::Internal(i)) => comparators.get(i).copied(),
-        _ => None,
+    // The arguments a call compares: `sol_memcmp_`'s, or a comparing function's.
+    let compared_at = |site: &usize| match calls.get(site) {
+        Some(Call::Syscall { name, .. }) => forwarding::syscall_compared_args(name),
+        Some(Call::Internal(i)) => comparators.get(i).cloned().unwrap_or_default(),
+        _ => ComparedArgs::new(),
     };
 
     // The ID's four chunks, in order, in the 8-byte stack slots from frame offset `k` at the call:
@@ -259,15 +259,13 @@ pub fn region_facts(
                 _ => false,
             }
         };
-    let compares_32 = |c: Comparator, regs: &[Option<ConstSet>; 5]| match c.len {
+    let compares_32 = |c: ComparedArg, regs: &[Option<ConstSet>; 5]| match c.len {
         Len::Fixed(n) => n == 32,
         Len::Reg(r) => regs[r as usize - 1].as_ref() == Some(&length_32),
     };
     let is_compared =
-        |fs: &FnSnapshots, site: usize, regs: &[Option<ConstSet>; 5], c: Comparator| {
-            (holds_id(fs, site, regs, c.regs.0, c.derefs.0)
-                || holds_id(fs, site, regs, c.regs.1, c.derefs.1))
-                && compares_32(c, regs)
+        |fs: &FnSnapshots, site: usize, regs: &[Option<ConstSet>; 5], c: ComparedArg| {
+            holds_id(fs, site, regs, c.reg, c.derefs) && compares_32(c, regs)
         };
 
     let step = |mut facts: IdFacts, fs: &FnSnapshots| {
@@ -275,7 +273,9 @@ pub fn region_facts(
             .calls
             .iter()
             .filter(|(site, regs)| {
-                comparator_at(site).is_some_and(|c| is_compared(fs, **site, regs, c))
+                compared_at(site)
+                    .into_iter()
+                    .any(|c| is_compared(fs, **site, regs, c))
             })
             .count();
 
@@ -292,10 +292,14 @@ pub fn region_facts(
             .calls
             .iter()
             .filter(|(site, regs)| {
-                matches!(calls.get(site), Some(Call::Internal(i)) if !comparators.contains_key(i))
-                    && (REGISTER_PAIRS.into_iter().any(|(r1, r2)| {
-                        holds_address(&regs[r1]) && regs[r2].as_ref() == Some(&length_32)
-                    }))
+                // The ID with 32 beside it, in a register the callee does not compare.
+                let compared = compared_at(site);
+                matches!(calls.get(site), Some(Call::Internal(_)))
+                    && REGISTER_PAIRS.into_iter().any(|(r1, r2)| {
+                        holds_address(&regs[r1])
+                            && regs[r2].as_ref() == Some(&length_32)
+                            && !compared.iter().any(|c| usize::from(c.reg) == r1 + 1)
+                    })
             })
             .count();
 
@@ -354,7 +358,7 @@ pub fn region_facts(
             .collect();
 
         // Argument register `r` holds a value not known here: not a constant, and not a stack address
-        // (whose contents `stack_id` checks).
+        // (whose contents `holds_id` checks).
         let unknown = |fs: &FnSnapshots, site: usize, regs: &[Option<ConstSet>; 5], r: u8| {
             regs[r as usize - 1].is_none()
                 && !matches!(
@@ -366,18 +370,19 @@ pub fn region_facts(
             .calls
             .iter()
             .filter(|(site, regs)| {
-                comparator_at(site).is_some_and(|c| {
+                let args = compared_at(site);
+                let open = |c: &ComparedArg| {
                     let length_open = match c.len {
                         Len::Fixed(n) => n == 32,
                         Len::Reg(r) => regs[r as usize - 1]
                             .as_ref()
                             .is_none_or(|l| *l == length_32),
                     };
-                    [c.regs.0, c.regs.1].into_iter().any(|r| {
-                        unknown(fs, **site, regs, r) || holds_address(&regs[r as usize - 1])
-                    }) && length_open
-                        && !is_compared(fs, **site, regs, c)
-                })
+                    length_open
+                        && (unknown(fs, **site, regs, c.reg)
+                            || holds_address(&regs[c.reg as usize - 1]))
+                };
+                args.iter().any(open) && !args.iter().any(|&c| is_compared(fs, **site, regs, c))
             })
             .count();
         let mentions_id = !referencing.is_empty() || !chunk_set.is_disjoint(&constants);
@@ -519,7 +524,7 @@ mod tests {
     fn facts_for(
         which: usize,
         region: &(BTreeMap<usize, FnSnapshots>, Calls),
-        compares_at_100: Comparator,
+        compares_at_100: ComparedArgs,
     ) -> IdFacts {
         let ids = locate_ids(&[], &[], &decoded_refs());
         region_facts(
@@ -530,11 +535,17 @@ mod tests {
         )
     }
 
-    const KEY_EQ: Comparator = Comparator {
-        regs: (1, 2),
-        derefs: (0, 0),
-        len: Len::Fixed(32),
-    };
+    /// A function comparing the memory behind its r1 and r2 over `len` bytes, after `derefs`
+    /// pointer loads each.
+    fn compares_r1_r2(derefs: u8, len: i64) -> ComparedArgs {
+        [1, 2]
+            .map(|reg| ComparedArg {
+                reg,
+                derefs,
+                len: Len::Fixed(len),
+            })
+            .into()
+    }
 
     fn memcmp() -> Call {
         Call::Syscall {
@@ -547,7 +558,7 @@ mod tests {
     fn id_on_the_stack_compared_by_a_comparator() {
         let (raw, resolved) = stack_call(None);
         let region = one_call(Call::Internal(100), raw, resolved, &id_on_stack(-96, None));
-        let f = facts_for(ED25519, &region, KEY_EQ);
+        let f = facts_for(ED25519, &region, compares_r1_r2(0, 32));
         assert_eq!(f.compared_sites, 1);
         assert_eq!(f.unknown_argument_sites, 0);
         assert_eq!(rule_for(&f, 0), Rule::IdCompared);
@@ -557,7 +568,10 @@ mod tests {
     fn id_on_the_stack_compared_by_memcmp_over_32_bytes() {
         let (raw, resolved) = stack_call(Some(32));
         let region = one_call(memcmp(), raw, resolved, &id_on_stack(-96, None));
-        assert_eq!(facts_for(ED25519, &region, KEY_EQ).compared_sites, 1);
+        assert_eq!(
+            facts_for(ED25519, &region, compares_r1_r2(0, 32)).compared_sites,
+            1
+        );
     }
 
     #[test]
@@ -569,7 +583,7 @@ mod tests {
             resolved,
             &id_on_stack(-96, Some(2)),
         );
-        let f = facts_for(ED25519, &region, KEY_EQ);
+        let f = facts_for(ED25519, &region, compares_r1_r2(0, 32));
         assert_eq!(f.compared_sites, 0);
         assert_eq!(
             f.unknown_argument_sites, 0,
@@ -581,26 +595,55 @@ mod tests {
     fn chunks_elsewhere_on_the_stack_are_not_the_argument() {
         let (raw, resolved) = stack_call(None);
         let region = one_call(Call::Internal(100), raw, resolved, &id_on_stack(-64, None));
-        assert_eq!(facts_for(ED25519, &region, KEY_EQ).compared_sites, 0);
+        assert_eq!(
+            facts_for(ED25519, &region, compares_r1_r2(0, 32)).compared_sites,
+            0
+        );
     }
 
     #[test]
     fn a_comparison_of_another_length_is_not_an_id_comparison() {
         let (raw, resolved) = stack_call(None);
         let region = one_call(Call::Internal(100), raw, resolved, &id_on_stack(-96, None));
-        let short = Comparator {
-            regs: (1, 2),
-            derefs: (0, 0),
-            len: Len::Fixed(16),
-        };
-        assert_eq!(facts_for(ED25519, &region, short).compared_sites, 0);
+        assert_eq!(
+            facts_for(ED25519, &region, compares_r1_r2(0, 16)).compared_sites,
+            0
+        );
     }
 
     #[test]
     fn another_ids_chunks_do_not_count() {
         let (raw, resolved) = stack_call(None);
         let region = one_call(Call::Internal(100), raw, resolved, &id_on_stack(-96, None));
-        assert_eq!(facts_for(SYSVAR, &region, KEY_EQ).compared_sites, 0);
+        assert_eq!(
+            facts_for(SYSVAR, &region, compares_r1_r2(0, 32)).compared_sites,
+            0
+        );
+    }
+
+    #[test]
+    fn a_function_comparing_only_the_ids_register_compares_the_id() {
+        // The ID's copy is in r1; the callee compares r1 with something of its own.
+        let (raw, resolved) = stack_call(None);
+        let region = one_call(Call::Internal(100), raw, resolved, &id_on_stack(-96, None));
+        let only_r1 = ComparedArgs::from([ComparedArg {
+            reg: 1,
+            derefs: 0,
+            len: Len::Fixed(32),
+        }]);
+        assert_eq!(facts_for(ED25519, &region, only_r1).compared_sites, 1);
+    }
+
+    #[test]
+    fn a_function_comparing_another_register_does_not_compare_the_id() {
+        let (raw, resolved) = stack_call(None);
+        let region = one_call(Call::Internal(100), raw, resolved, &id_on_stack(-96, None));
+        let only_r2 = ComparedArgs::from([ComparedArg {
+            reg: 2,
+            derefs: 0,
+            len: Len::Fixed(32),
+        }]);
+        assert_eq!(facts_for(ED25519, &region, only_r2).compared_sites, 0);
     }
 
     /// r2 = frame offset -24, whose slot points to the ID's copy at -1624 (`&&ID`).
@@ -619,13 +662,8 @@ mod tests {
 
     #[test]
     fn id_behind_a_pointer_compared_by_a_comparator_that_loads_it() {
-        let loads = Comparator {
-            regs: (1, 2),
-            derefs: (1, 1),
-            len: Len::Fixed(32),
-        };
         assert_eq!(
-            facts_for(ED25519, &pointer_to_stack_id(), loads).compared_sites,
+            facts_for(ED25519, &pointer_to_stack_id(), compares_r1_r2(1, 32)).compared_sites,
             1
         );
     }
@@ -634,7 +672,7 @@ mod tests {
     fn a_pointer_to_the_id_is_not_the_id() {
         // The same call, to a comparator that compares the pointers' own slots.
         assert_eq!(
-            facts_for(ED25519, &pointer_to_stack_id(), KEY_EQ).compared_sites,
+            facts_for(ED25519, &pointer_to_stack_id(), compares_r1_r2(0, 32)).compared_sites,
             0
         );
     }
