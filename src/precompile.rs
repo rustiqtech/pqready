@@ -4,12 +4,12 @@ use crate::{
     constprop::{ConstSet, FnSnapshots},
     keys,
     regions::DataRegion,
-    sbpf::Call,
+    sbpf::{Call, Calls},
 };
 use memchr::memmem;
 use pqready_schema::Confidence;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 const MIN_KEY_LIST_RUN: usize = 20;
 
@@ -210,7 +210,7 @@ impl IdFacts {
 pub fn region_facts(
     id: &LocatedId,
     snapshots: &BTreeMap<usize, FnSnapshots>,
-    calls: &HashMap<usize, Call>,
+    calls: &Calls,
     wrappers: &BTreeMap<usize, String>,
 ) -> IdFacts {
     const REGISTER_PAIRS: [(usize, usize); 6] = [(0, 1), (0, 2), (1, 0), (1, 2), (2, 0), (2, 1)];
@@ -230,7 +230,7 @@ pub fn region_facts(
         Some(Call::Internal(i)) => wrappers.contains_key(i),
         _ => false,
     };
-    let is_compared = |regs: &[Option<ConstSet>; 3]| {
+    let is_compared = |regs: &[Option<ConstSet>; 5]| {
         (regs[..2].iter().any(holds_address)) && regs[2].as_ref() == Some(&length_32)
     };
 

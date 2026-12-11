@@ -35,6 +35,7 @@ use anyhow::{Context, Result, bail};
 use goblin::container::{Container, Ctx};
 use goblin::elf::{Elf, dynamic, header, program_header, reloc::RelocSection, section_header, sym};
 use goblin::strtab::Strtab;
+use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 const R_BPF_64_64: u32 = 1;
@@ -118,7 +119,7 @@ struct Range {
 
 pub fn scan_elf(
     bytes: &[u8],
-    table: &HashMap<u32, &'static Syscall>,
+    table: &FxHashMap<u32, &'static Syscall>,
     rbs: &[RefBytes],
 ) -> Result<ElfReport> {
     // goblin fails on unmappable dynamic tables; retry with the dynamic
@@ -160,7 +161,7 @@ pub fn scan_elf(
     let mut facts = vec![IdFacts::default(); report.located_ids.len()];
 
     // Call sites patched by relocations, keyed by file offset of the call.
-    let mut reloc_calls: HashMap<usize, RelocCall> = HashMap::new();
+    let mut reloc_calls: FxHashMap<usize, RelocCall> = FxHashMap::default();
     // Function addresses taken by relocations or lddw (become roots).
     let mut taken_vaddrs: BTreeSet<u64> = BTreeSet::new();
     let mut taken_files: BTreeSet<usize> = BTreeSet::new();
@@ -1175,7 +1176,7 @@ mod rule_fixture_tests {
     fn forwards(fs: &[FnSnapshots]) -> bool {
         fs.iter()
             .flat_map(|f| f.raw_calls.values())
-            .any(|c| *c == [Val::Entry(1, 0), Val::Entry(2, 0), Val::Entry(3, 0)])
+            .any(|c| c[..3] == [Val::Entry(1, 0), Val::Entry(2, 0), Val::Entry(3, 0)])
     }
 
     #[test]

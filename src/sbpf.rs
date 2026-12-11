@@ -9,7 +9,7 @@
 //! register with an unknown value. That can lose precision but never invents a constant.
 
 use crate::syscalls::Syscall;
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 pub const OP_LDDW: u8 = 0x18;
 pub const OP_JA: u8 = 0x05;
@@ -32,6 +32,9 @@ const CLASS_STX: u8 = 0x03;
 const CLASS_JMP: u8 = 0x05;
 const CLASS_JMP32: u8 = 0x06;
 
+pub type Calls = FxHashMap<usize, Call>;
+pub type RelocCalls = FxHashMap<usize, RelocCall>;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Instr {
     pub slot: usize,
@@ -52,7 +55,7 @@ pub struct Code {
     /// Virtual address of slot 0.
     pub vaddr_base: u64,
     pub instrs: Vec<Instr>,
-    by_slot: HashMap<usize, usize>,
+    by_slot: FxHashMap<usize, usize>,
     /// Model 64-bit add/sub (see `models_alu`). False until the caller, which knows the SBPF
     /// version, sets it: unknown versions stay conservative.
     pub model_alu: bool,
@@ -69,7 +72,7 @@ impl Code {
     pub fn decode(text: &[u8], file_base: usize, vaddr_base: u64) -> Self {
         let n = text.len() / 8;
         let mut instrs = Vec::with_capacity(n);
-        let mut by_slot = HashMap::with_capacity(n);
+        let mut by_slot = FxHashMap::default();
         let mut slot = 0;
         while slot < n {
             let b = &text[slot * 8..slot * 8 + 8];
@@ -156,10 +159,10 @@ pub enum Call {
 
 pub fn classify_calls(
     code: &Code,
-    reloc_calls: &HashMap<usize, RelocCall>,
-    table: &HashMap<u32, &'static Syscall>,
-) -> HashMap<usize, Call> {
-    let mut calls = HashMap::new();
+    reloc_calls: &RelocCalls,
+    table: &FxHashMap<u32, &'static Syscall>,
+) -> Calls {
+    let mut calls = Calls::default();
     for (idx, i) in code.instrs.iter().enumerate() {
         let call = match i.opc {
             OP_CALLX => Call::Indirect,

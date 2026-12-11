@@ -5,10 +5,10 @@
 use crate::{
     constprop::{FnSnapshots, Place, Val},
     forwarding,
-    sbpf::{Call, Code},
+    sbpf::{Call, Calls, Code},
 };
 use pqready_schema::Confidence;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Output length of every hash in `forwarding::HASH`.
 const HASH_LEN: i64 = 32;
@@ -28,7 +28,7 @@ pub struct ChainStep {
 pub fn chain_steps(
     code: &Code,
     snapshots: &BTreeMap<usize, FnSnapshots>,
-    calls: &HashMap<usize, Call>,
+    calls: &Calls,
     wrappers: &BTreeMap<usize, String>,
 ) -> Vec<ChainStep> {
     let mut steps = Vec::new();
@@ -74,7 +74,7 @@ fn feeds_back_alone(
     fs: &FnSnapshots,
     site: usize,
     body: &BTreeSet<usize>,
-    [slices, count, output]: &[Val; 3],
+    [slices, count, output, _, _]: &[Val; 5],
 ) -> bool {
     let (Some(array), Some(n), Some(out)) = (slices.place(), count.single(), output.place()) else {
         return false;
@@ -148,14 +148,14 @@ mod tests {
         }
     }
 
-    /// One function: a call at instruction 5 inside `loop_bodies`, with r1..r3 = `regs`, and the
+    /// One function: a call at instruction 5 inside `loop_bodies`, with r1..r5 = `regs`, and the
     /// 8-byte stack slots `slots` (frame offset, value) known at the call.
     fn region(
         callee: Call,
-        regs: [Val; 3],
+        regs: [Val; 5],
         slots: &[(i64, Val)],
         loop_bodies: &[&[usize]],
-    ) -> (Code, BTreeMap<usize, FnSnapshots>, HashMap<usize, Call>) {
+    ) -> (Code, BTreeMap<usize, FnSnapshots>, Calls) {
         let mut fs = FnSnapshots::default();
         fs.raw_calls.insert(5, regs);
         fs.call_slots.insert(5, slots.iter().cloned().collect());
@@ -164,12 +164,12 @@ mod tests {
                 .insert(body[0], body.iter().copied().collect::<BTreeSet<_>>());
         }
         let code = Code::decode(&[0u8; 8 * 8], 0, 0x1000);
-        (code, [(0, fs)].into(), [(5, callee)].into())
+        (code, [(0, fs)].into(), [(5, callee)].into_iter().collect())
     }
 
     fn steps(
         callee: Call,
-        regs: [Val; 3],
+        regs: [Val; 5],
         slots: &[(i64, Val)],
         loop_bodies: &[&[usize]],
         wrappers: &BTreeMap<usize, String>,
@@ -179,8 +179,8 @@ mod tests {
     }
 
     /// r1 = slices at -48, r2 = `n`, r3 = output at -32.
-    fn args(n: i64) -> [Val; 3] {
-        [Stack(-48), consts(n), Stack(-32)]
+    fn args(n: i64) -> [Val; 5] {
+        [Stack(-48), consts(n), Stack(-32), Unknown, Unknown]
     }
 
     const IN_A_LOOP: &[&[usize]] = &[&[3, 4, 5, 6]];
@@ -208,7 +208,7 @@ mod tests {
     fn short_tweaks_beside_the_fed_back_value_are_allowed() {
         let found = steps(
             keccak(),
-            [Stack(-80), consts(2), Stack(-32)],
+            [Stack(-80), consts(2), Stack(-32), Unknown, Unknown],
             &[
                 (-80, Stack(-96)), // a 1-byte position tweak
                 (-72, consts(1)),
@@ -226,7 +226,7 @@ mod tests {
         // The current node and a sibling from the proof, both 32 bytes.
         let found = steps(
             keccak(),
-            [Stack(-64), consts(2), Stack(-32)],
+            [Stack(-64), consts(2), Stack(-32), Unknown, Unknown],
             &[
                 (-64, Stack(-32)),
                 (-56, consts(32)),
@@ -313,7 +313,7 @@ mod tests {
     fn copy_case(copy_at: usize, from: i64) -> Vec<ChainStep> {
         let (code, mut s, c) = region(
             keccak(),
-            [Stack(-96), consts(1), Stack(-80)],
+            [Stack(-96), consts(1), Stack(-80), Unknown, Unknown],
             &[(-96, Stack(-48)), (-88, consts(48))],
             IN_A_LOOP,
         );
@@ -346,7 +346,7 @@ mod tests {
         // and 23 digest bytes are copied to offset 25 onwards.
         let (code, mut s, c) = region(
             keccak(),
-            [Stack(-96), consts(1), Stack(-80)],
+            [Stack(-96), consts(1), Stack(-80), Unknown, Unknown],
             &[(-96, Entry(2, 0)), (-88, consts(48))],
             IN_A_LOOP,
         );

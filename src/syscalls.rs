@@ -7,7 +7,7 @@
 //! being classified, so nothing is silently dropped.
 
 use pqready_schema::{Class, Confidence};
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 /// How strongly a call to a syscall indicates its class.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -180,7 +180,7 @@ pub fn syscall_hash(name: &str) -> u32 {
 }
 
 /// hash -> syscall, for resolving static-syscall call immediates.
-pub fn hash_table() -> HashMap<u32, &'static Syscall> {
+pub fn hash_table() -> FxHashMap<u32, &'static Syscall> {
     SYSCALLS.iter().map(|s| (syscall_hash(s.name), s)).collect()
 }
 

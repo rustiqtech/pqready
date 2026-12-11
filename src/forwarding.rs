@@ -1,13 +1,13 @@
 use crate::{
-    constprop::{FnSnapshots, Val},
-    sbpf::Call,
+    constprop::{FnSnapshots, Place, RawSnapshots, Val},
+    sbpf::{Call, Calls},
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub struct Target {
     pub syscalls: &'static [&'static str],
     /// Whether r1..r3 at a call are this function's own arguments, in an order the syscall accepts.
-    pub forwards: fn(&[Val; 3]) -> bool,
+    pub forwards: fn(&[Val; 5]) -> bool,
 }
 
 /// `sol_memcmp_(a, b, n, result)`: comparison is symmetric, so a and b may be swapped.
@@ -23,15 +23,61 @@ pub const MEMCMP: Target = Target {
 /// `sol_<hash>(slices, slice_count, result)`: arguments passed in order.
 pub const HASH: Target = Target {
     syscalls: &["sol_sha256", "sol_keccak256", "sol_blake3"],
-    forwards: |r| *r == [Val::Entry(1, 0), Val::Entry(2, 0), Val::Entry(3, 0)],
+    forwards: |r| r[..3] == [Val::Entry(1, 0), Val::Entry(2, 0), Val::Entry(3, 0)],
 };
+
+/// A function that compares memory through two of its arguments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Comparator {
+    /// The argument registers holding the two pointers, lower first.
+    pub regs: (u8, u8),
+    pub len: Len,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Len {
+    /// Fixed in the body: 8 bytes per unrolled pair.
+    Fixed(i64),
+    /// Taken from an argument register, as r3 for sol_memcmp_.
+    Reg(u8),
+}
+
+/// The argument pair a function compares in unrolled 8-byte steps from offset 0, if any.
+pub fn compared_args(raw: &RawSnapshots) -> Option<Comparator> {
+    let mut offsets: BTreeMap<(u8, u8), BTreeSet<i64>> = BTreeMap::new();
+    for [a, b] in raw.jumps.values().chain(raw.xors.values()) {
+        if let (Val::Loaded(Place::Arg(i, x)), Val::Loaded(Place::Arg(j, y))) = (a, b)
+            && i != j
+            && x == y
+        {
+            offsets
+                .entry((*i.min(j), *i.max(j)))
+                .or_default()
+                .insert(*x);
+        }
+    }
+    offsets
+        .into_iter()
+        .filter_map(|(regs, offs)| {
+            let n = offs.len() as i64;
+            offs.iter()
+                .copied()
+                .eq((0..n).map(|k| 8 * k))
+                .then_some((regs, 8 * n))
+        })
+        .max_by_key(|&(_, len)| len)
+        .map(|(regs, len)| Comparator {
+            regs,
+            len: Len::Fixed(len),
+        })
+}
 
 /// The functions in this code region that forward their arguments to one of `target`'s syscalls,
 /// directly or through another such function: entry instruction index, and the syscall each one
 /// reaches.
 pub fn wrappers(
     snapshots: &BTreeMap<usize, FnSnapshots>,
-    calls: &HashMap<usize, Call>,
+    calls: &Calls,
     target: &Target,
 ) -> BTreeMap<usize, String> {
     let mut wrappers: BTreeMap<usize, String> = BTreeMap::new();
@@ -54,7 +100,7 @@ pub fn wrappers(
 /// or through one of `wrappers`, with this function's own arguments as `target` requires.
 fn forwarded_syscall(
     fs: &FnSnapshots,
-    calls: &HashMap<usize, Call>,
+    calls: &Calls,
     wrappers: &BTreeMap<usize, String>,
     target: &Target,
 ) -> Option<String> {
@@ -75,7 +121,13 @@ mod tests {
     use Val::{Entry, Unknown};
     use std::collections::BTreeSet;
 
-    const FORWARDS: [Val; 3] = [Entry(1, 0), Entry(2, 0), Entry(3, 0)];
+    const FORWARDS: [Val; 5] = [
+        Entry(1, 0),
+        Entry(2, 0),
+        Entry(3, 0),
+        Entry(4, 0),
+        Entry(5, 0),
+    ];
 
     fn memcmp() -> Call {
         Call::Syscall {
@@ -88,11 +140,11 @@ mod tests {
     }
 
     /// A function: its entry and, per call site, (site, callee, r1..r3).
-    type Function<'a> = (usize, &'a [(usize, Call, [Val; 3])]);
+    type Function<'a> = (usize, &'a [(usize, Call, [Val; 5])]);
 
-    fn region(fns: &[Function]) -> (BTreeMap<usize, FnSnapshots>, HashMap<usize, Call>) {
+    fn region(fns: &[Function]) -> (BTreeMap<usize, FnSnapshots>, Calls) {
         let mut snapshots = BTreeMap::new();
-        let mut calls = HashMap::new();
+        let mut calls = Calls::default();
         for (entry, sites) in fns {
             let mut f = FnSnapshots::default();
             for (site, callee, regs) in sites.iter().cloned() {
@@ -122,7 +174,17 @@ mod tests {
         assert_eq!(
             wrapper_set(&[(
                 10,
-                &[(14, memcmp(), [Entry(2, 0), Entry(1, 0), Entry(3, 0)])]
+                &[(
+                    14,
+                    memcmp(),
+                    [
+                        Entry(2, 0),
+                        Entry(1, 0),
+                        Entry(3, 0),
+                        Entry(4, 0),
+                        Entry(5, 0)
+                    ]
+                )]
             )]),
             [10].into()
         );
@@ -139,7 +201,13 @@ mod tests {
                 &[(
                     13,
                     Call::Internal(20),
-                    [Entry(2, 0), Entry(1, 0), Entry(3, 0)],
+                    [
+                        Entry(2, 0),
+                        Entry(1, 0),
+                        Entry(3, 0),
+                        Entry(4, 0),
+                        Entry(5, 0),
+                    ],
                 )],
             ),
             (20, &[(24, memcmp(), FORWARDS)]),
@@ -163,7 +231,13 @@ mod tests {
                 &[(
                     13,
                     syscall("sol_sha256"),
-                    [Entry(2, 0), Entry(1, 0), Entry(3, 0)],
+                    [
+                        Entry(2, 0),
+                        Entry(1, 0),
+                        Entry(3, 0),
+                        Entry(4, 0),
+                        Entry(5, 0),
+                    ],
                 )],
             ),
         ]);
@@ -202,7 +276,13 @@ mod tests {
                 &[(
                     3,
                     Call::Internal(10),
-                    [Entry(1, 0), consts(0x1000), consts(32)],
+                    [
+                        Entry(1, 0),
+                        consts(0x1000),
+                        consts(32),
+                        Entry(4, 0),
+                        Entry(5, 0),
+                    ],
                 )],
             ),
             (10, &[(14, memcmp(), FORWARDS)]),
@@ -213,10 +293,28 @@ mod tests {
     #[test]
     fn changed_or_missing_arguments_do_not_forward() {
         for regs in [
-            [Entry(1, 0), Unknown, Entry(3, 0)], // r2 changed (rule_wrapper_rearranged)
-            [Entry(1, 0), Entry(2, 0), consts(32)], // fixed length
-            [Entry(1, 0), Entry(1, 0), Entry(3, 0)], // same pointer twice
-            [Entry(3, 0), Entry(2, 0), Entry(1, 0)], // length moved
+            [Entry(1, 0), Unknown, Entry(3, 0), Entry(4, 0), Entry(5, 0)], // r2 changed (rule_wrapper_rearranged)
+            [
+                Entry(1, 0),
+                Entry(2, 0),
+                consts(32),
+                Entry(4, 0),
+                Entry(5, 0),
+            ], // fixed length
+            [
+                Entry(1, 0),
+                Entry(1, 0),
+                Entry(3, 0),
+                Entry(4, 0),
+                Entry(5, 0),
+            ], // same pointer twice
+            [
+                Entry(3, 0),
+                Entry(2, 0),
+                Entry(1, 0),
+                Entry(4, 0),
+                Entry(5, 0),
+            ], // length moved
         ] {
             assert!(
                 wrapper_set(&[(10, &[(14, memcmp(), regs.clone())])]).is_empty(),
@@ -260,7 +358,11 @@ mod tests {
         let found = wrapper_set(&[(
             10,
             &[
-                (12, memcmp(), [Entry(1, 0), Unknown, Entry(3, 0)]),
+                (
+                    12,
+                    memcmp(),
+                    [Entry(1, 0), Unknown, Entry(3, 0), Entry(4, 0), Entry(5, 0)],
+                ),
                 (18, memcmp(), FORWARDS),
             ],
         )]);
@@ -278,5 +380,57 @@ mod tests {
     fn recursion_terminates() {
         // 10 forwards to itself only: never a wrapper, and the loop ends.
         assert!(wrapper_set(&[(10, &[(14, Call::Internal(10), FORWARDS)])]).is_empty());
+    }
+
+    /// Raw snapshots whose jumps compare these operand pairs.
+    fn raw_jumps(pairs: &[(Val, Val)]) -> RawSnapshots {
+        let mut r = RawSnapshots::default();
+        for (k, (a, b)) in pairs.iter().cloned().enumerate() {
+            r.jumps.insert(k, [a, b]);
+        }
+        r
+    }
+
+    fn arg(i: u8, off: i64) -> Val {
+        Val::Loaded(Place::Arg(i, off))
+    }
+
+    #[test]
+    fn offsets_with_a_gap_are_not_a_comparison() {
+        let r = raw_jumps(&[
+            (arg(2, 0), arg(3, 0)),
+            (arg(2, 8), arg(3, 8)),
+            (arg(2, 24), arg(3, 24)),
+        ]);
+        assert_eq!(compared_args(&r), None);
+    }
+
+    #[test]
+    fn different_offsets_are_not_a_comparison() {
+        let r = raw_jumps(&[(arg(2, 0), arg(3, 8)), (arg(2, 8), arg(3, 16))]);
+        assert_eq!(compared_args(&r), None);
+    }
+
+    #[test]
+    fn unrolled_comparison_of_two_arguments() {
+        let r = raw_jumps(&[
+            (arg(2, 0), arg(3, 0)),
+            (arg(2, 8), arg(3, 8)),
+            (arg(2, 16), arg(3, 16)),
+            (arg(2, 24), arg(3, 24)),
+        ]);
+        assert_eq!(
+            compared_args(&r),
+            Some(Comparator {
+                regs: (2, 3),
+                len: Len::Fixed(32)
+            })
+        );
+    }
+
+    #[test]
+    fn compared_registers_are_ordered_lower_first() {
+        let r = raw_jumps(&[(arg(3, 0), arg(2, 0)), (arg(3, 8), arg(2, 8))]);
+        assert_eq!(compared_args(&r).map(|c| c.regs), Some((2, 3)));
     }
 }

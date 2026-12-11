@@ -6,9 +6,9 @@
 use crate::{
     constprop::{FnSnapshots, Place, Val},
     regions::{self, DataRegion},
-    sbpf::Call,
+    sbpf::{Call, Calls},
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 const PDA_MARKER: &[u8] = b"ProgramDerivedAddress";
 /// `sol_curve_validate_point`'s curve ID for Ed25519 (`CURVE25519_EDWARDS`).
@@ -19,7 +19,7 @@ const MAX_SLICES: i64 = 16 + 3;
 /// The `sol_curve_validate_point` call sites in one code region that check a derived PDA.
 pub fn off_curve_checks(
     snapshots: &BTreeMap<usize, FnSnapshots>,
-    calls: &HashMap<usize, Call>,
+    calls: &Calls,
     data: &[DataRegion],
 ) -> BTreeSet<usize> {
     let calls_syscall = |site: &usize, syscall: &str| matches!(calls.get(site), Some(Call::Syscall { name, .. }) if name == syscall);
@@ -48,7 +48,7 @@ pub fn off_curve_checks(
 }
 
 /// Whether a hash call's slices (r1 = array, r2 = count) include the PDA marker in loaded data.
-fn hashes_marker(fs: &FnSnapshots, site: usize, regs: &[Val; 3], data: &[DataRegion]) -> bool {
+fn hashes_marker(fs: &FnSnapshots, site: usize, regs: &[Val; 5], data: &[DataRegion]) -> bool {
     let (Some(array), Some(n)) = (regs[0].place(), regs[1].single()) else {
         return false;
     };

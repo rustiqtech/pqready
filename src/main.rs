@@ -30,6 +30,7 @@ use indicatif::{ParallelProgressIterator, ProgressBar, ProgressStyle};
 use pqready_schema::{Class, Confidence, PqKind, PqRow, SummaryRow, VulnerableKind, VulnerableRow};
 use precompile::RefName;
 use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 use std::{
@@ -619,7 +620,7 @@ fn pq_rows(program_id: &str, r: &elf::ElfReport) -> Vec<PqRow> {
 fn scan_program(
     p: &fetch::ProgramRow,
     raw: &Path,
-    table: &HashMap<u32, &'static syscalls::Syscall>,
+    table: &FxHashMap<u32, &'static syscalls::Syscall>,
     refs: &[precompile::RefBytes],
 ) -> (SummaryRow, Vec<VulnerableRow>, Vec<PqRow>) {
     let mut s = SummaryRow {

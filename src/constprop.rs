@@ -19,8 +19,9 @@
 //!   syscall yields a constant; otherwise the site counts as unknown.
 
 use crate::{
-    forwarding, loops,
-    sbpf::{self, Call, Code, Instr},
+    forwarding::{self, Comparator},
+    loops,
+    sbpf::{self, Call, Calls, Code, Instr},
 };
 use imbl::{OrdMap, ordmap::DiffItem};
 use rayon::prelude::*;
@@ -310,7 +311,7 @@ pub struct FnInfo {
 #[derive(Debug, Default)]
 pub struct RawSnapshots {
     /// Every call: r1, r2, r3.
-    pub calls: BTreeMap<usize, [Val; 3]>,
+    pub calls: BTreeMap<usize, [Val; 5]>,
     /// Every conditional jump: its two operands (dst; src register or immediate).
     pub jumps: BTreeMap<usize, [Val; 2]>,
     /// 64-bit xor (register or immediate): its two operands.
@@ -328,12 +329,14 @@ pub struct RawSnapshots {
 
 /// How much of the stack above a call's r1 is recorded: enough for 32 slices of a hash call.
 const CALL_MEMORY: i64 = 32 * 16;
+/// How much of the stack above r2 or r3 is recorded: one 32-byte key.
+const KEY_MEMORY: i64 = 32;
 
 /// Values recorded within one reachable function, parameters resolved: a set
 /// of constants, or None where some path gives a non-constant value.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct FnSnapshots {
-    pub calls: BTreeMap<usize, [Option<ConstSet>; 3]>,
+    pub calls: BTreeMap<usize, [Option<ConstSet>; 5]>,
     pub jumps: BTreeMap<usize, [Option<ConstSet>; 2]>,
     pub xors: BTreeMap<usize, [Option<ConstSet>; 2]>,
     pub stores: BTreeMap<usize, Store>,
@@ -344,13 +347,17 @@ pub struct FnSnapshots {
     /// r1..r3 at every call before parameters are resolved, so that `Val::Entry(i)` ("this
     /// function's own i-th argument") stays visible.  Argument-forwarding wrappers are recognised
     /// from these.
-    pub raw_calls: BTreeMap<usize, [Val; 3]>,
+    pub raw_calls: BTreeMap<usize, [Val; 5]>,
     /// Stores to places this function can name: place, stored value, size in bytes.
     pub place_stores: BTreeMap<usize, (Place, Val, u8)>,
     /// Natural loops: header and body.
     pub loops: BTreeMap<usize, BTreeSet<usize>>,
     /// At each call whose r1 is a stack address: the known 8-byte slots from there up.
     pub call_slots: BTreeMap<usize, BTreeMap<i64, Val>>,
+    /// The comparison this function's own body makes between two of its pointer arguments: 8-byte
+    /// loads at the same offsets through both, compared as jump or xor operands, at offsets i·8
+    /// with no gaps.
+    pub compares_args: Option<Comparator>,
 }
 
 impl FnSnapshots {
@@ -407,13 +414,7 @@ fn store_size(opc: u8) -> Option<u8> {
 }
 
 /// Record the values `raw` keeps for instruction `idx`, from the state `s` just before it executes.
-fn record(
-    code: &Code,
-    calls: &HashMap<usize, Call>,
-    idx: usize,
-    st: &State,
-    raw: &mut RawSnapshots,
-) {
+fn record(code: &Code, calls: &Calls, idx: usize, st: &State, raw: &mut RawSnapshots) {
     let i = &code.instrs[idx];
     let s = &st.regs;
     let reg = |r: u8| s.get(r as usize).cloned().unwrap_or(Val::Unknown);
@@ -425,12 +426,20 @@ fn record(
         }
     };
     if calls.contains_key(&idx) {
-        raw.calls.insert(idx, [reg(1), reg(2), reg(3)]);
-        if let Val::Stack(k) = reg(1) {
-            let known = st.slots.range(k..k + CALL_MEMORY);
-            raw.call_slots
-                .insert(idx, known.map(|(&k, v)| (k, v.clone())).collect());
+        let args: [Val; 5] = std::array::from_fn(|i| reg(i as u8 + 1));
+        // The known slots above each stack address passed: hash slices above r1, a key (such as an
+        // ID built on the stack) above r2 to r5.
+        let mut known = BTreeMap::new();
+        for (i, v) in args.iter().enumerate() {
+            if let Val::Stack(k) = *v {
+                let window = if i == 0 { CALL_MEMORY } else { KEY_MEMORY };
+                known.extend(st.slots.range(k..k + window).map(|(&k, v)| (k, v.clone())));
+            }
         }
+        if !known.is_empty() {
+            raw.call_slots.insert(idx, known);
+        }
+        raw.calls.insert(idx, args);
     } else if i.opc == sbpf::OP_LDDW && i.len == 2 {
         raw.lddws.insert(idx, i.imm64);
     } else if sbpf::is_cond_jump(i.opc) {
@@ -455,7 +464,7 @@ fn record(
     }
 }
 
-pub fn analyze_function(code: &Code, calls: &HashMap<usize, Call>, entry: usize) -> FnInfo {
+pub fn analyze_function(code: &Code, calls: &Calls, entry: usize) -> FnInfo {
     let mut init = vec![Val::Unknown; 11];
     for (r, v) in init.iter_mut().enumerate().take(6).skip(1) {
         *v = Val::Entry(r as u8, 0);
@@ -554,11 +563,7 @@ fn merge(a: &Option<ConstSet>, b: &Option<ConstSet>) -> Option<ConstSet> {
     }
 }
 
-pub fn analyze_range(
-    code: &Code,
-    calls: &HashMap<usize, Call>,
-    roots: &BTreeSet<usize>,
-) -> RangeResult {
+pub fn analyze_range(code: &Code, calls: &Calls, roots: &BTreeSet<usize>) -> RangeResult {
     let mut entries = roots.clone();
     entries.extend(calls.values().filter_map(|c| match c {
         Call::Internal(t) => Some(*t),
@@ -631,7 +636,9 @@ pub fn analyze_range(
             calls: raw
                 .calls
                 .iter()
-                .map(|(&k, [a, b, c])| (k, [res(a, e), res(b, e), res(c, e)]))
+                .map(|(&k, [v, w, x, y, z])| {
+                    (k, [res(v, e), res(w, e), res(x, e), res(y, e), res(z, e)])
+                })
                 .collect(),
             jumps: raw
                 .jumps
@@ -669,6 +676,7 @@ pub fn analyze_range(
                 .collect(),
             loops: fns[f].loops.clone(),
             call_slots: raw.call_slots.clone(),
+            compares_args: forwarding::compared_args(raw),
         };
         out.snapshots.insert(*f, snap);
     }
@@ -728,7 +736,8 @@ fn add_sets(a: &Val, b: &Val) -> Val {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sbpf::{Code, classify_calls};
+    use crate::forwarding::{Comparator, Len};
+    use crate::sbpf::{Code, RelocCalls, classify_calls};
     use crate::syscalls::{hash_table, syscall_hash};
 
     const CURVE: &str = "sol_curve_group_op";
@@ -759,7 +768,7 @@ mod tests {
         let text: Vec<u8> = prog.concat();
         let mut code = Code::decode(&text, 0, 0);
         code.model_alu = true;
-        let calls = classify_calls(&code, &HashMap::new(), &hash_table());
+        let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
         let roots = root_slots
             .iter()
             .map(|s| code.idx_at_slot(*s as i64).unwrap())
@@ -877,7 +886,7 @@ mod tests {
         }
         let code = Code::decode(&text, 0, 0);
         assert_eq!(code.instrs.len(), 6);
-        let calls = classify_calls(&code, &HashMap::new(), &hash_table());
+        let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
         let r = analyze_range(&code, &calls, &BTreeSet::from([0]));
         // jump from slot 2 skips slot 3 and lands on slot 4 (r1 = 2): both paths give 2
         assert_eq!(selectors_of(&r), vec![Some(vec![2])]);
@@ -915,7 +924,7 @@ mod tests {
         text.extend_from_slice(&exit());
         let mut code = Code::decode(&text, 0, 0);
         code.model_alu = model_alu;
-        let calls = classify_calls(&code, &HashMap::new(), &hash_table());
+        let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
         let r = analyze_range(&code, &calls, &BTreeSet::from([0]));
         r.sites[0]
             .selectors
@@ -999,7 +1008,7 @@ mod tests {
         let mut code = Code::decode(&prog.concat(), 0, 0);
         code.model_alu = true;
         code.jmp32 = jmp32;
-        let calls = classify_calls(&code, &HashMap::new(), &hash_table());
+        let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
         let info = analyze_function(&code, &calls, 0);
         info.raw.calls.get(&3).map(|regs| regs[0].clone())
     }
@@ -1017,7 +1026,7 @@ mod tests {
         let text: Vec<u8> = prog.concat();
         let mut code = Code::decode(&text, 0, 0);
         code.model_alu = model_alu;
-        let calls = classify_calls(&code, &HashMap::new(), &hash_table());
+        let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
         let roots = root_slots
             .iter()
             .map(|s| code.idx_at_slot(*s as i64).unwrap())
@@ -1042,7 +1051,10 @@ mod tests {
         let (code, r) = snaps(&prog, &[0], true);
         let calls = &r.snapshots[&0].calls;
         // r1 is a parameter of the exported root, so unknown.
-        assert_eq!(calls[&at_slot(&code, 3)], [None, set(&[X]), set(&[32])]);
+        assert_eq!(
+            calls[&at_slot(&code, 3)],
+            [None, set(&[X]), set(&[32]), None, None]
+        );
     }
 
     #[test]
@@ -1188,13 +1200,22 @@ mod tests {
         let w = &r.snapshots[&at_slot(&code, 5)];
         assert_eq!(
             w.raw_calls[&at_slot(&code, 8)],
-            [Val::Entry(1, 0), Val::Entry(2, 0), Val::Entry(3, 0)]
+            [
+                Val::Entry(1, 0),
+                Val::Entry(2, 0),
+                Val::Entry(3, 0),
+                Val::Entry(4, 0),
+                Val::Entry(5, 0)
+            ]
         );
         // Resolved through the caller, r2 and r3 are the constants it passed.
-        assert_eq!(w.calls[&at_slot(&code, 8)][1..], [set(&[X]), set(&[32])]);
+        assert_eq!(w.calls[&at_slot(&code, 8)][1..3], [set(&[X]), set(&[32])]);
         // The caller's own call to W carries the values the rules read.
         let root = &r.snapshots[&0];
-        assert_eq!(root.calls[&at_slot(&code, 3)][1..], [set(&[X]), set(&[32])]);
+        assert_eq!(
+            root.calls[&at_slot(&code, 3)][1..3],
+            [set(&[X]), set(&[32])]
+        );
     }
 
     #[test]
@@ -1211,7 +1232,13 @@ mod tests {
         let w = &r.snapshots[&at_slot(&code, 2)];
         assert_eq!(
             w.raw_calls[&at_slot(&code, 3)],
-            [Val::Entry(1, 0), Val::Entry(2, 8), Val::Entry(3, 0)]
+            [
+                Val::Entry(1, 0),
+                Val::Entry(2, 8),
+                Val::Entry(3, 0),
+                Val::Entry(4, 0),
+                Val::Entry(5, 0)
+            ]
         );
     }
 
@@ -1220,7 +1247,7 @@ mod tests {
         let text: Vec<u8> = prog.concat();
         let mut code = Code::decode(&text, 0, 0);
         code.model_alu = true;
-        let calls = classify_calls(&code, &HashMap::new(), &hash_table());
+        let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
         let info = analyze_function(&code, &calls, 0);
         let last = code.instrs.len() - 1;
         info.raw.calls[&last][reg - 1].clone()
@@ -1260,7 +1287,7 @@ mod tests {
         let text: Vec<u8> = prog.concat();
         let mut code = Code::decode(&text, 0, 0);
         code.model_alu = false;
-        let calls = classify_calls(&code, &HashMap::new(), &hash_table());
+        let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
         let info = analyze_function(&code, &calls, 0);
         assert_eq!(info.raw.calls[&2][0], Val::Unknown);
     }
@@ -1287,7 +1314,7 @@ mod tests {
         let text: Vec<u8> = prog.concat();
         let mut code = Code::decode(&text, 0, 0);
         code.model_alu = true;
-        let calls = classify_calls(&code, &HashMap::new(), &hash_table());
+        let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
         let info = analyze_function(&code, &calls, 0);
         assert_eq!(info.raw.stores[&2], (Val::Stack(-48), Val::Stack(-32), 8));
     }
@@ -1315,7 +1342,7 @@ mod tests {
         ];
         let mut code = Code::decode(&prog.concat(), 0, 0);
         code.model_alu = true;
-        let calls = classify_calls(&code, &HashMap::new(), &hash_table());
+        let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
         let stores = analyze_function(&code, &calls, 0).raw.stores;
         assert_eq!(
             stores[&1],
@@ -1340,17 +1367,17 @@ mod tests {
         ];
         let mut code = Code::decode(&prog.concat(), 0, 0);
         code.model_alu = true;
-        let calls = classify_calls(&code, &HashMap::new(), &hash_table());
+        let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
         let stores = analyze_function(&code, &calls, 0).raw.stores;
         let values: Vec<Val> = (1..=4).map(|i| stores[&i].1.clone()).collect();
         assert_eq!(values, [consts(7), consts(7), consts(5), consts(6)]);
     }
 
     /// r1..r3 at the call that ends `prog`, and the stack slots recorded there.
-    fn at_last_call(prog: &[[u8; 8]]) -> ([Val; 3], BTreeMap<i64, Val>) {
+    fn at_last_call(prog: &[[u8; 8]]) -> ([Val; 5], BTreeMap<i64, Val>) {
         let mut code = Code::decode(&prog.concat(), 0, 0);
         code.model_alu = true;
-        let calls = classify_calls(&code, &HashMap::new(), &hash_table());
+        let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
         let raw = analyze_function(&code, &calls, 0).raw;
         let last = code.instrs.len() - 1;
         let slots = raw.call_slots.get(&last).cloned().unwrap_or_default();
@@ -1435,7 +1462,7 @@ mod tests {
         ];
         let mut code = Code::decode(&prog.concat(), 0, 0);
         code.model_alu = true;
-        let calls = classify_calls(&code, &HashMap::new(), &hash_table());
+        let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
         let raw = analyze_function(&code, &calls, 0).raw;
         assert_eq!(
             raw.calls[&8][..2],
@@ -1539,5 +1566,34 @@ mod tests {
         assert!(!cur.join_into(&new));
         assert_eq!(cur.regs[1], consts_of(&[3, 4]));
         assert_eq!(cur.slots, state(&[], &[(-8, consts_of(&[1, 2]))]).slots);
+    }
+
+    /// The comparison found in a one-function program.
+    fn compares(prog: &[[u8; 8]]) -> Option<Comparator> {
+        let (_, r) = snaps(prog, &[0], true);
+        r.snapshots[&0].compares_args
+    }
+
+    #[test]
+    fn xored_pairs_are_a_comparison() {
+        // r3 = *r1 ^ *r2; r4 = *(r1 + 8) ^ *(r2 + 8); r3 |= r4; if r3 != 0 goto exit
+        let prog = [
+            instr(LDXDW, 3, 1, 0, 0),
+            instr(LDXDW, 4, 2, 0, 0),
+            instr(OP_XOR64_REG, 3, 4, 0, 0),
+            instr(LDXDW, 4, 1, 8, 0),
+            instr(LDXDW, 5, 2, 8, 0),
+            instr(OP_XOR64_REG, 4, 5, 0, 0),
+            instr(0x4f, 3, 4, 0, 0),
+            instr(0x55, 3, 0, 0, 0),
+            exit(),
+        ];
+        assert_eq!(
+            compares(&prog),
+            Some(Comparator {
+                regs: (1, 2),
+                len: Len::Fixed(16)
+            })
+        );
     }
 }
