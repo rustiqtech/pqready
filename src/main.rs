@@ -21,8 +21,10 @@ mod pqtables;
 mod precompile;
 mod profile;
 mod regions;
+mod registers;
 mod sbpf;
 mod syscalls;
+mod writes;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};

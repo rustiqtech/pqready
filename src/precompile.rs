@@ -5,6 +5,7 @@ use crate::{
     forwarding::{self, ComparedArg, ComparedArgs, Len},
     keys,
     regions::DataRegion,
+    registers::{R1, R2, R3, Reg, Regs},
     sbpf::{Call, Calls},
 };
 use memchr::memmem;
@@ -214,7 +215,8 @@ pub fn region_facts(
     calls: &Calls,
     comparators: &BTreeMap<usize, ComparedArgs>,
 ) -> IdFacts {
-    const REGISTER_PAIRS: [(usize, usize); 6] = [(0, 1), (0, 2), (1, 0), (1, 2), (2, 0), (2, 1)];
+    const REGISTER_PAIRS: [(Reg, Reg); 6] =
+        [(R1, R2), (R1, R3), (R2, R1), (R2, R3), (R3, R1), (R3, R2)];
 
     let addresses: ConstSet = id.addresses.iter().map(|&a| a as i64).collect();
     let holds_address =
@@ -242,15 +244,14 @@ pub fn region_facts(
                 == Some(id.chunks[i as usize])
         })
     };
-    // Argument register `r`, after `derefs` pointer loads, reaches the ID: one of its data
-    // addresses, or its copy on the stack. With one load, `r` is a stack address whose slot holds
-    // such a pointer.
+    // Register `r`, after `derefs` pointer loads, reaches the ID: one of its data addresses, or its
+    // copy on the stack. With one load, `r` is a stack address whose slot holds such a pointer.
     let holds_id =
-        |fs: &FnSnapshots, site: usize, regs: &[Option<ConstSet>; 5], r: u8, derefs: u8| {
-            let arg = fs.raw_calls.get(&site).map(|args| &args[r as usize - 1]);
+        |fs: &FnSnapshots, site: usize, regs: &Regs<Option<ConstSet>>, r: Reg, derefs: u8| {
+            let arg = fs.raw_calls.get(&site).map(|args| &args[r]);
             match (derefs, arg) {
                 (0, Some(Val::Stack(k))) => chunks_at(fs, site, *k),
-                (0, _) => holds_address(&regs[r as usize - 1]),
+                (0, _) => holds_address(&regs[r]),
                 (1, Some(Val::Stack(k))) => match fs.slot_at_call(site, Place::Frame(*k)) {
                     Some(Val::Consts(s)) => !s.is_disjoint(&addresses),
                     Some(Val::Stack(p)) => chunks_at(fs, site, p),
@@ -259,12 +260,12 @@ pub fn region_facts(
                 _ => false,
             }
         };
-    let compares_32 = |c: ComparedArg, regs: &[Option<ConstSet>; 5]| match c.len {
+    let compares_32 = |c: ComparedArg, regs: &Regs<Option<ConstSet>>| match c.len {
         Len::Fixed(n) => n == 32,
-        Len::Reg(r) => regs[r as usize - 1].as_ref() == Some(&length_32),
+        Len::Reg(r) => regs[r].as_ref() == Some(&length_32),
     };
     let is_compared =
-        |fs: &FnSnapshots, site: usize, regs: &[Option<ConstSet>; 5], c: ComparedArg| {
+        |fs: &FnSnapshots, site: usize, regs: &Regs<Option<ConstSet>>, c: ComparedArg| {
             holds_id(fs, site, regs, c.reg, c.derefs) && compares_32(c, regs)
         };
 
@@ -298,7 +299,7 @@ pub fn region_facts(
                     && REGISTER_PAIRS.into_iter().any(|(r1, r2)| {
                         holds_address(&regs[r1])
                             && regs[r2].as_ref() == Some(&length_32)
-                            && !compared.iter().any(|c| usize::from(c.reg) == r1 + 1)
+                            && !compared.iter().any(|c| c.reg == r1)
                     })
             })
             .count();
@@ -319,7 +320,7 @@ pub fn region_facts(
         referencing.extend(
             fs.calls
                 .iter()
-                .filter(|(_, regs)| regs.iter().any(holds_address))
+                .filter(|(_, regs)| Reg::arguments().any(|r| holds_address(&regs[r])))
                 .map(|(i, _)| *i),
         );
         referencing.extend(
@@ -329,22 +330,21 @@ pub fn region_facts(
                 .map(|(i, _)| *i),
         );
 
-        let points_into_own_entry = fs
-            .lddws
-            .values()
-            .any(|v| addresses.iter().any(|&a| (a..a + 32).contains(v)))
-            || fs
-                .mem_loads
+        let points_into_own_entry =
+            fs.lddws
                 .values()
-                .any(|c| c.as_ref().is_some_and(in_an_entry))
-            || fs
-                .calls
-                .values()
-                .any(|regs| regs.iter().any(|r| r.as_ref().is_some_and(in_an_entry)))
-            || fs
-                .stores
-                .values()
-                .any(|s| s.value.as_ref().is_some_and(in_an_entry));
+                .any(|v| addresses.iter().any(|&a| (a..a + 32).contains(v)))
+                || fs
+                    .mem_loads
+                    .values()
+                    .any(|c| c.as_ref().is_some_and(in_an_entry))
+                || fs.calls.values().any(|regs| {
+                    Reg::arguments().any(|r| regs[r].as_ref().is_some_and(in_an_entry))
+                })
+                || fs
+                    .stores
+                    .values()
+                    .any(|s| s.value.as_ref().is_some_and(in_an_entry));
 
         let constants: ConstSet = fs
             .jumps
@@ -357,12 +357,12 @@ pub fn region_facts(
             .chain(fs.lddws.values().copied())
             .collect();
 
-        // Argument register `r` holds a value not known here: not a constant, and not a stack address
-        // (whose contents `holds_id` checks).
-        let unknown = |fs: &FnSnapshots, site: usize, regs: &[Option<ConstSet>; 5], r: u8| {
-            regs[r as usize - 1].is_none()
+        // Register `r` holds a value not known here: not a constant, and not a stack address (whose
+        // contents `holds_id` checks).
+        let unknown = |fs: &FnSnapshots, site: usize, regs: &Regs<Option<ConstSet>>, r: Reg| {
+            regs[r].is_none()
                 && !matches!(
-                    fs.raw_calls.get(&site).map(|args| &args[r as usize - 1]),
+                    fs.raw_calls.get(&site).map(|args| &args[r]),
                     Some(Val::Stack(_))
                 )
         };
@@ -374,13 +374,9 @@ pub fn region_facts(
                 let open = |c: &ComparedArg| {
                     let length_open = match c.len {
                         Len::Fixed(n) => n == 32,
-                        Len::Reg(r) => regs[r as usize - 1]
-                            .as_ref()
-                            .is_none_or(|l| *l == length_32),
+                        Len::Reg(r) => regs[r].as_ref().is_none_or(|l| *l == length_32),
                     };
-                    length_open
-                        && (unknown(fs, **site, regs, c.reg)
-                            || holds_address(&regs[c.reg as usize - 1]))
+                    length_open && (unknown(fs, **site, regs, c.reg) || holds_address(&regs[c.reg]))
                 };
                 args.iter().any(open) && !args.iter().any(|&c| is_compared(fs, **site, regs, c))
             })
@@ -460,6 +456,7 @@ pub fn confidence(v: &IdVerdict, sysvar_compared: bool) -> Option<Confidence> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::registers::*;
 
     const ED25519: usize = 0;
     const SYSVAR: usize = 4;
@@ -484,8 +481,8 @@ mod tests {
     /// are resolved, as `resolved` after, and the stack slots `slots` known at the call.
     fn one_call(
         callee: Call,
-        raw: [Val; 5],
-        resolved: [Option<ConstSet>; 5],
+        raw: Regs<Val>,
+        resolved: Regs<Option<ConstSet>>,
         slots: &[(i64, Val)],
     ) -> (BTreeMap<usize, FnSnapshots>, Calls) {
         let mut fs = FnSnapshots::default();
@@ -508,15 +505,9 @@ mod tests {
     }
 
     /// r1 = the ID's copy at frame offset -96, r2 = another key, r3 = `len`.
-    fn stack_call(len: Option<i64>) -> ([Val; 5], [Option<ConstSet>; 5]) {
-        let raw = [
-            Val::Stack(-96),
-            Val::Unknown,
-            Val::Unknown,
-            Val::Unknown,
-            Val::Unknown,
-        ];
-        let resolved = [None, None, len.map(|n| [n].into()), None, None];
+    fn stack_call(len: Option<i64>) -> (Regs<Val>, Regs<Option<ConstSet>>) {
+        let raw = regs![R1 => Val::Stack(-96)];
+        let resolved = regs![R3 => len.map(|n| [n].into())];
         (raw, resolved)
     }
 
@@ -538,7 +529,7 @@ mod tests {
     /// A function comparing the memory behind its r1 and r2 over `len` bytes, after `derefs`
     /// pointer loads each.
     fn compares_r1_r2(derefs: u8, len: i64) -> ComparedArgs {
-        [1, 2]
+        [R1, R2]
             .map(|reg| ComparedArg {
                 reg,
                 derefs,
@@ -627,7 +618,7 @@ mod tests {
         let (raw, resolved) = stack_call(None);
         let region = one_call(Call::Internal(100), raw, resolved, &id_on_stack(-96, None));
         let only_r1 = ComparedArgs::from([ComparedArg {
-            reg: 1,
+            reg: R1,
             derefs: 0,
             len: Len::Fixed(32),
         }]);
@@ -639,7 +630,7 @@ mod tests {
         let (raw, resolved) = stack_call(None);
         let region = one_call(Call::Internal(100), raw, resolved, &id_on_stack(-96, None));
         let only_r2 = ComparedArgs::from([ComparedArg {
-            reg: 2,
+            reg: R2,
             derefs: 0,
             len: Len::Fixed(32),
         }]);
@@ -648,16 +639,10 @@ mod tests {
 
     /// r2 = frame offset -24, whose slot points to the ID's copy at -1624 (`&&ID`).
     fn pointer_to_stack_id() -> (BTreeMap<usize, FnSnapshots>, Calls) {
-        let raw = [
-            Val::Unknown,
-            Val::Stack(-24),
-            Val::Unknown,
-            Val::Unknown,
-            Val::Unknown,
-        ];
+        let raw = regs![R2 => Val::Stack(-24)];
         let mut slots = id_on_stack(-1624, None);
         slots.push((-24, Val::Stack(-1624)));
-        one_call(Call::Internal(100), raw, [const { None }; 5], &slots)
+        one_call(Call::Internal(100), raw, Regs::default(), &slots)
     }
 
     #[test]

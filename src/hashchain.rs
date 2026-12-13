@@ -5,6 +5,7 @@
 use crate::{
     constprop::{FnSnapshots, Place, Val},
     forwarding,
+    registers::{R1, R2, R3, Regs},
     sbpf::{Call, Calls, Code},
 };
 use pqready_schema::Confidence;
@@ -74,8 +75,9 @@ fn feeds_back_alone(
     fs: &FnSnapshots,
     site: usize,
     body: &BTreeSet<usize>,
-    [slices, count, output, _, _]: &[Val; 5],
+    regs: &Regs<Val>,
 ) -> bool {
+    let (slices, count, output) = (&regs[R1], &regs[R2], &regs[R3]);
     let (Some(array), Some(n), Some(out)) = (slices.place(), count.single(), output.place()) else {
         return false;
     };
@@ -134,6 +136,7 @@ pub fn confidence(steps: &[ChainStep]) -> Option<Confidence> {
 mod tests {
     use super::*;
     use crate::constprop::{ConstSet, Val::Entry};
+    use crate::registers::*;
     use Val::{Loaded, Stack, Unknown};
     use std::collections::BTreeSet;
 
@@ -152,7 +155,7 @@ mod tests {
     /// 8-byte stack slots `slots` (frame offset, value) known at the call.
     fn region(
         callee: Call,
-        regs: [Val; 5],
+        regs: Regs<Val>,
         slots: &[(i64, Val)],
         loop_bodies: &[&[usize]],
     ) -> (Code, BTreeMap<usize, FnSnapshots>, Calls) {
@@ -169,7 +172,7 @@ mod tests {
 
     fn steps(
         callee: Call,
-        regs: [Val; 5],
+        regs: Regs<Val>,
         slots: &[(i64, Val)],
         loop_bodies: &[&[usize]],
         wrappers: &BTreeMap<usize, String>,
@@ -179,8 +182,8 @@ mod tests {
     }
 
     /// r1 = slices at -48, r2 = `n`, r3 = output at -32.
-    fn args(n: i64) -> [Val; 5] {
-        [Stack(-48), consts(n), Stack(-32), Unknown, Unknown]
+    fn args(n: i64) -> Regs<Val> {
+        regs![R1 => Stack(-48), R2 => consts(n), R3 => Stack(-32)]
     }
 
     const IN_A_LOOP: &[&[usize]] = &[&[3, 4, 5, 6]];
@@ -208,7 +211,7 @@ mod tests {
     fn short_tweaks_beside_the_fed_back_value_are_allowed() {
         let found = steps(
             keccak(),
-            [Stack(-80), consts(2), Stack(-32), Unknown, Unknown],
+            regs![R1 => Stack(-80), R2 => consts(2), R3 => Stack(-32)],
             &[
                 (-80, Stack(-96)), // a 1-byte position tweak
                 (-72, consts(1)),
@@ -226,7 +229,7 @@ mod tests {
         // The current node and a sibling from the proof, both 32 bytes.
         let found = steps(
             keccak(),
-            [Stack(-64), consts(2), Stack(-32), Unknown, Unknown],
+            regs![R1 => Stack(-64), R2 => consts(2), R3 => Stack(-32)],
             &[
                 (-64, Stack(-32)),
                 (-56, consts(32)),
@@ -313,8 +316,8 @@ mod tests {
     fn copy_case(copy_at: usize, from: i64) -> Vec<ChainStep> {
         let (code, mut s, c) = region(
             keccak(),
-            [Stack(-96), consts(1), Stack(-80), Unknown, Unknown],
-            &[(-96, Stack(-48)), (-88, consts(48))],
+            regs![R1 => Stack(-96), R2 => consts(1), R3 => Stack(-80)],
+            &[(-96, Entry(R2, 0)), (-88, consts(48))],
             IN_A_LOOP,
         );
         // A byte of the output, loaded and stored into the slice.
@@ -346,19 +349,19 @@ mod tests {
         // and 23 digest bytes are copied to offset 25 onwards.
         let (code, mut s, c) = region(
             keccak(),
-            [Stack(-96), consts(1), Stack(-80), Unknown, Unknown],
-            &[(-96, Entry(2, 0)), (-88, consts(48))],
+            regs![R1 => Stack(-96), R2 => consts(1), R3 => Stack(-80)],
+            &[(-96, Entry(R2, 0)), (-88, consts(48))],
             IN_A_LOOP,
         );
         let fs = s.get_mut(&0).unwrap();
         fs.place_stores
-            .insert(4, (Place::Arg(2, 40), Loaded(Place::Frame(-65)), 8));
+            .insert(4, (Place::Arg(R2, 40), Loaded(Place::Frame(-65)), 8));
         assert_eq!(chain_steps(&code, &s, &c, &BTreeMap::new()).len(), 1);
 
         // The same copy into another argument's memory is not feedback.
         let fs = s.get_mut(&0).unwrap();
         fs.place_stores
-            .insert(4, (Place::Arg(3, 40), Loaded(Place::Frame(-65)), 8));
+            .insert(4, (Place::Arg(R3, 40), Loaded(Place::Frame(-65)), 8));
         assert!(chain_steps(&code, &s, &c, &BTreeMap::new()).is_empty());
     }
 }

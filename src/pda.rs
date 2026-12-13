@@ -6,6 +6,7 @@
 use crate::{
     constprop::{FnSnapshots, Place, Val},
     regions::{self, DataRegion},
+    registers::{R1, R2, R3, Regs},
     sbpf::{Call, Calls},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,15 +32,15 @@ pub fn off_curve_checks(
             .filter(|(site, regs)| {
                 calls_syscall(site, "sol_sha256") && hashes_marker(fs, **site, regs, data)
             })
-            .filter_map(|(_, regs)| regs[2].place())
+            .filter_map(|(_, regs)| regs[R3].place())
             .collect();
         checks.extend(
             fs.raw_calls
                 .iter()
                 .filter(|(site, regs)| {
                     calls_syscall(site, "sol_curve_validate_point")
-                        && regs[0].single() == Some(EDWARDS)
-                        && regs[1].place().is_some_and(|p| derived.contains(&p))
+                        && regs[R1].single() == Some(EDWARDS)
+                        && regs[R2].place().is_some_and(|p| derived.contains(&p))
                 })
                 .map(|(site, _)| *site),
         );
@@ -48,8 +49,8 @@ pub fn off_curve_checks(
 }
 
 /// Whether a hash call's slices (r1 = array, r2 = count) include the PDA marker in loaded data.
-fn hashes_marker(fs: &FnSnapshots, site: usize, regs: &[Val; 5], data: &[DataRegion]) -> bool {
-    let (Some(array), Some(n)) = (regs[0].place(), regs[1].single()) else {
+fn hashes_marker(fs: &FnSnapshots, site: usize, regs: &Regs<Val>, data: &[DataRegion]) -> bool {
+    let (Some(array), Some(n)) = (regs[R1].place(), regs[R2].single()) else {
         return false;
     };
     (0..n.min(MAX_SLICES)).any(|i| {
