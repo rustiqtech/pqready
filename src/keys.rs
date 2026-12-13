@@ -127,6 +127,11 @@ pub const BUILTIN_KEYS: &[(&str, &str)] = &[
 
 static BUILTIN: LazyLock<HashMap<[u8; 32], &'static str>> = LazyLock::new(builtin);
 
+/// Whether these 32 bytes are a built-in program or sysvar.
+pub fn is_builtin(key: &[u8; 32]) -> bool {
+    BUILTIN.contains_key(key)
+}
+
 /// Common programs that are not built in: labelled, but not counted as part of
 /// a built-in list.
 pub const OTHER_KEYS: &[(&str, &str)] = &[

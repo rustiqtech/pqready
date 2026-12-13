@@ -14,6 +14,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MIN_KEY_LIST_RUN: usize = 20;
+/// Built-in keys besides the ID in a key list on the stack (see `region_facts`). More than code
+/// that checks the ID itself puts beside it: the ID and the instructions sysvar's, say, and the
+/// sysvar owner's.
+const MIN_STACK_KEY_LIST_OTHERS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -178,8 +182,11 @@ pub struct IdFacts {
     /// Some reachable instruction refers to an address within the ID's own 32 bytes (lddw values,
     /// load addresses, call or store arguments).
     pub points_into_own_entry: bool,
-    /// Some inline chunk of the ID appears as a jump operand, xor operand or lddw value.
+    /// Some inline chunk of the ID appears as a jump operand, xor operand or lddw value, in a
+    /// function that does not list the ID with other built-in keys on the stack.
     pub chunks_seen: bool,
+    /// Some function lists the ID with other built-in keys on the stack, given to a call.
+    pub in_stack_key_list: bool,
     /// Unresolved compare sites in functions that mention this ID.
     pub unknown_argument_sites: usize,
 }
@@ -192,6 +199,7 @@ impl IdFacts {
         self.referencing_instructions += other.referencing_instructions;
         self.points_into_own_entry |= other.points_into_own_entry;
         self.chunks_seen |= other.chunks_seen;
+        self.in_stack_key_list |= other.in_stack_key_list;
         self.unknown_argument_sites += other.unknown_argument_sites;
     }
 }
@@ -260,6 +268,59 @@ pub fn region_facts(
                 _ => false,
             }
         };
+    // The 32-byte entry at frame offset `k` at the call: Some(Some(words)) when all four 8-byte
+    // slots hold one known constant, Some(None) when only some do, None when none does.
+    let entry_at = |fs: &FnSnapshots, site: usize, k: i64| {
+        let words: Vec<Option<i64>> = (0..4)
+            .map(|i| {
+                fs.slot_at_call(site, Place::Frame(k + 8 * i))
+                    .and_then(|v| v.single())
+            })
+            .collect();
+        match words.iter().flatten().count() {
+            0 => None,
+            4 => Some(Some(std::array::from_fn::<i64, 4, _>(|i| {
+                words[i].unwrap()
+            }))),
+            _ => Some(None),
+        }
+    };
+    // A call is given a list of keys built on the stack that holds the ID: 32-byte entries from
+    // the address in one of its registers, each the ID or a built-in key, with at least
+    // MIN_STACK_KEY_LIST_OTHERS built-in keys besides the ID. An entry only partly known (copied
+    // from data, say) is passed over; any other entry ends the list.
+    let lists_id = |fs: &FnSnapshots, site: usize| {
+        let Some(args) = fs.raw_calls.get(&site) else {
+            return false;
+        };
+        let mut starts = Reg::inputs().filter_map(|r| match args[r] {
+            Val::Stack(k) => Some(k),
+            _ => None,
+        });
+        starts.any(|start| {
+            let (mut has_id, mut others) = (false, 0);
+            let mut k = start;
+            while k + 32 <= 0 {
+                match entry_at(fs, site, k) {
+                    Some(Some(words)) if words == id.chunks => has_id = true,
+                    Some(Some(words)) => {
+                        let mut key = [0u8; 32];
+                        for (i, w) in words.iter().enumerate() {
+                            key[8 * i..8 * i + 8].copy_from_slice(&w.to_le_bytes());
+                        }
+                        if !keys::is_builtin(&key) {
+                            break;
+                        }
+                        others += 1;
+                    }
+                    Some(None) => {}
+                    None => break,
+                }
+                k += 32;
+            }
+            has_id && others >= MIN_STACK_KEY_LIST_OTHERS
+        })
+    };
     let compares_32 = |c: ComparedArg, regs: &Regs<Option<ConstSet>>| match c.len {
         Len::Fixed(n) => n == 32,
         Len::Reg(r) => regs[r].as_ref() == Some(&length_32),
@@ -381,7 +442,9 @@ pub fn region_facts(
                 args.iter().any(open) && !args.iter().any(|&c| is_compared(fs, **site, regs, c))
             })
             .count();
-        let mentions_id = !referencing.is_empty() || !chunk_set.is_disjoint(&constants);
+        let in_stack_key_list = fs.calls.keys().any(|&site| lists_id(fs, site));
+        let chunks_seen = !in_stack_key_list && !chunk_set.is_disjoint(&constants);
+        let mentions_id = !referencing.is_empty() || chunks_seen;
 
         let fact = IdFacts {
             compared_sites,
@@ -389,7 +452,8 @@ pub fn region_facts(
             passed_sites,
             referencing_instructions: referencing.len(),
             points_into_own_entry,
-            chunks_seen: !chunk_set.is_disjoint(&constants),
+            chunks_seen,
+            in_stack_key_list,
             unknown_argument_sites: if mentions_id {
                 unknown_argument_sites
             } else {
@@ -415,7 +479,8 @@ pub fn key_list_run(id: &LocatedId, regions: &[DataRegion<'_>]) -> usize {
 
 /// Rule order. No ELF needed, so it's tested on hand-made facts.
 pub fn rule_for(facts: &IdFacts, key_list_run: usize) -> Rule {
-    if key_list_run >= MIN_KEY_LIST_RUN && !facts.points_into_own_entry && !facts.chunks_seen {
+    let listed = key_list_run >= MIN_KEY_LIST_RUN || facts.in_stack_key_list;
+    if listed && !facts.points_into_own_entry && !facts.chunks_seen {
         Rule::KeyList
     } else if facts.compared_sites > 0 || facts.chunk_compared_functions > 0 {
         Rule::IdCompared
@@ -543,6 +608,89 @@ mod tests {
             name: "sol_memcmp_".into(),
             via_reloc: true,
         }
+    }
+
+    const SECP256K1: usize = 1;
+
+    /// `key`'s four chunks in the 8-byte slots from frame offset `k`, or only its first chunk when
+    /// `partly` (the rest copied from data, so not known).
+    fn key_on_stack(k: i64, key: &str, partly: bool) -> Vec<(i64, Val)> {
+        let bytes = bs58::decode(key).into_vec().unwrap();
+        let (words, _) = bytes.as_chunks::<8>();
+        let chunks = if partly { 1 } else { 4 };
+        (0..chunks)
+            .map(|i| {
+                let c = i64::from_le_bytes(words[i]);
+                (k + 8 * i as i64, Val::Consts([c].into()))
+            })
+            .collect()
+    }
+
+    /// A function building `keys` as 32-byte entries from frame offset -0x140 with `lddw`s, and
+    /// calling a function that compares its r1 and r2 over 32 bytes, as a "list contains key"
+    /// check does, with r1 = the list and r2 unknown. `(key, partly)` as for `key_on_stack`.
+    fn stack_key_list(keys: &[(&str, bool)]) -> IdFacts {
+        let slots: Vec<(i64, Val)> = keys
+            .iter()
+            .enumerate()
+            .flat_map(|(n, (key, partly))| key_on_stack(-0x140 + 32 * n as i64, key, *partly))
+            .collect();
+        let raw = regs![R1 => Val::Stack(-0x140)];
+        let mut region = one_call(Call::Internal(100), raw, Regs::default(), &slots);
+        let fs = region.0.get_mut(&0).unwrap();
+        for (n, (_, v)) in slots.iter().enumerate() {
+            fs.lddws.insert(200 + 2 * n, v.single().unwrap());
+        }
+        facts_for(SECP256K1, &region, compares_r1_r2(0, 32))
+    }
+
+    /// The list in `Pubkey::create_program_address` of an older solana-program, as built on the
+    /// stack: the Vote entry's last 24 bytes are copied from data. The fifth entry was not in the
+    /// disassembly seen; Stake is assumed.
+    const BUILTIN_PROGRAMS: [(&str, bool); 10] = [
+        ("BPFLoader2111111111111111111111111111111111", false),
+        ("BPFLoader1111111111111111111111111111111111", false),
+        ("Feature111111111111111111111111111111111111", false),
+        ("Config1111111111111111111111111111111111111", false),
+        ("Stake11111111111111111111111111111111111111", false),
+        ("StakeConfig11111111111111111111111111111111", false),
+        ("Vote111111111111111111111111111111111111111", true),
+        ("KeccakSecp256k11111111111111111111111111111", false),
+        ("11111111111111111111111111111111", false),
+        ("Sysvar1111111111111111111111111111111111111", false),
+    ];
+
+    #[test]
+    fn an_id_in_a_list_of_built_in_keys_on_the_stack_is_a_key_list() {
+        assert_eq!(REFS[SECP256K1].name, RefName::Secp256k1Precompile);
+        let f = stack_key_list(&BUILTIN_PROGRAMS);
+        assert!(f.in_stack_key_list && !f.chunks_seen);
+        assert_eq!(f.unknown_argument_sites, 0);
+        assert_eq!(rule_for(&f, 0), Rule::KeyList);
+    }
+
+    #[test]
+    fn an_id_beside_a_few_built_in_keys_is_not_a_key_list() {
+        // The ID after the instructions sysvar's and the sysvar owner's: what code checking the
+        // ID itself may put beside it. (The ID first would be the compared argument.)
+        let f = stack_key_list(&[
+            ("Sysvar1nstructions1111111111111111111111111", false),
+            ("Sysvar1111111111111111111111111111111111111", false),
+            ("KeccakSecp256k11111111111111111111111111111", false),
+        ]);
+        assert!(!f.in_stack_key_list && f.chunks_seen);
+        assert_eq!(f.unknown_argument_sites, 1);
+        assert_eq!(rule_for(&f, 0), Rule::Referenced);
+    }
+
+    #[test]
+    fn a_key_not_built_in_ends_a_key_list() {
+        // An SPL Token key after the first entry: the list is one entry long.
+        let mut keys = BUILTIN_PROGRAMS;
+        keys[1] = ("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", false);
+        let f = stack_key_list(&keys);
+        assert!(!f.in_stack_key_list);
+        assert_eq!(rule_for(&f, 0), Rule::Referenced);
     }
 
     #[test]
