@@ -198,6 +198,7 @@ fn forget(slots: &mut Slots, start: i64, len: Option<i64>) {
 /// frame, so it reaches the caller's only through those.
 fn call_writes(writes: &Writes, regs: &Regs<Val>) -> Vec<(i64, Option<i64>)> {
     let stack = |r: Reg| match regs[r] {
+        Val::Stack(k) => Some(k),
         _ => None,
     };
     match writes {
@@ -337,7 +338,7 @@ pub struct RawSnapshots {
 
 /// How much of the stack above a call's r1 is recorded: enough for 32 slices of a hash call.
 const CALL_MEMORY: i64 = 32 * 16;
-/// How much of the stack above any other register s recorded: one 32-byte key.
+/// How much of the stack above any other register is recorded: one 32-byte key.
 const KEY_MEMORY: i64 = 32;
 
 /// Values recorded within one reachable function, parameters resolved: a set

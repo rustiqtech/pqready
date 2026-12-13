@@ -317,7 +317,7 @@ mod tests {
         let (code, mut s, c) = region(
             keccak(),
             regs![R1 => Stack(-96), R2 => consts(1), R3 => Stack(-80)],
-            &[(-96, Entry(R2, 0)), (-88, consts(48))],
+            &[(-96, Stack(-48)), (-88, consts(48))],
             IN_A_LOOP,
         );
         // A byte of the output, loaded and stored into the slice.
