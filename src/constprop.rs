@@ -23,7 +23,7 @@ use crate::{
     loops,
     registers::{R0, R1, R10, Reg, Regs},
     sbpf::{self, Call, Calls, Code, Instr},
-    writes::{self, Summaries, WriteLen, Writes},
+    writes::{self, Summaries, Values, Write, WriteLen, Writes},
 };
 use imbl::{OrdMap, ordmap::DiffItem};
 use rayon::prelude::*;
@@ -126,12 +126,17 @@ fn join(a: &Val, b: &Val) -> Val {
 
 type Slots = OrdMap<i64, Val>;
 
-/// The abstract state before an instruction: r0..=r10, and the values of the 8-byte stack
-/// slots that are known there (frame offset and value).
+/// 8-byte slots in the memory a register points to on entry: (register, offset) and value.
+type ArgSlots = OrdMap<(Reg, i64), Val>;
+
+/// The abstract state before an instruction: r0..=r10, the values of the 8-byte stack slots that
+/// are known there (frame offset and value), and of the slots in argument memory this function
+/// itself has written (for `FnInfo::exit_values`; loads do not read them).
 #[derive(Clone, Debug, PartialEq)]
 struct State {
     regs: Regs<Val>,
     slots: Slots,
+    args: ArgSlots,
 }
 
 impl State {
@@ -149,32 +154,60 @@ impl State {
                 }
             }
         }
-        // Only the entries that differ; subtrees both maps share are skipped.
-        let mut drop = Vec::new();
-        let mut widen = Vec::new();
-        for item in self.slots.diff(&new.slots) {
-            match item {
-                // Known on `new`'s path only: stays unknown here.
-                DiffItem::Add(..) => {}
-                DiffItem::Remove(&k, _) => drop.push(k),
-                DiffItem::Update {
-                    old: (&k, a),
-                    new: (_, b),
-                } => match join(a, b) {
-                    Val::Unknown => drop.push(k),
-                    j if j != *a => widen.push((k, j)),
-                    _ => {}
-                },
-            }
-        }
-        changed |= !drop.is_empty() || !widen.is_empty();
-        for k in drop {
-            self.slots.remove(&k);
-        }
-        for (k, v) in widen {
-            self.slots.insert(k, v);
-        }
+        changed |= join_slots(&mut self.slots, &new.slots);
+        changed |= join_slots(&mut self.args, &new.args);
         changed
+    }
+}
+
+/// Keep in `cur` only the slots known, with a known value, in both. Returns whether `cur` changed.
+fn join_slots<K: Ord + Clone>(cur: &mut OrdMap<K, Val>, new: &OrdMap<K, Val>) -> bool {
+    // Only the entries that differ; subtrees both maps share are skipped.
+    let mut drop = Vec::new();
+    let mut widen = Vec::new();
+    for item in cur.diff(new) {
+        match item {
+            // Known on `new`'s path only: stays unknown here.
+            DiffItem::Add(..) => {}
+            DiffItem::Remove(k, _) => drop.push(k.clone()),
+            DiffItem::Update {
+                old: (k, a),
+                new: (_, b),
+            } => match join(a, b) {
+                Val::Unknown => drop.push(k.clone()),
+                j if j != *a => widen.push((k.clone(), j)),
+                _ => {}
+            },
+        }
+    }
+    let changed = !drop.is_empty() || !widen.is_empty();
+    for k in drop {
+        cur.remove(&k);
+    }
+    for (k, v) in widen {
+        cur.insert(k, v);
+    }
+    changed
+}
+
+/// Forget the argument-memory slots a write may overwrite. The write covers `len` bytes from
+/// `start` (None: everything from `start` up) in the memory register `through` points to on
+/// entry. That forgets the slots of the same register that overlap it, and all slots of the other
+/// registers, since their memory may be the same. With `through` None, the address written to is
+/// not known, so every slot is forgotten.
+fn forget_args(args: &mut ArgSlots, through: Option<Reg>, start: i64, len: Option<i64>) {
+    let Some(r) = through else {
+        args.clear();
+        return;
+    };
+    let end = len.map_or(i64::MAX, |n| start.saturating_add(n));
+    let overlapping: Vec<(Reg, i64)> = args
+        .keys()
+        .filter(|&&(s, k)| s != r || (k.saturating_add(8) > start && k < end))
+        .copied()
+        .collect();
+    for key in overlapping {
+        args.remove(&key);
     }
 }
 
@@ -203,18 +236,39 @@ fn call_writes(writes: &Writes, regs: &Regs<Val>) -> Vec<(i64, Option<i64>)> {
     };
     match writes {
         Writes::Unknown => Reg::inputs().filter_map(stack).map(|k| (k, None)).collect(),
-        Writes::Known(ws) => ws
+        Writes::Known(ws, _) => ws
             .iter()
-            .filter_map(|w| {
-                let k = stack(w.reg)?;
-                let len = match w.len {
-                    WriteLen::Fixed(n) => Some(n),
-                    WriteLen::Reg(r) => regs[r].single(),
-                    WriteLen::Unbounded => None,
-                };
-                Some((k.wrapping_add(w.offset), len.filter(|&n| n >= 0)))
-            })
+            .filter_map(|w| Some((stack(w.reg)?.wrapping_add(w.offset), write_len(w, regs))))
             .collect(),
+    }
+}
+
+/// The bytes `w` covers with the call's registers `regs`; None for everything from its start up.
+fn write_len(w: &Write, regs: &Regs<Val>) -> Option<i64> {
+    match w.len {
+        WriteLen::Fixed(n) => Some(n),
+        WriteLen::Reg(r) => regs[r].single(),
+        WriteLen::Unbounded => None,
+    }
+    .filter(|&n| n >= 0)
+}
+
+/// Forget the argument-memory slots a call may write: through each pointer into argument memory it
+/// is given, as a store there does; every one when its writes are not known, or go through an
+/// address neither on the stack nor in argument memory.
+fn call_forgets_args(args: &mut ArgSlots, writes: &Writes, regs: &Regs<Val>) {
+    let Writes::Known(ws, _) = writes else {
+        args.clear();
+        return;
+    };
+    for w in ws {
+        match regs[w.reg] {
+            Val::Stack(_) => {}
+            Val::Entry(r, k) => {
+                forget_args(args, Some(r), k.wrapping_add(w.offset), write_len(w, regs))
+            }
+            _ => args.clear(),
+        }
     }
 }
 
@@ -224,7 +278,7 @@ fn transfer(i: &Instr, st: &State, code: &Code, call: Option<&Call>, writes: &Wr
     let model_alu = code.model_alu;
     let s = &st.regs;
     let mut out = st.clone();
-    let (o, slots) = (&mut out.regs, &mut out.slots);
+    let (o, slots, args) = (&mut out.regs, &mut out.slots, &mut out.args);
     // Registers an instruction names but that do not exist read as unknown.
     let get = |n: u8| Reg::new(n).map_or(Val::Unknown, |r| s[r].clone());
     // `d` is meaningful where `writable` (r0 to r9) or `fp` (r10, the frame pointer) holds.
@@ -248,6 +302,22 @@ fn transfer(i: &Instr, st: &State, code: &Code, call: Option<&Call>, writes: &Wr
             for (start, len) in call_writes(writes, s) {
                 forget(slots, start, len);
             }
+            call_forgets_args(args, writes, s);
+            // What the callee leaves in the memory it was given, as a function returning a key
+            // through a pointer does.
+            if let Writes::Known(_, values) = writes {
+                for (&(r, off), &v) in values {
+                    match s[r] {
+                        Val::Stack(k) => {
+                            slots.insert(k.wrapping_add(off), consts(v));
+                        }
+                        Val::Entry(e, k) => {
+                            args.insert((e, k.wrapping_add(off)), consts(v));
+                        }
+                        _ => {}
+                    }
+                }
+            }
             // The VM hands a syscall r1 to r5 by value and sets only r0. After an internal call,
             // r0 to r5 are what the callee left; r6 to r9 and r10 are restored (sbpf
             // interpreter: `push_frame` and `EXIT`).
@@ -268,22 +338,34 @@ fn transfer(i: &Instr, st: &State, code: &Code, call: Option<&Call>, writes: &Wr
         sbpf::OP_ADD64_IMM if fp => o[R10] = Val::Unknown,
         sbpf::OP_ADD64_REG if writable && model_alu => o[d] = add_sets(&s[d], &get(i.src)),
         opc if code.is_cond_jump(opc) => {}
-        // A store to the stack sets an 8-byte slot, or forgets those a narrower store overlaps.
+        // A store to the stack or argument memory sets an 8-byte slot, or forgets those a narrower
+        // store overlaps. A store anywhere else may be into any argument's memory.
         opc if sbpf::is_store(opc) => {
-            if let (true, Some(size), Val::Stack(k)) = (
+            let value = || {
+                if sbpf::stores_register(opc) {
+                    get(i.src)
+                } else {
+                    consts(i64::from(i.imm))
+                }
+            };
+            match (
                 model_alu,
                 store_size(opc),
                 offset(&get(i.dst), i64::from(i.off)),
             ) {
-                forget(slots, k, Some(i64::from(size)));
-                if size == 8 {
-                    let value = if sbpf::stores_register(opc) {
-                        get(i.src)
-                    } else {
-                        consts(i64::from(i.imm))
-                    };
-                    slots.insert(k, value);
+                (true, Some(size), Val::Stack(k)) => {
+                    forget(slots, k, Some(i64::from(size)));
+                    if size == 8 {
+                        slots.insert(k, value());
+                    }
                 }
+                (true, Some(size), Val::Entry(r, k)) => {
+                    forget_args(args, Some(r), k, Some(i64::from(size)));
+                    if size == 8 {
+                        args.insert((r, k), value());
+                    }
+                }
+                _ => args.clear(),
             }
         }
         // A load gives what is known to be in the slot, such as a spilled register, or else the
@@ -314,6 +396,8 @@ pub struct FnInfo {
     /// Register values just before selected instructions, still in terms of this function's
     /// parameters (resolved across callers in `analyze_range`).
     pub raw: RawSnapshots,
+    /// The 8-byte constants in argument memory at every exit (see `writes::Values`).
+    pub exit_values: Values,
 }
 
 /// Values recorded within one function, before resolving parameters.
@@ -507,6 +591,7 @@ pub fn analyze_function<'a>(
     let init = State {
         regs: init,
         slots: OrdMap::new(),
+        args: OrdMap::new(),
     };
     let mut state: FxHashMap<usize, State> = [(entry, init)].into_iter().collect();
     let mut succ = Vec::new();
@@ -536,7 +621,26 @@ pub fn analyze_function<'a>(
         call_args: Vec::new(),
         syscall_r1: HashMap::new(),
         raw: Default::default(),
+        exit_values: Values::new(),
     };
+    // Kept only where every exit has the same constant.
+    let mut exits = state
+        .iter()
+        .filter(|&(&idx, _)| matches!(code.instrs[idx].opc, sbpf::OP_EXIT | sbpf::OP_RETURN))
+        .map(|(_, s)| -> Values {
+            s.args
+                .iter()
+                .filter_map(|(&key, v)| Some((key, v.single()?)))
+                .collect()
+        });
+    if let Some(first) = exits.next() {
+        info.exit_values = exits.fold(first, |kept, here| {
+            kept.into_iter()
+                .filter(|(key, v)| here.get(key) == Some(v))
+                .collect()
+        });
+    }
+
     for (&idx, s) in &state {
         info.reached.insert(idx);
         record(code, calls, idx, s, &mut info.raw);
@@ -826,7 +930,8 @@ fn analyze_component(
             .iter()
             .zip(&infos)
             .map(|(&m, info)| {
-                let w = writes::summarise(&info.raw, calls, &lookup, code.model_alu);
+                let w =
+                    writes::summarise(&info.raw, &info.exit_values, calls, &lookup, code.model_alu);
                 (m, w)
             })
             .collect();
@@ -1722,7 +1827,10 @@ mod tests {
             offset: 0,
             len: WriteLen::Reg(R3),
         };
-        assert_eq!(r.summaries[&12], Writes::Known([copies].into()));
+        assert_eq!(
+            r.summaries[&12],
+            Writes::Known([copies].into(), Values::new())
+        );
     }
 
     #[test]
@@ -1763,7 +1871,11 @@ mod tests {
             offset: 8,
             len: WriteLen::Fixed(16),
         };
-        assert_eq!(r.summaries[&12], Writes::Known([joined].into()));
+        // The stored 1 is left at r1 + 8 on the only path.
+        assert_eq!(
+            r.summaries[&12],
+            Writes::Known([joined].into(), [((R1, 8), 1)].into())
+        );
     }
 
     #[test]
@@ -1780,6 +1892,7 @@ mod tests {
                 exit(),
             ],
         );
+        // Each also leaves both constants, one stored itself, the other by its callee.
         let both = Writes::Known(
             [writes::Write {
                 reg: R1,
@@ -1787,9 +1900,92 @@ mod tests {
                 len: WriteLen::Fixed(16),
             }]
             .into(),
+            [((R1, 0), 1), ((R1, 8), 2)].into(),
         );
         assert_eq!(r.summaries[&12], both);
         assert_eq!(r.summaries[&15], both);
+    }
+
+    /// The secp256k1 program ID's first and last 8 bytes, as little-endian words.
+    const KEY_FIRST: i64 = 0xf0cc50f020fcc604_u64 as i64;
+    const KEY_LAST: i64 = 0x2012e83028;
+
+    /// A caller giving `getter` (at slot 7) r1 = r10 - 32, then reading the first 8 bytes back
+    /// into r2 for a curve call at instruction 5.
+    fn returned_through_r1(getter: &[[u8; 8]]) -> (Code, RangeResult) {
+        let mut prog = vec![
+            instr(sbpf::OP_MOV64_REG, 1, 10, 0, 0),
+            instr(sbpf::OP_ADD64_IMM, 1, 0, 0, -32),
+            call_to(2, 7),
+            instr(LDXDW, 2, 10, -32, 0),
+            mov(1, 0),
+            syscall(CURVE),
+            exit(),
+        ];
+        prog.extend_from_slice(getter);
+        snaps(&prog, &[0], true)
+    }
+
+    #[test]
+    fn a_key_returned_through_a_pointer_is_on_the_callers_stack() {
+        // As `fn id() -> Pubkey`: the key's words stored at *r1 from lddws (two of four here).
+        let [a, b] = lddw(2, KEY_LAST);
+        let [c, d] = lddw(2, KEY_FIRST);
+        let getter = [
+            a,
+            b,
+            instr(STXDW, 1, 2, 0x18, 0),
+            c,
+            d,
+            instr(STXDW, 1, 2, 0, 0),
+            exit(),
+        ];
+        let (code, r) = returned_through_r1(&getter);
+        let left = [((R1, 0), KEY_FIRST), ((R1, 0x18), KEY_LAST)].into();
+        let Writes::Known(_, values) = &r.summaries[&at_slot(&code, 7)] else {
+            panic!("the getter's writes are known");
+        };
+        assert_eq!(*values, left);
+        assert_eq!(r.snapshots[&0].raw_calls[&5][R2], consts(KEY_FIRST));
+    }
+
+    #[test]
+    fn a_value_left_on_one_path_only_is_not_kept() {
+        // if r3 == 0 skip the store; *r1 = 5; exit.
+        let getter = [instr(0x15, 3, 0, 1, 0), instr(0x7a, 1, 0, 0, 5), exit()];
+        let (code, r) = returned_through_r1(&getter);
+        let Writes::Known(writes, values) = &r.summaries[&at_slot(&code, 7)] else {
+            panic!("the getter's writes are known");
+        };
+        assert_eq!(writes.len(), 1);
+        assert!(values.is_empty());
+        assert_eq!(
+            r.snapshots[&0].raw_calls[&5][R2],
+            Val::Loaded(Place::Frame(-32))
+        );
+    }
+
+    #[test]
+    fn a_wrapper_passes_on_what_its_callee_leaves() {
+        // The getter at 7 calls the one at 9 with its own r1: *r1 = 5.
+        let getter = [call_to(7, 9), exit(), instr(0x7a, 1, 0, 0, 5), exit()];
+        let (code, r) = returned_through_r1(&getter);
+        let Writes::Known(_, values) = &r.summaries[&at_slot(&code, 7)] else {
+            panic!("the wrapper's writes are known");
+        };
+        assert_eq!(*values, [((R1, 0), 5)].into());
+        assert_eq!(r.snapshots[&0].raw_calls[&5][R2], consts(5));
+    }
+
+    #[test]
+    fn a_store_through_another_argument_forgets_what_was_left() {
+        // *r1 = 5; *r2 = 6: r2 may point into r1's memory, so only the 6 is known to be left.
+        let getter = [instr(0x7a, 1, 0, 0, 5), instr(0x7a, 2, 0, 0, 6), exit()];
+        let (code, r) = returned_through_r1(&getter);
+        let Writes::Known(_, values) = &r.summaries[&at_slot(&code, 7)] else {
+            panic!("the getter's writes are known");
+        };
+        assert_eq!(*values, [((R2, 0), 6)].into());
     }
 
     #[test]
@@ -1832,6 +2028,7 @@ mod tests {
         State {
             regs: r,
             slots: slots.iter().cloned().collect(),
+            args: OrdMap::new(),
         }
     }
 
@@ -1848,6 +2045,7 @@ mod tests {
         let new = State {
             regs: cur.regs.clone(),
             slots: cur.slots.clone(),
+            args: cur.args.clone(),
         };
         assert!(!cur.join_into(&new));
     }

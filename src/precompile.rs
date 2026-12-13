@@ -444,7 +444,13 @@ pub fn region_facts(
             .count();
         let in_stack_key_list = fs.calls.keys().any(|&site| lists_id(fs, site));
         let chunks_seen = !in_stack_key_list && !chunk_set.is_disjoint(&constants);
-        let mentions_id = !referencing.is_empty() || chunks_seen;
+        // The ID on this function's stack at a call, from its own stores or from a callee returning
+        // it through a pointer.
+        let id_on_stack = !in_stack_key_list
+            && fs.raw_calls.iter().any(|(&site, regs)| {
+                Reg::inputs().any(|r| matches!(regs[r], Val::Stack(k) if chunks_at(fs, site, k)))
+            });
+        let mentions_id = !referencing.is_empty() || chunks_seen || id_on_stack;
 
         let fact = IdFacts {
             compared_sites,
@@ -691,6 +697,22 @@ mod tests {
         let f = stack_key_list(&keys);
         assert!(!f.in_stack_key_list);
         assert_eq!(rule_for(&f, 0), Rule::Referenced);
+    }
+
+    #[test]
+    fn an_id_on_the_stack_at_a_call_mentions_it() {
+        // No chunk constants here (a callee returned the ID through a pointer): the ID at -96 is
+        // given to a call at 5 that compares nothing, and sol_memcmp_ at 9 compares two values not
+        // known here.
+        let (raw, resolved) = stack_call(None);
+        let mut region = one_call(Call::Internal(200), raw, resolved, &id_on_stack(-96, None));
+        let fs = region.0.get_mut(&0).unwrap();
+        fs.raw_calls.insert(9, Regs::default());
+        fs.calls.insert(9, regs![R3 => Some([32].into())]);
+        region.1.insert(9, memcmp());
+        let f = facts_for(ED25519, &region, ComparedArgs::new());
+        assert!(!f.chunks_seen);
+        assert_eq!(f.unknown_argument_sites, 1);
     }
 
     #[test]

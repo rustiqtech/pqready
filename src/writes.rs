@@ -45,15 +45,20 @@ pub struct Write {
     pub len: WriteLen,
 }
 
+/// What a function leaves in memory it is given, on every path to its exit: the 8-byte constant at
+/// each (register, offset), as a function returning a key through a pointer writes it.
+pub type Values = BTreeMap<(Reg, i64), i64>;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Writes {
-    Known(BTreeSet<Write>),
+    /// The writes, and the values among them every path leaves.
+    Known(BTreeSet<Write>, Values),
     Unknown,
 }
 
 impl Default for Writes {
     fn default() -> Self {
-        Writes::Known(BTreeSet::new())
+        Writes::Known(BTreeSet::new(), Values::new())
     }
 }
 
@@ -61,27 +66,36 @@ impl Default for Writes {
 pub type Summaries = FxHashMap<usize, Writes>;
 
 static UNKNOWN: Writes = Writes::Unknown;
-static NONE: Writes = Writes::Known(BTreeSet::new());
+static NONE: Writes = Writes::Known(BTreeSet::new(), Values::new());
 static HASH_OUTPUT: LazyLock<Writes> = LazyLock::new(|| {
-    Writes::Known(BTreeSet::from([Write {
-        reg: R3,
-        offset: 0,
-        len: WriteLen::Fixed(32),
-    }]))
+    Writes::Known(
+        BTreeSet::from([Write {
+            reg: R3,
+            offset: 0,
+            len: WriteLen::Fixed(32),
+        }]),
+        Values::new(),
+    )
 });
 static MEM_DESTINATION: LazyLock<Writes> = LazyLock::new(|| {
-    Writes::Known(BTreeSet::from([Write {
-        reg: R1,
-        offset: 0,
-        len: WriteLen::Reg(R3),
-    }]))
+    Writes::Known(
+        BTreeSet::from([Write {
+            reg: R1,
+            offset: 0,
+            len: WriteLen::Reg(R3),
+        }]),
+        Values::new(),
+    )
 });
 static MEMCMP_RESULT: LazyLock<Writes> = LazyLock::new(|| {
-    Writes::Known(BTreeSet::from([Write {
-        reg: R4,
-        offset: 0,
-        len: WriteLen::Fixed(4),
-    }]))
+    Writes::Known(
+        BTreeSet::from([Write {
+            reg: R4,
+            offset: 0,
+            len: WriteLen::Fixed(4),
+        }]),
+        Values::new(),
+    )
 });
 
 /// What a syscall writes through its arguments. Syscalls not listed are `Unknown`.
@@ -115,11 +129,12 @@ pub fn writes_at<'a>(
     }
 }
 
-/// The writes a function makes through its own arguments, from what its body stores and the
-/// writes of the calls it makes. `stores_seen` is false where stores are not recorded (see
-/// `constprop::record`): nothing is known then.
+/// The writes a function makes through its own arguments, from what its body stores and the writes
+/// of the calls it makes, with `values`, what every path leaves there (see
+/// `constprop::FnInfo::exit_values`). `stores_seen` is false where stores are not recorded (see
 pub fn summarise<'a>(
     raw: &RawSnapshots,
+    values: &Values,
     calls: &Calls,
     internal: &dyn Fn(usize) -> Option<&'a Writes>,
     stores_seen: bool,
@@ -139,7 +154,7 @@ pub fn summarise<'a>(
         }
     }
     for (site, regs) in &raw.calls {
-        let Writes::Known(ws) = writes_at(calls.get(site), internal) else {
+        let Writes::Known(ws, _) = writes_at(calls.get(site), internal) else {
             return Writes::Unknown;
         };
         for w in ws {
@@ -162,7 +177,10 @@ pub fn summarise<'a>(
             }
         }
     }
-    merged(found)
+    match merged(found) {
+        Some(ws) if values.len() <= MAX_WRITES => Writes::Known(ws, values.clone()),
+        _ => Writes::Unknown,
+    }
 }
 
 enum Through {
@@ -186,9 +204,9 @@ fn through_argument(addr: &Val, offset: i64, len: WriteLen) -> Through {
     }
 }
 
-/// `found` with overlapping and adjacent fixed-length writes through the same register joined,
-/// and everything an unbounded write covers dropped; `Unknown` past `MAX_WRITES`.
-fn merged(found: BTreeSet<Write>) -> Writes {
+/// `found` with overlapping and adjacent fixed-length writes through the same register joined, and
+/// everything an unbounded write covers dropped; None past `MAX_WRITES`.
+fn merged(found: BTreeSet<Write>) -> Option<BTreeSet<Write>> {
     let mut by_reg: BTreeMap<Reg, Vec<Write>> = BTreeMap::new();
     for w in found {
         by_reg.entry(w.reg).or_default().push(w);
@@ -233,11 +251,7 @@ fn merged(found: BTreeSet<Write>) -> Writes {
             });
         }
     }
-    if out.len() > MAX_WRITES {
-        Writes::Unknown
-    } else {
-        Writes::Known(out)
-    }
+    (out.len() <= MAX_WRITES).then_some(out)
 }
 
 fn fixed(reg: Reg, start: i64, end: i64) -> Write {
@@ -330,7 +344,7 @@ mod tests {
         ];
         assert_eq!(
             merged(found.into()),
-            Writes::Known(
+            Some(
                 [
                     w(R1, 0, WriteLen::Fixed(20)),
                     w(R1, 32, WriteLen::Fixed(1)),
@@ -351,14 +365,14 @@ mod tests {
         ];
         assert_eq!(
             merged(found.into()),
-            Writes::Known([w(R1, 0, WriteLen::Fixed(8)), w(R1, 16, WriteLen::Unbounded)].into())
+            Some([w(R1, 0, WriteLen::Fixed(8)), w(R1, 16, WriteLen::Unbounded)].into())
         );
     }
 
     #[test]
     fn too_many_writes_are_unknown() {
         let found = (0..=MAX_WRITES as i64).map(|k| w(R1, 16 * k, WriteLen::Fixed(8)));
-        assert_eq!(merged(found.collect()), Writes::Unknown);
+        assert_eq!(merged(found.collect()), None);
     }
 
     #[test]
