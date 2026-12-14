@@ -12,7 +12,10 @@
 //! `constprop::analyze_range`).
 
 use crate::{
-    constprop::{RawSnapshots, Val},
+    constprop::{
+        Offset::{self, At},
+        RawSnapshots, Val,
+    },
     forwarding,
     registers::{R1, R3, R4, Reg},
     sbpf::{Call, Calls},
@@ -132,7 +135,7 @@ pub fn writes_at<'a>(
 /// The writes a function makes through its own arguments, from what its body stores and the writes
 /// of the calls it makes, with `values`, what every path leaves there (see
 /// `constprop::FnInfo::exit_values`). `stores_seen` is false where stores are not recorded (see
-pub fn summarise<'a>(
+pub fn summarize<'a>(
     raw: &RawSnapshots,
     values: &Values,
     calls: &Calls,
@@ -160,7 +163,7 @@ pub fn summarise<'a>(
         for w in ws {
             let len = match w.len {
                 WriteLen::Reg(r) => match &regs[r] {
-                    Val::Entry(i, 0) => WriteLen::Reg(*i),
+                    Val::Entry(i, At(0)) => WriteLen::Reg(*i),
                     v => v
                         .single()
                         .filter(|&n| n >= 0)
@@ -194,12 +197,15 @@ enum Through {
 /// Classify a write of `len` bytes at `offset` from address `addr`.
 fn through_argument(addr: &Val, offset: i64, len: WriteLen) -> Through {
     match addr {
-        Val::Entry(reg, k) => Through::Argument(Write {
+        Val::Entry(reg, At(k)) => Through::Argument(Write {
             reg: *reg,
             offset: k.wrapping_add(offset),
             len,
         }),
         Val::Stack(_) | Val::Consts(_) => Through::Own,
+        // At an offset not known (possibly below where the register points), or through a number
+        // computed from it.
+        Val::Entry(_, Offset::Any) | Val::From(_) => Through::Elsewhere,
         Val::Loaded(_) | Val::Unknown => Through::Elsewhere,
     }
 }

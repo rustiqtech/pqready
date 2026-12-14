@@ -32,7 +32,7 @@ pub fn off_curve_checks(
             .filter(|(site, regs)| {
                 calls_syscall(site, "sol_sha256") && hashes_marker(fs, **site, regs, data)
             })
-            .filter_map(|(_, regs)| regs[R3].place())
+            .filter_map(|(_, regs)| regs[R3].place().filter(|p| p.has_known_offset()))
             .collect();
         checks.extend(
             fs.raw_calls
@@ -40,7 +40,9 @@ pub fn off_curve_checks(
                 .filter(|(site, regs)| {
                     calls_syscall(site, "sol_curve_validate_point")
                         && regs[R1].single() == Some(EDWARDS)
-                        && regs[R2].place().is_some_and(|p| derived.contains(&p))
+                        && regs[R2]
+                            .place()
+                            .is_some_and(|p| p.has_known_offset() && derived.contains(&p))
                 })
                 .map(|(site, _)| *site),
         );

@@ -35,30 +35,70 @@ pub const MAX_SET: usize = 16;
 
 pub type ConstSet = BTreeSet<i64>;
 
+/// Bytes past where a base address points.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Offset {
+    At(i64),
+    /// Not known: after a loop advances the address, or a value not known is added to it. The
+    /// address is assumed to stay in the same memory.
+    Any,
+}
+
+use Offset::{Any, At};
+
+impl Offset {
+    /// `delta` bytes further.
+    pub fn add(self, delta: i64) -> Offset {
+        match self {
+            At(k) => At(k.wrapping_add(delta)),
+            Any => Any,
+        }
+    }
+
+    /// The offset on either of two paths.
+    fn join(self, other: Offset) -> Offset {
+        if self == other { self } else { Any }
+    }
+}
+
 /// An address the function can name.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Place {
     /// Address in the function's own stack frame.
-    Frame(i64),
+    Frame(Offset),
     /// Address in the memory a register points to on entry to the function.
-    Arg(Reg, i64),
+    Arg(Reg, Offset),
 }
 
 impl Place {
     /// The same base, `delta` bytes further.
     pub fn offset(self, delta: i64) -> Place {
         match self {
-            Place::Frame(k) => Place::Frame(k.wrapping_add(delta)),
-            Place::Arg(i, k) => Place::Arg(i, k.wrapping_add(delta)),
+            Place::Frame(o) => Place::Frame(o.add(delta)),
+            Place::Arg(r, o) => Place::Arg(r, o.add(delta)),
         }
     }
 
+    /// The place on either of two paths: the same base, the offset joined.
+    fn join(self, other: Place) -> Option<Place> {
+        match (self, other) {
+            (Place::Frame(a), Place::Frame(b)) => Some(Place::Frame(a.join(b))),
+            (Place::Arg(r, a), Place::Arg(s, b)) if r == s => Some(Place::Arg(r, a.join(b))),
+            _ => None,
+        }
+    }
+
+    /// Whether the offset is known.
+    pub fn has_known_offset(self) -> bool {
+        matches!(self, Place::Frame(At(_)) | Place::Arg(_, At(_)))
+    }
+
     /// Whether this place is one of the `len` bytes from `start`: the same base, and an offset
-    /// in range.
+    /// known to be in range.
     pub fn within(self, start: Place, len: i64) -> bool {
         match (self, start) {
-            (Place::Frame(k), Place::Frame(s)) => (s..s + len).contains(&k),
-            (Place::Arg(i, k), Place::Arg(j, s)) => i == j && (s..s + len).contains(&k),
+            (Place::Frame(At(k)), Place::Frame(At(s))) => (s..s + len).contains(&k),
+            (Place::Arg(i, At(k)), Place::Arg(j, At(s))) => i == j && (s..s + len).contains(&k),
             _ => false,
         }
     }
@@ -69,10 +109,13 @@ pub enum Val {
     #[default]
     Unknown,
     Consts(ConstSet),
-    /// A register on entry to the current function, plus this offset.
-    Entry(Reg, i64),
-    /// An address in the function's own stack frame: r10 on entry, plus this offset.
-    Stack(i64),
+    /// A register on entry to the current function, plus an offset.
+    Entry(Reg, Offset),
+    /// An address in the function's own stack frame: r10 on entry, plus an offset.
+    Stack(Offset),
+    /// A number computed from a register's value on entry by arithmetic not followed here
+    /// (shifts, multiplication and so on), as a loop bound is from a length.
+    From(Reg),
     /// The value read from this place.
     Loaded(Place),
 }
@@ -81,8 +124,16 @@ impl Val {
     /// The place this value points to, when it is used as an address.
     pub fn place(&self) -> Option<Place> {
         match self {
-            Val::Stack(k) => Some(Place::Frame(*k)),
-            Val::Entry(i, k) => Some(Place::Arg(*i, *k)),
+            Val::Stack(o) => Some(Place::Frame(*o)),
+            Val::Entry(r, o) => Some(Place::Arg(*r, *o)),
+            _ => None,
+        }
+    }
+
+    /// The register on entry this value is computed from, as an address or a number.
+    pub fn derived_from(&self) -> Option<Reg> {
+        match self {
+            Val::Entry(r, _) | Val::From(r) => Some(*r),
             _ => None,
         }
     }
@@ -95,12 +146,29 @@ impl Val {
     }
 }
 
-/// `v + delta`: every constant shifts, and a stack address moves within its frame.
+/// `v + delta`: every constant shifts, an address moves within its memory, and a number computed
+/// from a register stays one.
 fn offset(v: &Val, delta: i64) -> Val {
     match v {
         Val::Consts(set) => Val::Consts(set.iter().map(|&c| c.wrapping_add(delta)).collect()),
-        Val::Stack(k) => Val::Stack(k.wrapping_add(delta)),
-        Val::Entry(i, k) => Val::Entry(*i, k.wrapping_add(delta)),
+        Val::Stack(o) => Val::Stack(o.add(delta)),
+        Val::Entry(r, o) => Val::Entry(*r, o.add(delta)),
+        Val::From(r) => Val::From(*r),
+        _ => Val::Unknown,
+    }
+}
+
+/// The result of arithmetic not followed as values (shifts, multiplication and so on) on `a` and
+/// `b`: a number computed from one register on entry when one operand is and the other is too,
+/// or is constant.
+fn derived(a: &Val, b: &Val) -> Val {
+    let source = |v: &Val| match v {
+        Val::Consts(_) => Some(None),
+        v => v.derived_from().map(Some),
+    };
+    match (source(a), source(b)) {
+        (Some(Some(r)), Some(Some(s))) if r == s => Val::From(r),
+        (Some(Some(r)), Some(None)) | (Some(None), Some(Some(r))) => Val::From(r),
         _ => Val::Unknown,
     }
 }
@@ -120,6 +188,14 @@ fn join(a: &Val, b: &Val) -> Val {
             }
         }
         _ if a == b => a.clone(),
+        (Val::Stack(x), Val::Stack(y)) => Val::Stack(x.join(*y)),
+        (Val::Entry(r, x), Val::Entry(s, y)) if r == s => Val::Entry(*r, x.join(*y)),
+        // Read from the same memory, as a load in a loop reads a little further each time.
+        (Val::Loaded(p), Val::Loaded(q)) => p.join(*q).map_or(Val::Unknown, Val::Loaded),
+        // A number computed from r on one path, r itself or another such number on the other.
+        (Val::Entry(r, _) | Val::From(r), Val::Entry(s, _) | Val::From(s)) if r == s => {
+            Val::From(*r)
+        }
         _ => Val::Unknown,
     }
 }
@@ -192,11 +268,11 @@ fn join_slots<K: Ord + Clone>(cur: &mut OrdMap<K, Val>, new: &OrdMap<K, Val>) ->
 
 /// Forget the argument-memory slots a write may overwrite. The write covers `len` bytes from
 /// `start` (None: everything from `start` up) in the memory register `through` points to on
-/// entry. That forgets the slots of the same register that overlap it, and all slots of the other
-/// registers, since their memory may be the same. With `through` None, the address written to is
-/// not known, so every slot is forgotten.
-fn forget_args(args: &mut ArgSlots, through: Option<Reg>, start: i64, len: Option<i64>) {
-    let Some(r) = through else {
+/// entry. That forgets the slots of the same register that overlap it (all of them when `start`
+/// is not known), and all slots of the other registers, since their memory may be the same. With
+/// `through` None, the address written to is not known, so every slot is forgotten.
+fn forget_args(args: &mut ArgSlots, through: Option<Reg>, start: Offset, len: Option<i64>) {
+    let (Some(r), At(start)) = (through, start) else {
         args.clear();
         return;
     };
@@ -226,19 +302,27 @@ fn forget(slots: &mut Slots, start: i64, len: Option<i64>) {
     }
 }
 
-/// The stack memory a call may write, as `forget` arguments, from the callee's `writes`: where
-/// those are not known, everything from each stack address it is passed. A callee has its own
-/// frame, so it reaches the caller's only through those.
-fn call_writes(writes: &Writes, regs: &Regs<Val>) -> Vec<(i64, Option<i64>)> {
+/// `forget` from a stack offset that may not be known: then every slot.
+fn forget_from(slots: &mut Slots, start: Offset, len: Option<i64>) {
+    match start {
+        At(k) => forget(slots, k, len),
+        Any => slots.clear(),
+    }
+}
+
+/// The stack memory a call may write, as `forget_from` arguments, from the callee's `writes`:
+/// where those are not known, everything from each stack address it is passed. A callee has its
+/// own frame, so it reaches the caller's only through those.
+fn call_writes(writes: &Writes, regs: &Regs<Val>) -> Vec<(Offset, Option<i64>)> {
     let stack = |r: Reg| match regs[r] {
-        Val::Stack(k) => Some(k),
+        Val::Stack(o) => Some(o),
         _ => None,
     };
     match writes {
-        Writes::Unknown => Reg::inputs().filter_map(stack).map(|k| (k, None)).collect(),
+        Writes::Unknown => Reg::inputs().filter_map(stack).map(|o| (o, None)).collect(),
         Writes::Known(ws, _) => ws
             .iter()
-            .filter_map(|w| Some((stack(w.reg)?.wrapping_add(w.offset), write_len(w, regs))))
+            .filter_map(|w| Some((stack(w.reg)?.add(w.offset), write_len(w, regs))))
             .collect(),
     }
 }
@@ -264,9 +348,7 @@ fn call_forgets_args(args: &mut ArgSlots, writes: &Writes, regs: &Regs<Val>) {
     for w in ws {
         match regs[w.reg] {
             Val::Stack(_) => {}
-            Val::Entry(r, k) => {
-                forget_args(args, Some(r), k.wrapping_add(w.offset), write_len(w, regs))
-            }
+            Val::Entry(r, o) => forget_args(args, Some(r), o.add(w.offset), write_len(w, regs)),
             _ => args.clear(),
         }
     }
@@ -295,12 +377,13 @@ fn transfer(i: &Instr, st: &State, code: &Code, call: Option<&Call>, writes: &Wr
         sbpf::OP_MOV32_REG if writable => {
             o[d] = match get(i.src) {
                 Val::Consts(set) => Val::Consts(set.iter().map(|c| i64::from(*c as u32)).collect()),
+                v if model_alu => derived(&v, &Val::Consts(ConstSet::new())),
                 _ => Val::Unknown,
             }
         }
         sbpf::OP_CALL | sbpf::OP_CALLX => {
             for (start, len) in call_writes(writes, s) {
-                forget(slots, start, len);
+                forget_from(slots, start, len);
             }
             call_forgets_args(args, writes, s);
             // What the callee leaves in the memory it was given, as a function returning a key
@@ -308,10 +391,10 @@ fn transfer(i: &Instr, st: &State, code: &Code, call: Option<&Call>, writes: &Wr
             if let Writes::Known(_, values) = writes {
                 for (&(r, off), &v) in values {
                     match s[r] {
-                        Val::Stack(k) => {
+                        Val::Stack(At(k)) => {
                             slots.insert(k.wrapping_add(off), consts(v));
                         }
-                        Val::Entry(e, k) => {
+                        Val::Entry(e, At(k)) => {
                             args.insert((e, k.wrapping_add(off)), consts(v));
                         }
                         _ => {}
@@ -338,6 +421,16 @@ fn transfer(i: &Instr, st: &State, code: &Code, call: Option<&Call>, writes: &Wr
         sbpf::OP_ADD64_IMM if fp => o[R10] = Val::Unknown,
         sbpf::OP_ADD64_REG if writable && model_alu => o[d] = add_sets(&s[d], &get(i.src)),
         opc if code.is_cond_jump(opc) => {}
+        // Other arithmetic (ALU and ALU64 classes; V2 uses them for memory instructions, and is not
+        // modelled): a number computed from a register on entry stays one.
+        opc if writable && model_alu && matches!(opc & 0x07, 0x04 | 0x07) => {
+            let src = if opc & 0x08 != 0 {
+                get(i.src)
+            } else {
+                consts(i64::from(i.imm))
+            };
+            o[d] = derived(&s[d], &src);
+        }
         // A store to the stack or argument memory sets an 8-byte slot, or forgets those a narrower
         // store overlaps. A store anywhere else may be into any argument's memory.
         opc if sbpf::is_store(opc) => {
@@ -353,15 +446,15 @@ fn transfer(i: &Instr, st: &State, code: &Code, call: Option<&Call>, writes: &Wr
                 store_size(opc),
                 offset(&get(i.dst), i64::from(i.off)),
             ) {
-                (true, Some(size), Val::Stack(k)) => {
-                    forget(slots, k, Some(i64::from(size)));
-                    if size == 8 {
+                (true, Some(size), Val::Stack(o)) => {
+                    forget_from(slots, o, Some(i64::from(size)));
+                    if let (8, At(k)) = (size, o) {
                         slots.insert(k, value());
                     }
                 }
-                (true, Some(size), Val::Entry(r, k)) => {
-                    forget_args(args, Some(r), k, Some(i64::from(size)));
-                    if size == 8 {
+                (true, Some(size), Val::Entry(r, o)) => {
+                    forget_args(args, Some(r), o, Some(i64::from(size)));
+                    if let (8, At(k)) = (size, o) {
                         args.insert((r, k), value());
                     }
                 }
@@ -373,7 +466,7 @@ fn transfer(i: &Instr, st: &State, code: &Code, call: Option<&Call>, writes: &Wr
         opc if writable && model_alu && load_size(opc).is_some() => {
             let place = offset(&get(i.src), i64::from(i.off)).place();
             o[d] = match (place, load_size(opc)) {
-                (Some(Place::Frame(k)), Some(8)) if slots.contains_key(&k) => slots[&k].clone(),
+                (Some(Place::Frame(At(k))), Some(8)) if slots.contains_key(&k) => slots[&k].clone(),
                 (Some(p), _) => Val::Loaded(p),
                 (None, _) => Val::Unknown,
             }
@@ -449,8 +542,9 @@ pub struct FnSnapshots {
     pub call_slots: BTreeMap<usize, BTreeMap<i64, Val>>,
     /// The arguments this function's own body compares: for every pair of them, 8-byte loads at
     /// the same offsets through both, compared as jump or xor operands, at offsets i·8 with no
-    /// gaps. Each argument of a pair counts, with no pointer loads. Comparisons made through calls
-    /// are added by `forwarding::comparators`.
+    /// gaps; or loads through both compared in a loop bounded by a third (see
+    /// `forwarding::compared_args`). Each argument of a pair counts, with no pointer loads.
+    /// Comparisons made through calls are added by `forwarding::comparators`.
     pub compares_args: ComparedArgs,
 }
 
@@ -466,8 +560,8 @@ impl FnSnapshots {
     /// What the 8-byte stack slot at `place` holds just before call `site`, if known there.
     pub fn slot_at_call(&self, site: usize, place: Place) -> Option<Val> {
         match place {
-            Place::Frame(k) => self.call_slots.get(&site)?.get(&k).cloned(),
-            Place::Arg(..) => None,
+            Place::Frame(At(k)) => self.call_slots.get(&site)?.get(&k).cloned(),
+            Place::Frame(Any) | Place::Arg(..) => None,
         }
     }
 }
@@ -526,7 +620,7 @@ fn record(code: &Code, calls: &Calls, idx: usize, st: &State, raw: &mut RawSnaps
         // ID built on the stack) above any other register.
         let mut known = BTreeMap::new();
         for (r, v) in args.set() {
-            if let Val::Stack(k) = *v {
+            if let Val::Stack(At(k)) = *v {
                 let window = if r == R1 { CALL_MEMORY } else { KEY_MEMORY };
                 known.extend(st.slots.range(k..k + window).map(|(&k, v)| (k, v.clone())));
             }
@@ -536,7 +630,7 @@ fn record(code: &Code, calls: &Calls, idx: usize, st: &State, raw: &mut RawSnaps
         let pointed: Vec<i64> = known
             .values()
             .filter_map(|v| match v {
-                Val::Stack(k) => Some(*k),
+                Val::Stack(At(k)) => Some(*k),
                 _ => None,
             })
             .collect();
@@ -585,9 +679,9 @@ pub fn analyze_function<'a>(
 ) -> FnInfo {
     let mut init = Regs::default();
     for r in Reg::inputs() {
-        init[r] = Val::Entry(r, 0);
+        init[r] = Val::Entry(r, At(0));
     }
-    init[R10] = Val::Stack(0);
+    init[R10] = Val::Stack(At(0));
     let init = State {
         regs: init,
         slots: OrdMap::new(),
@@ -687,12 +781,13 @@ type EntryVals = Regs<Option<ConstSet>>;
 fn resolve(v: &Val, ev: &EntryVals) -> Option<ConstSet> {
     match v {
         Val::Consts(s) => Some(s.clone()),
-        Val::Entry(r, 0) => ev[*r].clone(),
+        Val::Entry(r, At(0)) => ev[*r].clone(),
         // An argument plus an offset could resolve to the callers' constants plus the offset.
         // Left unresolved for now, so that existing results do not change.
         Val::Entry(_, _) => None,
-        // A stack address is not a constant: it depends on where the frame is.
-        Val::Stack(_) | Val::Loaded(_) | Val::Unknown => None,
+        // A stack address is not a constant: it depends on where the frame is. A number computed
+        // from an argument is used only as a loop bound.
+        Val::Stack(_) | Val::From(_) | Val::Loaded(_) | Val::Unknown => None,
     }
 }
 
@@ -818,7 +913,7 @@ pub fn analyze_range(code: &Code, calls: &Calls, roots: &BTreeSet<usize>) -> Ran
                 .collect(),
             loops: fns[f].loops.clone(),
             call_slots: raw.call_slots.clone(),
-            compares_args: forwarding::compared_args(raw),
+            compares_args: forwarding::compared_args(raw, &fns[f].loops),
         };
         out.snapshots.insert(*f, snap);
     }
@@ -931,7 +1026,7 @@ fn analyze_component(
             .zip(&infos)
             .map(|(&m, info)| {
                 let w =
-                    writes::summarise(&info.raw, &info.exit_values, calls, &lookup, code.model_alu);
+                    writes::summarize(&info.raw, &info.exit_values, calls, &lookup, code.model_alu);
                 (m, w)
             })
             .collect();
@@ -979,14 +1074,13 @@ fn internal_callees(code: &Code, calls: &Calls, entry: usize) -> Vec<usize> {
     found.into_iter().collect()
 }
 
-/// All pairwise sums of two constant sets, or a stack address or an argument plus one
-/// constant; otherwise unknown, including when the result would exceed `MAX_SET`.
+/// All pairwise sums of two constant sets (unknown past `MAX_SET`); an address plus one constant;
+/// an address plus any other number, somewhere in the same memory (`Offset::Any`); or a number
+/// computed from a register on entry (see `derived`).
 fn add_sets(a: &Val, b: &Val) -> Val {
+    let address = |v: &Val| matches!(v, Val::Stack(_) | Val::Entry(..));
     match (a, b) {
-        (base @ (Val::Stack(_) | Val::Entry(..)), Val::Consts(c))
-        | (Val::Consts(c), base @ (Val::Stack(_) | Val::Entry(..)))
-            if c.len() == 1 =>
-        {
+        (base, Val::Consts(c)) | (Val::Consts(c), base) if address(base) && c.len() == 1 => {
             c.first().map_or(Val::Unknown, |&d| offset(base, d))
         }
         (Val::Consts(x), Val::Consts(y)) if x.len() * y.len() <= MAX_SET => Val::Consts(
@@ -994,13 +1088,19 @@ fn add_sets(a: &Val, b: &Val) -> Val {
                 .flat_map(|&p| y.iter().map(move |&q| p.wrapping_add(q)))
                 .collect(),
         ),
-        _ => Val::Unknown,
+        (Val::Consts(_), Val::Consts(_)) => Val::Unknown,
+        // An index added to an address: in an indexed loop, say. An argument added to a stack
+        // address is such an index; of two arguments, either may be the address.
+        (Val::Stack(_), n) | (n, Val::Stack(_)) if !matches!(n, Val::Stack(_)) => Val::Stack(Any),
+        (Val::Entry(r, _), n) | (n, Val::Entry(r, _)) if !address(n) => Val::Entry(*r, Any),
+        _ => derived(a, b),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::constprop::Offset::{Any, At};
     use crate::forwarding::{ComparedArg, Len};
     use crate::registers::*;
     use crate::sbpf::{Code, RelocCalls, classify_calls};
@@ -1504,7 +1604,7 @@ mod tests {
         let w = &r.snapshots[&at_slot(&code, 5)];
         assert_eq!(
             w.raw_calls[&at_slot(&code, 8)],
-            on_entry().with(R8, Val::Entry(R2, 0))
+            on_entry().with(R8, Val::Entry(R2, At(0)))
         );
         // Resolved through the caller, r2 and r3 are the constants it passed.
         let site = &w.calls[&at_slot(&code, 8)];
@@ -1528,7 +1628,7 @@ mod tests {
         let w = &r.snapshots[&at_slot(&code, 2)];
         assert_eq!(
             w.raw_calls[&at_slot(&code, 3)],
-            on_entry().with(R2, Val::Entry(R2, 8))
+            on_entry().with(R2, Val::Entry(R2, At(8)))
         );
     }
 
@@ -1536,7 +1636,7 @@ mod tests {
     fn on_entry() -> Regs<Val> {
         let mut regs = Regs::default();
         for r in Reg::inputs() {
-            regs[r] = Val::Entry(r, 0);
+            regs[r] = Val::Entry(r, At(0));
         }
         regs
     }
@@ -1562,8 +1662,8 @@ mod tests {
             instr(sbpf::OP_ADD64_REG, 2, 4, 0, 0),
             syscall(CURVE),
         ];
-        assert_eq!(raw_before_last(&prog, R1), Val::Stack(-64));
-        assert_eq!(raw_before_last(&prog, R2), Val::Stack(16));
+        assert_eq!(raw_before_last(&prog, R1), Val::Stack(At(-64)));
+        assert_eq!(raw_before_last(&prog, R2), Val::Stack(At(16)));
     }
 
     #[test]
@@ -1573,7 +1673,7 @@ mod tests {
             instr(sbpf::OP_MOV64_REG, 1, 10, 0, 0),
             syscall(CURVE),
         ];
-        assert_eq!(raw_before_last(&prog, R1), Val::Stack(-32));
+        assert_eq!(raw_before_last(&prog, R1), Val::Stack(At(-32)));
     }
 
     #[test]
@@ -1592,14 +1692,14 @@ mod tests {
     }
 
     #[test]
-    fn different_stack_addresses_join_to_unknown() {
+    fn different_stack_addresses_join_to_somewhere_on_the_stack() {
         let prog = [
             instr(sbpf::OP_MOV64_REG, 1, 10, 0, 0), // 0
             instr(0x15, 2, 0, 1, 0),                // 1: if r2 == 0 goto 3
             instr(sbpf::OP_ADD64_IMM, 1, 0, 0, -8), // 2
             syscall(CURVE),                         // 3
         ];
-        assert_eq!(raw_before_last(&prog, R1), Val::Unknown);
+        assert_eq!(raw_before_last(&prog, R1), Val::Stack(Any));
     }
 
     #[test]
@@ -1615,7 +1715,10 @@ mod tests {
         code.model_alu = true;
         let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
         let info = analyze_function(&code, &calls, 0, &|_| None);
-        assert_eq!(info.raw.stores[&2], (Val::Stack(-48), Val::Stack(-32), 8));
+        assert_eq!(
+            info.raw.stores[&2],
+            (Val::Stack(At(-48)), Val::Stack(At(-32)), 8)
+        );
     }
 
     #[test]
@@ -1646,13 +1749,13 @@ mod tests {
         let stores = analyze_function(&code, &calls, 0, &|_| None).raw.stores;
         assert_eq!(
             stores[&1],
-            (Val::Stack(-15), Val::Loaded(Place::Frame(-72)), 1)
+            (Val::Stack(At(-15)), Val::Loaded(Place::Frame(At(-72))), 1)
         );
         assert_eq!(
             stores[&3],
-            (Val::Stack(-14), Val::Loaded(Place::Arg(R3, 4)), 1)
+            (Val::Stack(At(-14)), Val::Loaded(Place::Arg(R3, At(4))), 1)
         );
-        assert_eq!(stores[&6], (Val::Stack(-13), Val::Unknown, 1));
+        assert_eq!(stores[&6], (Val::Stack(At(-13)), Val::Unknown, 1));
     }
 
     #[test]
@@ -1702,8 +1805,8 @@ mod tests {
             mov(1, 0),
             syscall(CURVE),
         ]);
-        assert_eq!(regs[R2], Val::Stack(-8));
-        assert_eq!(slots[&-8], Val::Stack(-64));
+        assert_eq!(regs[R2], Val::Stack(At(-8)));
+        assert_eq!(slots[&-8], Val::Stack(At(-64)));
         assert_eq!(slots[&-64], consts(7));
     }
 
@@ -1717,7 +1820,7 @@ mod tests {
             instr(LDXDW, 2, 10, -8, 0), // reload into r2
             syscall(CURVE),
         ]);
-        assert_eq!(regs[R2], Val::Stack(-64));
+        assert_eq!(regs[R2], Val::Stack(At(-64)));
     }
 
     #[test]
@@ -1729,7 +1832,7 @@ mod tests {
             instr(LDXDW, 2, 10, -8, 0),
             syscall(CURVE),
         ]);
-        assert_eq!(regs[R2], Val::Loaded(Place::Frame(-8)));
+        assert_eq!(regs[R2], Val::Loaded(Place::Frame(At(-8))));
     }
 
     #[test]
@@ -1741,7 +1844,7 @@ mod tests {
             instr(LDXDW, 2, 10, -8, 0), // 3
             syscall(CURVE),             // 4
         ]);
-        assert_eq!(regs[R2], Val::Loaded(Place::Frame(-8)));
+        assert_eq!(regs[R2], Val::Loaded(Place::Frame(At(-8))));
     }
 
     #[test]
@@ -1761,7 +1864,7 @@ mod tests {
         ];
         let (regs, _) = at_last_call(&prog);
         assert_eq!(regs[R1], consts(7));
-        assert_eq!(regs[R2], Val::Loaded(Place::Frame(-24)));
+        assert_eq!(regs[R2], Val::Loaded(Place::Frame(At(-24))));
     }
 
     #[test]
@@ -1787,7 +1890,7 @@ mod tests {
         let site = &raw.calls[&8];
         assert_eq!(
             [&site[R1], &site[R2]],
-            [&consts(7), &Val::Loaded(Place::Frame(-16))]
+            [&consts(7), &Val::Loaded(Place::Frame(At(-16)))]
         );
     }
 
@@ -1836,7 +1939,7 @@ mod tests {
     #[test]
     fn a_copy_over_a_slot_forgets_it() {
         let (r2, _) = spill_across(64, &memcpy_wrapper());
-        assert_eq!(r2, Val::Loaded(Place::Frame(-16)));
+        assert_eq!(r2, Val::Loaded(Place::Frame(At(-16))));
     }
 
     #[test]
@@ -1846,7 +1949,7 @@ mod tests {
             0,
             &[instr(LDXDW, 1, 1, 0, 0), instr(0x7a, 1, 0, 0, 1), exit()],
         );
-        assert_eq!(r2, Val::Loaded(Place::Frame(-16)));
+        assert_eq!(r2, Val::Loaded(Place::Frame(At(-16))));
         assert_eq!(r.summaries[&12], Writes::Unknown);
     }
 
@@ -1961,7 +2064,7 @@ mod tests {
         assert!(values.is_empty());
         assert_eq!(
             r.snapshots[&0].raw_calls[&5][R2],
-            Val::Loaded(Place::Frame(-32))
+            Val::Loaded(Place::Frame(At(-32)))
         );
     }
 
@@ -2001,7 +2104,7 @@ mod tests {
             ],
         );
         assert_eq!(r.summaries[&12], Writes::Unknown);
-        assert_eq!(r2, Val::Loaded(Place::Frame(-16)));
+        assert_eq!(r2, Val::Loaded(Place::Frame(At(-16))));
     }
 
     #[test]
@@ -2016,7 +2119,10 @@ mod tests {
             instr(sbpf::OP_ADD64_IMM, 1, 0, 0, -32),
             syscall("sol_sha256"),
         ]);
-        assert_eq!(slots, [(-32, Val::Stack(-64)), (-24, consts(32))].into());
+        assert_eq!(
+            slots,
+            [(-32, Val::Stack(At(-64))), (-24, consts(32))].into()
+        );
     }
 
     /// A state with `regs` set (register, value), the rest unknown, and `slots` known.
@@ -2040,7 +2146,7 @@ mod tests {
     fn joining_a_state_that_shares_everything_changes_nothing() {
         let mut cur = state(
             &[(R1, consts(7))],
-            &[(-8, consts(1)), (-16, Val::Stack(-64))],
+            &[(-8, consts(1)), (-16, Val::Stack(At(-64)))],
         );
         let new = State {
             regs: cur.regs.clone(),
@@ -2060,11 +2166,11 @@ mod tests {
 
     #[test]
     fn registers_are_joined() {
-        let mut cur = state(&[(R1, consts(1)), (R2, Val::Stack(-8))], &[]);
-        let new = state(&[(R1, consts(2)), (R2, Val::Stack(-16))], &[]);
+        let mut cur = state(&[(R1, consts(1)), (R2, Val::Stack(At(-8)))], &[]);
+        let new = state(&[(R1, consts(2)), (R2, Val::Stack(At(-16)))], &[]);
         assert!(cur.join_into(&new));
         assert_eq!(cur.regs[R1], consts_of(&[1, 2]));
-        assert_eq!(cur.regs[R2], Val::Unknown);
+        assert_eq!(cur.regs[R2], Val::Stack(Any));
     }
 
     #[test]
@@ -2085,11 +2191,14 @@ mod tests {
 
     #[test]
     fn differing_slots_are_joined_or_dropped() {
-        let mut cur = state(&[], &[(-8, consts(1)), (-16, Val::Stack(-64))]);
-        let new = state(&[], &[(-8, consts(2)), (-16, Val::Stack(-72))]);
+        let mut cur = state(&[], &[(-8, consts(1)), (-16, Val::Stack(At(-64)))]);
+        let new = state(&[], &[(-8, consts(2)), (-16, Val::Stack(At(-72)))]);
         assert!(cur.join_into(&new));
-        // Constants join into a set; two different addresses join to unknown, so that slot goes.
-        assert_eq!(cur.slots, state(&[], &[(-8, consts_of(&[1, 2]))]).slots);
+        // Constants join into a set; two different stack addresses into one somewhere on the stack.
+        assert_eq!(
+            cur.slots,
+            state(&[], &[(-8, consts_of(&[1, 2])), (-16, Val::Stack(Any))]).slots
+        );
     }
 
     #[test]
@@ -2108,6 +2217,243 @@ mod tests {
     fn compares(prog: &[[u8; 8]]) -> ComparedArgs {
         let (_, r) = snaps(prog, &[0], true);
         r.snapshots[&0].compares_args.clone()
+    }
+
+    /// compiler-builtins' `memcmp(r1, r2, r3)`: 8 bytes at a time while at least 8 remain (0 to
+    /// 26), then a byte at a time (27 to 40). The difference is returned at 41 to 43.
+    fn memcmp_in_a_loop() -> Vec<[u8; 8]> {
+        vec![
+            mov(0, 0),                              // 0
+            instr(sbpf::OP_MOV64_REG, 4, 3, 0, 0),  // 1: r4 = r3
+            instr(sbpf::OP_ADD64_IMM, 4, 0, 0, 7),  // 2
+            mov(6, 15),                             // 3
+            mov(5, 0),                              // 4
+            instr(0x2d, 6, 4, 0x17, 0),             // 5: if r6 > r4 goto 29
+            mov(5, 0),                              // 6
+            mov(4, 8),                              // 7
+            instr(0x6d, 4, 3, 0x12, 0),             // 8: if r4 s> r3 goto 27
+            instr(sbpf::OP_MOV64_REG, 5, 3, 0, 0),  // 9: r5 = r3
+            instr(0xc7, 5, 0, 0, 0x3f),             // 10: r5 s>>= 63
+            instr(0x77, 5, 0, 0, 0x3d),             // 11: r5 >>= 61
+            instr(sbpf::OP_MOV64_REG, 0, 3, 0, 0),  // 12: r0 = r3
+            instr(sbpf::OP_ADD64_REG, 0, 5, 0, 0),  // 13: r0 += r5
+            instr(0xc7, 0, 0, 0, 3),                // 14: r0 s>>= 3, the words to compare
+            mov(6, 0),                              // 15
+            instr(sbpf::OP_MOV64_REG, 7, 2, 0, 0),  // 16: r7 = r2
+            instr(sbpf::OP_MOV64_REG, 8, 1, 0, 0),  // 17: r8 = r1
+            instr(LDXDW, 9, 7, 0, 0),               // 18: r9 = *r7
+            instr(LDXDW, 4, 8, 0, 0),               // 19: r4 = *r8
+            instr(sbpf::OP_MOV64_REG, 5, 6, 0, 0),  // 20: r5 = r6
+            instr(0x5d, 4, 9, 5, 0),                // 21: if r4 != r9 goto 27
+            instr(sbpf::OP_ADD64_IMM, 7, 0, 0, 8),  // 22
+            instr(sbpf::OP_ADD64_IMM, 8, 0, 0, 8),  // 23
+            instr(sbpf::OP_ADD64_IMM, 6, 0, 0, 1),  // 24
+            instr(sbpf::OP_MOV64_REG, 5, 0, 0, 0),  // 25: r5 = r0
+            instr(0x5d, 0, 6, -9, 0),               // 26: if r0 != r6 goto 18
+            instr(0x67, 5, 0, 0, 3),                // 27: r5 <<= 3
+            mov(0, 0),                              // 28
+            instr(0x7d, 5, 3, 0xd, 0),              // 29: if r5 s>= r3 goto 43
+            instr(sbpf::OP_ADD64_REG, 1, 5, 0, 0),  // 30: r1 += r5
+            instr(sbpf::OP_ADD64_REG, 2, 5, 0, 0),  // 31: r2 += r5
+            instr(0x1f, 3, 5, 0, 0),                // 32: r3 -= r5
+            instr(sbpf::OP_JA, 0, 0, 4, 0),         // 33: goto 38
+            instr(sbpf::OP_ADD64_IMM, 1, 0, 0, 1),  // 34
+            instr(sbpf::OP_ADD64_IMM, 2, 0, 0, 1),  // 35
+            instr(sbpf::OP_ADD64_IMM, 3, 0, 0, -1), // 36
+            instr(0x15, 3, 0, 5, 0),                // 37: if r3 == 0 goto 43
+            instr(0x71, 4, 2, 0, 0),                // 38: w4 = *(u8 *)r2
+            instr(0x71, 5, 1, 0, 0),                // 39: w5 = *(u8 *)r1
+            instr(0x1d, 5, 4, -7, 0),               // 40: if r5 == r4 goto 34
+            instr(sbpf::OP_MOV64_REG, 0, 5, 0, 0),  // 41: r0 = r5
+            instr(0x1f, 0, 4, 0, 0),                // 42: r0 -= r4
+            exit(),                                 // 43
+        ]
+    }
+
+    fn compared(regs: [Reg; 2], len: Len) -> ComparedArgs {
+        regs.map(|reg| ComparedArg {
+            reg,
+            derefs: 0,
+            len,
+        })
+        .into()
+    }
+
+    #[test]
+    fn a_comparison_in_a_loop_is_bounded_by_the_length() {
+        assert_eq!(
+            compares(&memcmp_in_a_loop()),
+            compared([R1, R2], Len::Reg(R3))
+        );
+    }
+
+    #[test]
+    fn a_comparison_wrapped_as_slice_inequality_is_recognised() {
+        // `a != b` for byte slices (r1, r2) and (r3, r4). Different lengths or the same pointers
+        // decide alone; otherwise memcmp(r1, r3, r2) (at 15).
+        let mut prog = vec![
+            instr(sbpf::OP_MOV64_REG, 5, 2, 0, 0), // 0: r5 = r2
+            mov(0, 1),                             // 1
+            instr(0x5d, 5, 4, 9, 0),               // 2: if r5 != r4 goto 12
+            mov(0, 0),                             // 3
+            instr(0x1d, 1, 3, 7, 0),               // 4: if r1 == r3 goto 12
+            instr(sbpf::OP_MOV64_REG, 2, 3, 0, 0), // 5: r2 = r3
+            instr(sbpf::OP_MOV64_REG, 3, 5, 0, 0), // 6: r3 = r5
+            call_to(7, 15),                        // 7
+            instr(sbpf::OP_MOV64_REG, 1, 0, 0, 0), // 8: r1 = r0
+            mov(0, 1),                             // 9
+            instr(0x55, 1, 0, 1, 0),               // 10: if r1 != 0 goto 12
+            mov(0, 0),                             // 11
+            instr(0x57, 0, 0, 0, 1),               // 12: r0 &= 1
+            exit(),                                // 13
+            exit(),                                // 14
+        ];
+        prog.extend(memcmp_in_a_loop());
+        let text: Vec<u8> = prog.concat();
+        let mut code = Code::decode(&text, 0, 0);
+        code.model_alu = true;
+        let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
+        let r = analyze_range(&code, &calls, &[0].into());
+        let found = forwarding::comparators(&r.snapshots, &calls);
+        assert_eq!(found[&0], compared([R1, R3], Len::Reg(R2)));
+    }
+
+    #[test]
+    fn an_id_returned_through_a_pointer_and_compared_in_a_loop_is_compared() {
+        // `id()` (at 11) writes the secp256k1 program ID through r1; the caller compares a key not
+        // known here with it as byte slices (`ne` at 24, memcmp at 39).
+        use crate::precompile::{self, Rule};
+        let chunks = [
+            0xf0cc50f020fcc604_u64 as i64,
+            0xf58c9f1c21d78455_u64 as i64,
+            0x1e6a16bb8547c19e,
+            0x2012e83028,
+        ];
+        let mut prog = vec![
+            instr(sbpf::OP_MOV64_REG, 6, 10, 0, 0),  // 0: r6 = r10
+            instr(sbpf::OP_ADD64_IMM, 6, 0, 0, -32), // 1
+            instr(sbpf::OP_MOV64_REG, 1, 6, 0, 0),   // 2: r1 = r6
+            call_to(3, 11),                          // 3: id()
+            instr(LDXDW, 1, 7, 0, 0),                // 4: r1 = *r7, the key
+            mov(2, 32),                              // 5
+            instr(sbpf::OP_MOV64_REG, 3, 6, 0, 0),   // 6: r3 = the ID
+            mov(4, 32),                              // 7
+            call_to(8, 24),                          // 8: ne
+            exit(),                                  // 9
+            exit(),                                  // 10
+        ];
+        for (n, c) in chunks.iter().enumerate() {
+            prog.extend(lddw(2, *c)); // 11 + 3n
+            prog.push(instr(STXDW, 1, 2, 8 * n as i16, 0));
+        }
+        prog.push(exit()); // 23
+        prog.extend([
+            instr(sbpf::OP_MOV64_REG, 5, 2, 0, 0), // 24: r5 = r2
+            mov(0, 1),
+            instr(0x5d, 5, 4, 9, 0), // if r5 != r4 goto 36
+            mov(0, 0),
+            instr(0x1d, 1, 3, 7, 0), // if r1 == r3 goto 36
+            instr(sbpf::OP_MOV64_REG, 2, 3, 0, 0),
+            instr(sbpf::OP_MOV64_REG, 3, 5, 0, 0),
+            call_to(31, 39), // memcmp
+            instr(sbpf::OP_MOV64_REG, 1, 0, 0, 0),
+            mov(0, 1),
+            instr(0x55, 1, 0, 1, 0),
+            mov(0, 0),
+            instr(0x57, 0, 0, 0, 1), // 36: r0 &= 1
+            exit(),
+            exit(),
+        ]);
+        prog.extend(memcmp_in_a_loop()); // 39
+        let text: Vec<u8> = prog.concat();
+        let mut code = Code::decode(&text, 0, 0);
+        code.model_alu = true;
+        let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
+        let r = analyze_range(&code, &calls, &[0].into());
+        let comparators = forwarding::comparators(&r.snapshots, &calls);
+        let id = precompile::LocatedId {
+            r: &precompile::REFS[1],
+            addresses: BTreeSet::new(),
+            chunks,
+            in_file: false,
+        };
+        assert_eq!(id.r.name, precompile::RefName::Secp256k1Precompile);
+        let facts = precompile::region_facts(&id, &r.snapshots, &calls, &comparators);
+        assert_eq!(facts.compared_sites, 1);
+        assert_eq!(precompile::rule_for(&facts, 0), Rule::IdCompared);
+    }
+
+    #[test]
+    fn a_loop_bounded_only_by_a_compared_pointer_is_not_a_comparison() {
+        // r7 = r1; loop: if *r7 != *r2 exit; r7 += 8; if r7 != r1 + 64 (computed from r1) loop.
+        let prog = [
+            instr(sbpf::OP_MOV64_REG, 7, 1, 0, 0),  // 0
+            instr(sbpf::OP_MOV64_REG, 6, 1, 0, 0),  // 1
+            instr(sbpf::OP_ADD64_IMM, 6, 0, 0, 64), // 2: r6 = r1 + 64
+            instr(LDXDW, 4, 7, 0, 0),               // 3
+            instr(LDXDW, 5, 2, 0, 0),               // 4
+            instr(0x5d, 4, 5, 3, 0),                // 5: if r4 != r5 goto 9
+            instr(sbpf::OP_ADD64_IMM, 7, 0, 0, 8),  // 6
+            instr(sbpf::OP_ADD64_IMM, 2, 0, 0, 8),  // 7
+            instr(0x5d, 7, 6, -6, 0),               // 8: if r7 != r6 goto 3
+            exit(),                                 // 9
+        ];
+        assert!(compares(&prog).is_empty());
+    }
+
+    #[test]
+    fn a_length_tested_outside_the_loop_does_not_bound_it() {
+        // if r3 > 100 exit; then a loop of 4 steps comparing *r1 and *r2.
+        let prog = [
+            instr(0x25, 3, 0, 9, 100),             // 0: if r3 > 100 goto 10
+            mov(6, 0),                             // 1
+            instr(LDXDW, 4, 1, 0, 0),              // 2
+            instr(LDXDW, 5, 2, 0, 0),              // 3
+            instr(0x5d, 4, 5, 5, 0),               // 4: if r4 != r5 goto 10
+            instr(sbpf::OP_ADD64_IMM, 1, 0, 0, 8), // 5
+            instr(sbpf::OP_ADD64_IMM, 2, 0, 0, 8), // 6
+            instr(sbpf::OP_ADD64_IMM, 6, 0, 0, 1), // 7
+            instr(0x55, 6, 0, -7, 4),              // 8: if r6 != 4 goto 2
+            exit(),                                // 9
+            exit(),                                // 10
+        ];
+        assert!(compares(&prog).is_empty());
+    }
+
+    #[test]
+    fn a_store_somewhere_on_the_stack_forgets_every_slot() {
+        // *(r10 - 8) = 7; r1 = r10 - 64 + r2 (an index); *r1 = 0; then r2 = *(r10 - 8).
+        let prog = [
+            mov(6, 7),
+            instr(STXDW, 10, 6, -8, 0),
+            instr(sbpf::OP_MOV64_REG, 1, 10, 0, 0),
+            instr(sbpf::OP_ADD64_IMM, 1, 0, 0, -64),
+            instr(sbpf::OP_ADD64_REG, 1, 2, 0, 0),
+            instr(0x72, 1, 0, 0, 0), // *(u8 *)r1 = 0
+            instr(LDXDW, 2, 10, -8, 0),
+            syscall(CURVE),
+        ];
+        assert_eq!(raw_before_last(&prog, R1), Val::Stack(Any));
+        assert_eq!(
+            raw_before_last(&prog, R2),
+            Val::Loaded(Place::Frame(At(-8)))
+        );
+    }
+
+    #[test]
+    fn arithmetic_on_an_argument_is_derived_from_it() {
+        // r1 = r3; r1 s>>= 3; r1 *= 5: a number from r3. r2 = r1 + r4: r4 may be an address,
+        // indexed by that number.
+        let prog = [
+            instr(sbpf::OP_MOV64_REG, 1, 3, 0, 0),
+            instr(0xc7, 1, 0, 0, 3),
+            instr(0x27, 1, 0, 0, 5),
+            instr(sbpf::OP_MOV64_REG, 2, 1, 0, 0),
+            instr(0x0f, 2, 4, 0, 0),
+            syscall(CURVE),
+        ];
+        assert_eq!(raw_before_last(&prog, R1), Val::From(R3));
+        assert_eq!(raw_before_last(&prog, R2), Val::Entry(R4, Any));
     }
 
     #[test]

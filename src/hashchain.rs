@@ -135,6 +135,7 @@ pub fn confidence(steps: &[ChainStep]) -> Option<Confidence> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::constprop::Offset::At;
     use crate::constprop::{ConstSet, Val::Entry};
     use crate::registers::*;
     use Val::{Loaded, Stack, Unknown};
@@ -183,7 +184,7 @@ mod tests {
 
     /// r1 = slices at -48, r2 = `n`, r3 = output at -32.
     fn args(n: i64) -> Regs<Val> {
-        regs![R1 => Stack(-48), R2 => consts(n), R3 => Stack(-32)]
+        regs![R1 => Stack(At(-48)), R2 => consts(n), R3 => Stack(At(-32))]
     }
 
     const IN_A_LOOP: &[&[usize]] = &[&[3, 4, 5, 6]];
@@ -193,7 +194,7 @@ mod tests {
         let found = steps(
             keccak(),
             args(1),
-            &[(-48, Stack(-32)), (-40, consts(32))],
+            &[(-48, Stack(At(-32))), (-40, consts(32))],
             IN_A_LOOP,
             &BTreeMap::new(),
         );
@@ -211,11 +212,11 @@ mod tests {
     fn short_tweaks_beside_the_fed_back_value_are_allowed() {
         let found = steps(
             keccak(),
-            regs![R1 => Stack(-80), R2 => consts(2), R3 => Stack(-32)],
+            regs![R1 => Stack(At(-80)), R2 => consts(2), R3 => Stack(At(-32))],
             &[
-                (-80, Stack(-96)), // a 1-byte position tweak
+                (-80, Stack(At(-96))), // a 1-byte position tweak
                 (-72, consts(1)),
-                (-64, Stack(-32)),
+                (-64, Stack(At(-32))),
                 (-56, consts(32)),
             ],
             IN_A_LOOP,
@@ -229,9 +230,9 @@ mod tests {
         // The current node and a sibling from the proof, both 32 bytes.
         let found = steps(
             keccak(),
-            regs![R1 => Stack(-64), R2 => consts(2), R3 => Stack(-32)],
+            regs![R1 => Stack(At(-64)), R2 => consts(2), R3 => Stack(At(-32))],
             &[
-                (-64, Stack(-32)),
+                (-64, Stack(At(-32))),
                 (-56, consts(32)),
                 (-48, Unknown),
                 (-40, consts(32)),
@@ -247,7 +248,7 @@ mod tests {
         let found = steps(
             keccak(),
             args(1),
-            &[(-48, Stack(-32)), (-40, consts(32))],
+            &[(-48, Stack(At(-32))), (-40, consts(32))],
             &[],
             &BTreeMap::new(),
         );
@@ -257,8 +258,8 @@ mod tests {
     #[test]
     fn unknown_slots_are_not_a_step() {
         for slots in [
-            vec![(-48, Stack(-32)), (-40, Unknown)],
-            vec![(-48, Stack(-32))],
+            vec![(-48, Stack(At(-32))), (-40, Unknown)],
+            vec![(-48, Stack(At(-32)))],
         ] {
             let found = steps(keccak(), args(1), &slots, IN_A_LOOP, &BTreeMap::new());
             assert!(found.is_empty(), "{slots:?}");
@@ -270,7 +271,7 @@ mod tests {
         let found = steps(
             keccak(),
             args(1),
-            &[(-48, Stack(-96)), (-40, consts(32))],
+            &[(-48, Stack(At(-96))), (-40, consts(32))],
             IN_A_LOOP,
             &BTreeMap::new(),
         );
@@ -283,7 +284,7 @@ mod tests {
         let found = steps(
             Call::Internal(20),
             args(1),
-            &[(-48, Stack(-32)), (-40, consts(32))],
+            &[(-48, Stack(At(-32))), (-40, consts(32))],
             IN_A_LOOP,
             &wrappers,
         );
@@ -291,7 +292,7 @@ mod tests {
         let other = steps(
             Call::Internal(30),
             args(1),
-            &[(-48, Stack(-32)), (-40, consts(32))],
+            &[(-48, Stack(At(-32))), (-40, consts(32))],
             IN_A_LOOP,
             &wrappers,
         );
@@ -316,15 +317,15 @@ mod tests {
     fn copy_case(copy_at: usize, from: i64) -> Vec<ChainStep> {
         let (code, mut s, c) = region(
             keccak(),
-            regs![R1 => Stack(-96), R2 => consts(1), R3 => Stack(-80)],
-            &[(-96, Stack(-48)), (-88, consts(48))],
+            regs![R1 => Stack(At(-96)), R2 => consts(1), R3 => Stack(At(-80))],
+            &[(-96, Stack(At(-48))), (-88, consts(48))],
             IN_A_LOOP,
         );
         // A byte of the output, loaded and stored into the slice.
-        s.get_mut(&0)
-            .unwrap()
-            .place_stores
-            .insert(copy_at, (Place::Frame(-15), Loaded(Place::Frame(from)), 1));
+        s.get_mut(&0).unwrap().place_stores.insert(
+            copy_at,
+            (Place::Frame(At(-15)), Loaded(Place::Frame(At(from))), 1),
+        );
         chain_steps(&code, &s, &c, &BTreeMap::new())
     }
 
@@ -349,19 +350,23 @@ mod tests {
         // and 23 digest bytes are copied to offset 25 onwards.
         let (code, mut s, c) = region(
             keccak(),
-            regs![R1 => Stack(-96), R2 => consts(1), R3 => Stack(-80)],
-            &[(-96, Entry(R2, 0)), (-88, consts(48))],
+            regs![R1 => Stack(At(-96)), R2 => consts(1), R3 => Stack(At(-80))],
+            &[(-96, Entry(R2, At(0))), (-88, consts(48))],
             IN_A_LOOP,
         );
         let fs = s.get_mut(&0).unwrap();
-        fs.place_stores
-            .insert(4, (Place::Arg(R2, 40), Loaded(Place::Frame(-65)), 8));
+        fs.place_stores.insert(
+            4,
+            (Place::Arg(R2, At(40)), Loaded(Place::Frame(At(-65))), 8),
+        );
         assert_eq!(chain_steps(&code, &s, &c, &BTreeMap::new()).len(), 1);
 
         // The same copy into another argument's memory is not feedback.
         let fs = s.get_mut(&0).unwrap();
-        fs.place_stores
-            .insert(4, (Place::Arg(R3, 40), Loaded(Place::Frame(-65)), 8));
+        fs.place_stores.insert(
+            4,
+            (Place::Arg(R3, At(40)), Loaded(Place::Frame(At(-65))), 8),
+        );
         assert!(chain_steps(&code, &s, &c, &BTreeMap::new()).is_empty());
     }
 }
