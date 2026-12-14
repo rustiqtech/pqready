@@ -208,7 +208,7 @@ fn through_argument(addr: &Val, offset: i64, len: WriteLen) -> Through {
                 WriteLen::Fixed(n) => Some(n),
                 _ => None,
             };
-            match o.add(offset).bytes(fixed) {
+            match (*o + offset).bytes(fixed) {
                 (None, _) => Through::Elsewhere,
                 (Some(lo), end) => Through::Argument(Write {
                     reg: *reg,

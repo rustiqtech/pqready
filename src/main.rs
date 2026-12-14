@@ -9,6 +9,7 @@
 
 mod address;
 mod constprop;
+mod effects;
 mod elf;
 mod fetch;
 mod forwarding;

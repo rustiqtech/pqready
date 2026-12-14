@@ -2,7 +2,7 @@
 
 use crate::{
     constprop::{ConstSet, FnSnapshots, Offset, Place, Val},
-    forwarding::{self, ArgMemory, ComparedArgs, Len},
+    effects::{self, ArgMemory, Effects, Len},
     keys,
     regions::DataRegion,
     registers::{R1, R2, R3, Reg, Regs},
@@ -117,7 +117,7 @@ impl LocatedId {
     /// The ID's 32 bytes.
     pub fn bytes(&self) -> [u8; 32] {
         let mut key = [0u8; 32];
-        for (word, chunk) in key.chunks_exact_mut(8).zip(self.chunks) {
+        for (word, chunk) in key.as_chunks_mut::<8>().0.iter_mut().zip(self.chunks) {
             word.copy_from_slice(&chunk.to_le_bytes());
         }
         key
@@ -227,12 +227,12 @@ impl IdFacts {
 }
 
 /// Facts for `id` in one code region. Called in scan_elf's region loop, after `analyze_range` and
-/// `forwarding::comparators`.
+/// `effects::summaries`.
 pub fn region_facts(
     id: &LocatedId,
     snapshots: &BTreeMap<usize, FnSnapshots>,
     calls: &Calls,
-    comparators: &BTreeMap<usize, ComparedArgs>,
+    summaries: &BTreeMap<usize, Effects>,
     regions: &[DataRegion],
 ) -> IdFacts {
     const REGISTER_PAIRS: [(Reg, Reg); 6] =
@@ -249,11 +249,9 @@ pub fn region_facts(
     let chunk_set: ConstSet = id.chunks.into();
     let id_bytes = id.bytes();
     let length_32 = ConstSet::from([32]);
-    // The arguments a call compares: `sol_memcmp_`'s, or a comparing function's.
-    let compared_at = |site: &usize| match calls.get(site) {
-        Some(Call::Syscall { name, .. }) => forwarding::syscall_compared_args(name),
-        Some(Call::Internal(i)) => comparators.get(i).cloned().unwrap_or_default(),
-        _ => ComparedArgs::new(),
+    // The argument memory a call compares: `sol_memcmp_`'s, or a comparing function's.
+    let compared_at = |site: &usize| -> Vec<ArgMemory> {
+        effects::compared(&effects::at_call(calls, summaries, *site)).collect()
     };
 
     // The ID assembled on the stack, in the 8-byte slots from frame offset `k` at the call.
@@ -315,8 +313,7 @@ pub fn region_facts(
     };
     let is_compared =
         |fs: &FnSnapshots, site: usize, regs: &Regs<Option<ConstSet>>, c: ArgMemory| {
-            compares_32(c, regs)
-                && forwarding::keys_at(fs, site, regs, c, regions).contains(&id_bytes)
+            compares_32(c, regs) && effects::keys_at(fs, site, regs, c, regions).contains(&id_bytes)
         };
 
     let step = |mut facts: IdFacts, fs: &FnSnapshots| {
@@ -349,7 +346,9 @@ pub fn region_facts(
                     && REGISTER_PAIRS.into_iter().any(|(r1, r2)| {
                         holds_address(&regs[r1])
                             && regs[r2].as_ref() == Some(&length_32)
-                            && !compared.iter().any(|c| c.reg == r1 && c.offset == 0)
+                            && !compared
+                                .iter()
+                                .any(|c| c.reg == r1 && c.offset.exact() == Some(0))
                     })
             })
             .count();
@@ -428,7 +427,7 @@ pub fn region_facts(
                     };
                     // Holding the ID's address opens it only where the memory compared starts
                     // there.
-                    let at_id = c.offset == 0 && holds_address(&regs[c.reg]);
+                    let at_id = c.offset.exact() == Some(0) && holds_address(&regs[c.reg]);
                     length_open && (unknown(fs, **site, regs, c.reg) || at_id)
                 };
                 args.iter().any(open) && !args.iter().any(|&c| is_compared(fs, **site, regs, c))
@@ -524,6 +523,7 @@ pub fn confidence(v: &IdVerdict, sysvar_compared: bool) -> Option<Confidence> {
 mod tests {
     use super::*;
     use crate::constprop::Offset;
+    use crate::effects::Effect;
     use crate::registers::*;
 
     const ED25519: usize = 0;
@@ -583,7 +583,7 @@ mod tests {
     fn facts_for(
         which: usize,
         region: &(BTreeMap<usize, FnSnapshots>, Calls),
-        compares_at_100: ComparedArgs,
+        compares_at_100: Effects,
     ) -> IdFacts {
         let ids = locate_ids(&[], &[], &decoded_refs());
         region_facts(
@@ -597,13 +597,15 @@ mod tests {
 
     /// A function comparing the memory behind its r1 and r2 over `len` bytes, after `derefs`
     /// pointer loads each.
-    fn compares_r1_r2(derefs: u8, len: i64) -> ComparedArgs {
+    fn compares_r1_r2(derefs: u8, len: i64) -> Effects {
         [R1, R2]
-            .map(|reg| ArgMemory {
-                reg,
-                derefs,
-                offset: 0,
-                len: Len::Fixed(len),
+            .map(|reg| {
+                Effect::Compares(ArgMemory {
+                    reg,
+                    derefs,
+                    offset: Offset::ZERO,
+                    len: Len::Fixed(len),
+                })
             })
             .into()
     }
@@ -709,7 +711,7 @@ mod tests {
         fs.raw_calls.insert(9, Regs::default());
         fs.calls.insert(9, regs![R3 => Some([32].into())]);
         region.1.insert(9, memcmp());
-        let f = facts_for(ED25519, &region, ComparedArgs::new());
+        let f = facts_for(ED25519, &region, Effects::new());
         assert!(!f.chunks_seen);
         assert_eq!(f.unknown_argument_sites, 1);
     }
@@ -736,10 +738,10 @@ mod tests {
         let at = |reg, offset| ArgMemory {
             reg,
             derefs: 0,
-            offset,
+            offset: Offset::at(offset),
             len: Len::Fixed(32),
         };
-        let keys = |m| forwarding::keys_at(fs, 5, &resolved, m, &regions);
+        let keys = |m| effects::keys_at(fs, 5, &resolved, m, &regions);
         assert_eq!(keys(at(R1, 0)), [key].into());
         assert_eq!(keys(at(R2, 0)), [key].into());
         // 8 bytes on, neither is the key; in data, 8 bytes before it is not.
@@ -835,12 +837,12 @@ mod tests {
         // The ID's copy is in r1; the callee compares r1 with something of its own.
         let (raw, resolved) = stack_call(None);
         let region = one_call(Call::Internal(100), raw, resolved, &id_on_stack(-96, None));
-        let only_r1 = ComparedArgs::from([ArgMemory {
+        let only_r1 = Effects::from([Effect::Compares(ArgMemory {
             reg: R1,
             derefs: 0,
-            offset: 0,
+            offset: Offset::ZERO,
             len: Len::Fixed(32),
-        }]);
+        })]);
         assert_eq!(facts_for(ED25519, &region, only_r1).compared_sites, 1);
     }
 
@@ -848,12 +850,12 @@ mod tests {
     fn a_function_comparing_another_register_does_not_compare_the_id() {
         let (raw, resolved) = stack_call(None);
         let region = one_call(Call::Internal(100), raw, resolved, &id_on_stack(-96, None));
-        let only_r2 = ComparedArgs::from([ArgMemory {
+        let only_r2 = Effects::from([Effect::Compares(ArgMemory {
             reg: R2,
             derefs: 0,
-            offset: 0,
+            offset: Offset::ZERO,
             len: Len::Fixed(32),
-        }]);
+        })]);
         assert_eq!(facts_for(ED25519, &region, only_r2).compared_sites, 0);
     }
 

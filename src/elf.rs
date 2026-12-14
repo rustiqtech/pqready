@@ -30,7 +30,7 @@ use crate::precompile::{self, IdFacts, IdVerdict, LocatedId, RefBytes, RefName, 
 use crate::regions::DataRegion;
 use crate::sbpf::{Code, OP_LDDW, RelocCall, classify_calls, has_jmp32, models_alu};
 use crate::syscalls::{Syscall, by_name};
-use crate::{constprop, forwarding, hashchain, pda, pqtables, regions};
+use crate::{constprop, effects, forwarding, hashchain, pda, pqtables, regions};
 use anyhow::{Context, Result, bail};
 use goblin::container::{Container, Ctx};
 use goblin::elf::{Elf, dynamic, header, program_header, reloc::RelocSection, section_header, sym};
@@ -366,13 +366,13 @@ pub fn scan_elf(
         report.roots_found |= roots_found;
 
         let res = constprop::analyze_range(code, &calls, &roots);
-        let comparators = forwarding::comparators(&res.snapshots, &calls);
+        let summaries = effects::summaries(&res.snapshots, &calls);
         for (id, f) in report.located_ids.iter().zip(facts.iter_mut()) {
             f.merge(&precompile::region_facts(
                 id,
                 &res.snapshots,
                 &calls,
-                &comparators,
+                &summaries,
                 &regions,
             ));
         }

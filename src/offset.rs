@@ -5,15 +5,45 @@
 //! set of offsets has exactly one form, equality of offsets is equality of the sets, and a known
 //! offset is the one whose bounds are equal.
 
-use std::fmt;
+use std::{fmt, ops::Add};
 
 /// Bytes past where a base address points: every offset from `lo` to `hi`, both included;
 /// `i64::MIN` for no lower bound, `i64::MAX` for no upper. Neither is ever a bound itself, so a
-/// bound fits in 8 bytes, and an offset in 16.
-#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+/// bound fits in 8 bytes, and an offset in 16. Ordered by bounds, which only sets need.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Offset {
     lo: i64,
     hi: i64,
+}
+
+impl Add for Offset {
+    type Output = Offset;
+
+    /// Moved by one of `other`'s offsets: from the sum of the lowest to the sum of the highest. A
+    /// bound missing from either, or that would overflow or land on a value standing for a missing
+    /// bound, is dropped.
+    fn add(self, other: Offset) -> Offset {
+        let sum = |a: Option<i64>, b: Option<i64>| {
+            a.zip(b)
+                .and_then(|(a, b)| a.checked_add(b))
+                .filter(|&k| is_bound(k))
+        };
+        Offset::from_bounds(sum(self.lo(), other.lo()), sum(self.hi(), other.hi()))
+    }
+}
+
+impl Add<i64> for Offset {
+    type Output = Offset;
+
+    /// `delta` bytes further. A bound that would overflow, or land on a value standing for a
+    /// missing bound, is dropped.
+    fn add(self, delta: i64) -> Offset {
+        let moved = |k: Option<i64>| {
+            k.and_then(|k| k.checked_add(delta))
+                .filter(|&k| is_bound(k))
+        };
+        Offset::from_bounds(moved(self.lo()), moved(self.hi()))
+    }
 }
 
 impl Offset {
@@ -79,16 +109,6 @@ impl Offset {
     pub fn bytes(self, len: Option<i64>) -> (Option<i64>, Option<i64>) {
         let end = self.hi().zip(len).map(|(h, n)| h.saturating_add(n));
         (self.lo(), end)
-    }
-
-    /// `delta` bytes further. A bound that would overflow, or land on a value standing for a
-    /// missing bound, is dropped.
-    pub fn add(self, delta: i64) -> Offset {
-        let moved = |k: Option<i64>| {
-            k.and_then(|k| k.checked_add(delta))
-                .filter(|&k| is_bound(k))
-        };
-        Offset::from_bounds(moved(self.lo()), moved(self.hi()))
     }
 
     /// The offset so far (`self`) joined with one on another path: the bounds of both. From a
@@ -197,15 +217,26 @@ mod tests {
 
     #[test]
     fn adding_moves_both_bounds_and_drops_one_that_overflows() {
-        assert_eq!(range(Some(0), Some(8)).add(8), range(Some(8), Some(16)));
-        assert_eq!(range(Some(0), None).add(-8), range(Some(-8), None));
+        assert_eq!(range(Some(0), Some(8)) + 8, range(Some(8), Some(16)));
+        assert_eq!(range(Some(0), None) + -8, range(Some(-8), None));
         // Past the top, or onto a value standing for a missing bound, a bound goes.
         let near_the_top = i64::MAX - 8;
         assert_eq!(
-            range(Some(0), Some(8)).add(near_the_top),
+            range(Some(0), Some(8)) + near_the_top,
             range(Some(near_the_top), None)
         );
-        assert_eq!(range(Some(0), Some(8)).add(i64::MAX), Offset::ANY);
+        assert_eq!(range(Some(0), Some(8)) + i64::MAX, Offset::ANY);
+    }
+
+    #[test]
+    fn adding_offsets_adds_their_bounds() {
+        assert_eq!(Offset::at(8) + Offset::at(8), Offset::at(16));
+        assert_eq!(
+            range(Some(0), Some(8)) + range(Some(8), None),
+            range(Some(8), None)
+        );
+        assert_eq!(range(None, Some(8)) + Offset::at(-8), range(None, Some(0)));
+        assert_eq!(Offset::at(i64::MAX - 1) + Offset::at(1), Offset::ANY);
     }
 
     #[test]

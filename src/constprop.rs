@@ -19,7 +19,7 @@
 //!   syscall yields a constant; otherwise the site counts as unknown.
 
 use crate::{
-    forwarding::{self, ComparedArgs},
+    effects::{self, Effects},
     loops,
     registers::{R0, R1, R10, Reg, Regs},
     sbpf::{self, Call, Calls, Code, Instr},
@@ -50,8 +50,8 @@ impl Place {
     /// The same base, `delta` bytes further.
     pub fn offset(self, delta: i64) -> Place {
         match self {
-            Place::Frame(o) => Place::Frame(o.add(delta)),
-            Place::Arg(r, o) => Place::Arg(r, o.add(delta)),
+            Place::Frame(o) => Place::Frame(o + delta),
+            Place::Arg(r, o) => Place::Arg(r, o + delta),
         }
     }
 
@@ -181,8 +181,8 @@ impl Val {
 fn offset(v: &Val, delta: i64) -> Val {
     match v {
         Val::Consts(set) => Val::Consts(set.iter().map(|&c| c.wrapping_add(delta)).collect()),
-        Val::Stack(o) => Val::Stack(o.add(delta)),
-        Val::Entry(r, o) => Val::Entry(*r, o.add(delta)),
+        Val::Stack(o) => Val::Stack(*o + delta),
+        Val::Entry(r, o) => Val::Entry(*r, *o + delta),
         Val::From(r) => Val::From(*r),
         _ => Val::Unknown,
     }
@@ -354,7 +354,7 @@ fn call_writes(writes: &Writes, regs: &Regs<Val>) -> Vec<(Offset, Option<i64>)> 
         Writes::Unknown => Reg::inputs().filter_map(stack).map(|o| (o, None)).collect(),
         Writes::Known(ws, _) => ws
             .iter()
-            .filter_map(|w| Some((stack(w.reg)?.add(w.offset), write_len(w, regs))))
+            .filter_map(|w| Some((stack(w.reg)? + w.offset, write_len(w, regs))))
             .collect(),
     }
 }
@@ -380,7 +380,7 @@ fn call_forgets_args(args: &mut ArgSlots, writes: &Writes, regs: &Regs<Val>) {
     for w in ws {
         match regs[w.reg] {
             Val::Stack(_) => {}
-            Val::Entry(r, o) => forget_args(args, Some(r), o.add(w.offset), write_len(w, regs)),
+            Val::Entry(r, o) => forget_args(args, Some(r), o + w.offset, write_len(w, regs)),
             _ => args.clear(),
         }
     }
@@ -572,12 +572,9 @@ pub struct FnSnapshots {
     pub loops: BTreeMap<usize, BTreeSet<usize>>,
     /// At each call whose r1 is a stack address: the known 8-byte slots from there up.
     pub call_slots: BTreeMap<usize, BTreeMap<i64, Val>>,
-    /// The arguments this function's own body compares: for every pair of them, 8-byte loads at
-    /// the same offsets through both, compared as jump or xor operands, at offsets i·8 with no
-    /// gaps; or loads through both compared in a loop bounded by a third (see
-    /// `forwarding::compared_args`). Each argument of a pair counts, with no pointer loads.
-    /// Comparisons made through calls are added by `forwarding::comparators`.
-    pub compares_args: ComparedArgs,
+    /// The effects this function's own body shows (see `effects::body_effects`): for now, the
+    /// argument pairs it compares. Those of the calls it makes are added by `effects::summaries`.
+    pub body_effects: Effects,
 }
 
 impl FnSnapshots {
@@ -598,7 +595,7 @@ impl FnSnapshots {
     /// 8-byte slots, each holding one known constant.
     pub fn key_on_stack(&self, site: usize, k: i64) -> Option<[u8; 32]> {
         let mut key = [0u8; 32];
-        for (i, word) in key.chunks_exact_mut(8).enumerate() {
+        for (i, word) in key.as_chunks_mut::<8>().0.iter_mut().enumerate() {
             let slot = self.slot_at_call(site, Place::Frame(Offset::at(k + 8 * i as i64)))?;
             word.copy_from_slice(&slot.single()?.to_le_bytes());
         }
@@ -947,7 +944,7 @@ pub fn analyze_range(code: &Code, calls: &Calls, roots: &BTreeSet<usize>) -> Ran
                 .collect(),
             loops: fns[f].loops.clone(),
             call_slots: raw.call_slots.clone(),
-            compares_args: forwarding::compared_args(raw, &fns[f].loops),
+            body_effects: effects::body_effects(raw, &fns[f].loops),
         };
         out.snapshots.insert(*f, snap);
     }
@@ -1136,7 +1133,7 @@ fn add_sets(a: &Val, b: &Val) -> Val {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::forwarding::{ArgMemory, Len};
+    use crate::effects::{ArgMemory, Effect, Len};
     use crate::registers::*;
     use crate::sbpf::{Code, RelocCalls, classify_calls};
     use crate::syscalls::{hash_table, syscall_hash};
@@ -2266,10 +2263,10 @@ mod tests {
         assert_eq!(cur.slots, state(&[], &[(-8, consts_of(&[1, 2]))]).slots);
     }
 
-    /// The arguments compared in a one-function program.
-    fn compares(prog: &[[u8; 8]]) -> ComparedArgs {
+    /// The effects a one-function program's body shows.
+    fn compares(prog: &[[u8; 8]]) -> Effects {
         let (_, r) = snaps(prog, &[0], true);
-        r.snapshots[&0].compares_args.clone()
+        r.snapshots[&0].body_effects.clone()
     }
 
     /// compiler-builtins' `memcmp(r1, r2, r3)`: 8 bytes at a time while at least 8 remain (0 to
@@ -2323,12 +2320,14 @@ mod tests {
         ]
     }
 
-    fn compared(regs: [Reg; 2], len: Len) -> ComparedArgs {
-        regs.map(|reg| ArgMemory {
-            reg,
-            derefs: 0,
-            offset: 0,
-            len,
+    fn compared(regs: [Reg; 2], len: Len) -> Effects {
+        regs.map(|reg| {
+            Effect::Compares(ArgMemory {
+                reg,
+                derefs: 0,
+                offset: Offset::ZERO,
+                len,
+            })
         })
         .into()
     }
@@ -2368,7 +2367,7 @@ mod tests {
         code.model_alu = true;
         let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
         let r = analyze_range(&code, &calls, &[0].into());
-        let found = forwarding::comparators(&r.snapshots, &calls);
+        let found = effects::summaries(&r.snapshots, &calls);
         assert_eq!(found[&0], compared([R1, R3], Len::Reg(R2)));
     }
 
@@ -2424,7 +2423,7 @@ mod tests {
         code.model_alu = true;
         let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
         let r = analyze_range(&code, &calls, &[0].into());
-        let comparators = forwarding::comparators(&r.snapshots, &calls);
+        let comparators = effects::summaries(&r.snapshots, &calls);
         let id = precompile::LocatedId {
             r: &precompile::REFS[1],
             addresses: BTreeSet::new(),
@@ -2610,17 +2609,7 @@ mod tests {
             instr(0x5d, 1, 2, 0, 0),
             exit(),
         ];
-        assert_eq!(
-            compares(&prog),
-            [R6, R7]
-                .map(|reg| ArgMemory {
-                    reg,
-                    derefs: 0,
-                    offset: 0,
-                    len: Len::Fixed(8)
-                })
-                .into()
-        );
+        assert_eq!(compares(&prog), compared([R6, R7], Len::Fixed(8)));
     }
 
     #[test]
@@ -2637,16 +2626,6 @@ mod tests {
             instr(0x55, 3, 0, 0, 0),
             exit(),
         ];
-        assert_eq!(
-            compares(&prog),
-            [R1, R2]
-                .map(|reg| ArgMemory {
-                    reg,
-                    derefs: 0,
-                    offset: 0,
-                    len: Len::Fixed(16)
-                })
-                .into()
-        );
+        assert_eq!(compares(&prog), compared([R1, R2], Len::Fixed(16)));
     }
 }
