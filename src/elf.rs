@@ -30,7 +30,7 @@ use crate::precompile::{self, IdFacts, IdVerdict, LocatedId, RefBytes, RefName, 
 use crate::regions::DataRegion;
 use crate::sbpf::{Code, OP_LDDW, RelocCall, classify_calls, has_jmp32, models_alu};
 use crate::syscalls::{Syscall, by_name};
-use crate::{constprop, effects, forwarding, hashchain, pda, pqtables, regions};
+use crate::{constprop, cpi, effects, forwarding, hashchain, pda, pqtables, regions};
 use anyhow::{Context, Result, bail};
 use goblin::container::{Container, Ctx};
 use goblin::elf::{Elf, dynamic, header, program_header, reloc::RelocSection, section_header, sym};
@@ -109,6 +109,8 @@ pub struct ElfReport {
     pub inline_pieces: Vec<(RefName, Vec<i64>)>,
     /// Hash calls walking hash chains (see `hashchain`).
     pub chain_steps: Vec<hashchain::ChainStep>,
+    /// Where invoked programs' IDs are read (see `cpi`).
+    pub invokes: Vec<cpi::Invoke>,
 }
 
 struct Range {
@@ -376,6 +378,14 @@ pub fn scan_elf(
                 &regions,
             ));
         }
+        report.invokes.extend(cpi::invokes(
+            code,
+            &res.snapshots,
+            &calls,
+            &summaries,
+            &roots,
+            &regions,
+        ));
         let hash_wrappers = forwarding::wrappers(&res.snapshots, &calls, &forwarding::HASH);
         report.chain_steps.extend(hashchain::chain_steps(
             code,

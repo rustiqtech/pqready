@@ -9,6 +9,7 @@
 
 mod address;
 mod constprop;
+mod cpi;
 mod effects;
 mod elf;
 mod fetch;
@@ -35,7 +36,7 @@ use pqready_schema::{Class, Confidence, PqKind, PqRow, SummaryRow, VulnerableKin
 use precompile::RefName;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 use std::{
     fs,
@@ -209,6 +210,43 @@ fn inspect(path: &Path, address: u64, before: u64, after: u64) -> Result<()> {
     Ok(())
 }
 
+/// The invoked programs' IDs read at calls, with the number of calls each, then each call whose ID
+/// is not known and each function given the ID's memory from outside the code.
+fn print_invokes(invokes: &[cpi::Invoke]) {
+    let labels = keys::all();
+    let mut sites: BTreeMap<[u8; 32], usize> = BTreeMap::new();
+    for i in invokes {
+        if let cpi::Target::Keys(keys) = &i.target {
+            for k in keys {
+                *sites.entry(*k).or_default() += 1;
+            }
+        }
+    }
+    for (k, n) in &sites {
+        let label = labels.get(k).copied().unwrap_or("");
+        println!(
+            "cpi {:<44} sites={n:<3} {label}",
+            bs58::encode(k).into_string()
+        );
+    }
+    for i in invokes {
+        match &i.target {
+            cpi::Target::Keys(_) => {}
+            cpi::Target::Unknown { via, slots } => {
+                print!("cpi unknown at {:#x} via={via:?}", i.address);
+                if let Some(s) = slots {
+                    print!(" slots={s:?}");
+                }
+                println!();
+            }
+            cpi::Target::Argument(m) => println!(
+                "cpi argument of function at {:#x}: {:?} derefs={} offset={:?}",
+                i.address, m.reg, m.derefs, m.offset
+            ),
+        }
+    }
+}
+
 fn scan_one(path: &Path) -> Result<()> {
     let bytes = fs::read(path).with_context(|| path.display().to_string())?;
     let table = syscalls::hash_table();
@@ -313,6 +351,7 @@ fn scan_one(path: &Path) -> Result<()> {
             r.keccak_constants_inline
         );
     }
+    print_invokes(&r.invokes);
     let pda_checks: usize = r.syscalls.values().map(|h| h.off_curve_pda_checks).sum();
     if pda_checks > 0 {
         println!("pda off-curve checks: {pda_checks} (not counted as evidence)");

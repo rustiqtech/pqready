@@ -1,0 +1,264 @@
+//! The programs a program invokes: for each cross-program invocation, where the invoked program's
+//! ID comes from.
+//!
+//! An invoke syscall reads the ID from memory its instruction argument points to (see
+//! `effects::syscall_effects`). A function that passes such memory on from its own arguments has
+//! the invocation among its effects, so the ID is read where the memory stops being an argument:
+//! at the call in the function that holds it. Where it is still an argument of a function no call
+//! reaches, a root as the entrypoint, the ID comes from outside the code: the program's input, or
+//! an indirect call.
+
+use crate::{
+    constprop::{FnSnapshots, Offset, Place, Val},
+    effects::{self, ArgMemory, Effects, Start},
+    regions::DataRegion,
+    sbpf::{Call, Calls, Code},
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Where an invoked program's ID comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// The IDs the memory can hold at the call.
+    Keys(BTreeSet<[u8; 32]>),
+    /// Memory whose bytes the analysis does not know at the call. `via`: what the register holds,
+    /// then each pointer loaded on the way; `slots`: where the memory is on the stack, its four
+    /// 8-byte slots (`Val::Unknown` where a slot is not known).
+    Unknown {
+        via: Vec<Val>,
+        slots: Option<[Val; 4]>,
+    },
+    /// Memory a function no call reaches is given.
+    Argument(ArgMemory),
+}
+
+/// One place an invoked program's ID is read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invoke {
+    /// Virtual address of the call, or, for `Target::Argument`, of the function's entry.
+    pub address: u64,
+    pub target: Target,
+}
+
+/// Every place in this code region an invoked program's ID is read: each call whose callee
+/// invokes a program through memory the calling function holds, and each function in `roots`, or
+/// that no call reaches, with an invocation through its arguments among its `summaries`.
+pub fn invokes(
+    code: &Code,
+    snapshots: &BTreeMap<usize, FnSnapshots>,
+    calls: &Calls,
+    summaries: &BTreeMap<usize, Effects>,
+    roots: &BTreeSet<usize>,
+    regions: &[DataRegion],
+) -> Vec<Invoke> {
+    let address = |idx: usize| code.vaddr_base + 8 * code.instrs[idx].slot as u64;
+    let called: BTreeSet<usize> = snapshots
+        .values()
+        .flat_map(|fs| fs.raw_calls.keys())
+        .filter_map(|site| match calls.get(site) {
+            Some(Call::Internal(t)) => Some(*t),
+            _ => None,
+        })
+        .collect();
+    let mut out = Vec::new();
+    for (&entry, fs) in snapshots {
+        for (&site, raw) in &fs.raw_calls {
+            let resolved = &fs.calls[&site];
+            for m in effects::invoked(&effects::at_call(calls, summaries, site)) {
+                if m.through_call(raw).is_some() {
+                    continue;
+                }
+                let keys = effects::keys_at(fs, site, resolved, m, regions);
+                let target = if keys.is_empty() {
+                    unknown(fs, site, raw[m.reg].clone(), m)
+                } else {
+                    Target::Keys(keys)
+                };
+                out.push(Invoke {
+                    address: address(site),
+                    target,
+                });
+            }
+        }
+        if roots.contains(&entry) || !called.contains(&entry) {
+            let own = summaries.get(&entry).into_iter().flat_map(effects::invoked);
+            out.extend(own.map(|m| Invoke {
+                address: address(entry),
+                target: Target::Argument(m),
+            }));
+        }
+    }
+    out
+}
+
+/// `Target::Unknown` for memory `m` at call `site`, where the register holds `held`.
+fn unknown(fs: &FnSnapshots, site: usize, held: Val, m: ArgMemory) -> Target {
+    let mut via = vec![held];
+    if m.derefs == 1
+        && let Some(k) = via[0].stack_at()
+    {
+        let pointer = fs.slot_at_call(site, Place::Frame(Offset::at(k)));
+        via.push(pointer.unwrap_or_default());
+    }
+    let start = effects::start_at(fs, site, &fs.calls[&site], m);
+    let slots = match start {
+        Some(Start::Frame(k)) => Some([0, 8, 16, 24].map(|d| {
+            fs.slot_at_call(site, Place::Frame(Offset::at(k + d)))
+                .unwrap_or_default()
+        })),
+        _ => None,
+    };
+    Target::Unknown { via, slots }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::constprop::ConstSet;
+    use crate::effects::Len;
+    use crate::registers::*;
+
+    const TOKEN: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+
+    fn token() -> [u8; 32] {
+        bs58::decode(TOKEN).into_vec().unwrap().try_into().unwrap()
+    }
+
+    /// The token program's ID at 0x2000 in the program's data.
+    fn data() -> Vec<u8> {
+        token().to_vec()
+    }
+
+    /// 32 one-slot instructions from 0x1000: instruction `i` is at 0x1000 + 8·i.
+    fn code() -> Code {
+        Code::decode(&[0x95, 0, 0, 0, 0, 0, 0, 0].repeat(32), 0, 0x1000)
+    }
+
+    fn syscall(name: &str) -> Call {
+        Call::Syscall {
+            name: name.into(),
+            via_reloc: true,
+        }
+    }
+
+    /// A call: its site, callee, registers, and the stack slots known there.
+    type Site = (usize, Call, Regs<Val>, Vec<(i64, Val)>);
+
+    /// Functions by entry, each with its calls; the registers resolve to the constants they hold.
+    fn region(fns: &[(usize, Vec<Site>)]) -> (BTreeMap<usize, FnSnapshots>, Calls) {
+        let mut snapshots = BTreeMap::new();
+        let mut calls = Calls::default();
+        for (entry, sites) in fns {
+            let mut fs = FnSnapshots::default();
+            for (site, callee, raw, slots) in sites.iter().cloned() {
+                let resolved = raw.map(|v| match v {
+                    Val::Consts(s) => Some(s.clone()),
+                    _ => None,
+                });
+                fs.calls.insert(site, resolved);
+                fs.raw_calls.insert(site, raw);
+                fs.call_slots.insert(site, slots.into_iter().collect());
+                calls.insert(site, callee);
+            }
+            snapshots.insert(*entry, fs);
+        }
+        (snapshots, calls)
+    }
+
+    fn found(fns: &[(usize, Vec<Site>)], roots: &[usize]) -> Vec<Invoke> {
+        let (s, c) = region(fns);
+        let data = data();
+        let regions = [DataRegion {
+            bytes: &data,
+            address: 0x2000,
+        }];
+        let summaries = effects::summaries(&s, &c);
+        let roots = roots.iter().copied().collect();
+        invokes(&code(), &s, &c, &summaries, &roots, &regions)
+    }
+
+    fn consts(v: i64) -> Val {
+        Val::Consts(ConstSet::from([v]))
+    }
+
+    /// A C instruction at frame offset -40, its first slot pointing to `id`.
+    fn c_instruction(id: Val) -> (Regs<Val>, Vec<(i64, Val)>) {
+        (regs![R1 => Val::Stack(Offset::at(-40))], vec![(-40, id)])
+    }
+
+    fn keys(address: u64) -> Invoke {
+        Invoke {
+            address,
+            target: Target::Keys([token()].into()),
+        }
+    }
+
+    #[test]
+    fn a_c_instruction_pointing_into_data_invokes_the_id_there() {
+        let (regs, slots) = c_instruction(consts(0x2000));
+        let site = (5, syscall("sol_invoke_signed_c"), regs, slots);
+        assert_eq!(found(&[(0, vec![site])], &[0]), [keys(0x1028)]);
+    }
+
+    #[test]
+    fn a_rust_instruction_holds_the_id_48_bytes_on() {
+        // The instruction at -96, so the ID in the four slots from -48.
+        let token = token();
+        let chunks = token.as_chunks::<8>().0.iter();
+        let slots = (-48..)
+            .step_by(8)
+            .zip(chunks)
+            .map(|(k, c)| (k, consts(i64::from_le_bytes(*c))));
+        let regs = regs![R1 => Val::Stack(Offset::at(-96))];
+        let site = (5, syscall("sol_invoke_signed_rust"), regs, slots.collect());
+        assert_eq!(found(&[(0, vec![site])], &[0]), [keys(0x1028)]);
+    }
+
+    #[test]
+    fn a_wrapper_s_invocation_is_read_at_its_caller() {
+        // 10 passes its r1 on to the syscall; 0 calls 10 with its own instruction.
+        let forwarded = regs![R1 => Val::Entry(R1, Offset::ZERO)];
+        let wrapper = (
+            10,
+            vec![(14, syscall("sol_invoke_signed_c"), forwarded, vec![])],
+        );
+        let (regs, slots) = c_instruction(consts(0x2000));
+        let caller = (0, vec![(5, Call::Internal(10), regs, slots)]);
+        assert_eq!(found(&[wrapper, caller], &[0]), [keys(0x1028)]);
+    }
+
+    #[test]
+    fn an_instruction_given_from_outside_the_code_is_an_argument() {
+        let forwarded = regs![R1 => Val::Entry(R1, Offset::ZERO)];
+        let wrapper = (
+            10,
+            vec![(14, syscall("sol_invoke_signed_c"), forwarded, vec![])],
+        );
+        let id = ArgMemory {
+            reg: R1,
+            derefs: 1,
+            offset: Offset::ZERO,
+            len: Len::Fixed(32),
+        };
+        let argument = Invoke {
+            address: 0x1050,
+            target: Target::Argument(id),
+        };
+        assert_eq!(found(&[wrapper], &[10]), [argument]);
+    }
+
+    #[test]
+    fn an_id_pointer_not_known_is_shown_with_where_it_came_from() {
+        let pointer = Val::Loaded(Place::Arg(R2, Offset::at(8)));
+        let (regs, slots) = c_instruction(pointer.clone());
+        let site = (5, syscall("sol_invoke_signed_c"), regs, slots);
+        let unknown = Invoke {
+            address: 0x1028,
+            target: Target::Unknown {
+                via: vec![Val::Stack(Offset::at(-40)), pointer],
+                slots: None,
+            },
+        };
+        assert_eq!(found(&[(0, vec![site])], &[0]), [unknown]);
+    }
+}

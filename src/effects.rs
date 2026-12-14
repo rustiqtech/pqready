@@ -5,6 +5,9 @@
 //! (`body_effects`), and each call passes its callee's effects up, translated through the
 //! registers at the call (`ArgMemory::through_call`). `summaries` puts these together for every
 //! function, callee first. `keys_at` reads the keys argument memory holds at a call.
+//!
+//! The effects are comparisons, which precompile ID checks are made of, and invocations, whose
+//! memory holds the invoked program's ID.
 
 use crate::{
     constprop::{ConstSet, FnSnapshots, Offset, Place, RawSnapshots, Val},
@@ -43,6 +46,8 @@ type ComparedArgs = BTreeSet<ArgMemory>;
 pub enum Effect {
     /// Compares this memory with other memory.
     Compares(ArgMemory),
+    /// Invokes the program whose ID is this memory's 32 bytes.
+    Invokes(ArgMemory),
 }
 
 /// A function's effects.
@@ -54,6 +59,8 @@ impl Effect {
     fn join(self, other: Effect) -> Option<Effect> {
         match (self, other) {
             (Effect::Compares(a), Effect::Compares(b)) => a.join(b).map(Effect::Compares),
+            (Effect::Invokes(a), Effect::Invokes(b)) => a.join(b).map(Effect::Invokes),
+            _ => None,
         }
     }
 
@@ -62,20 +69,51 @@ impl Effect {
     fn through_call(self, regs: &Regs<Val>) -> Option<Effect> {
         match self {
             Effect::Compares(m) => m.through_call(regs).map(Effect::Compares),
+            Effect::Invokes(m) => m.through_call(regs).map(Effect::Invokes),
         }
     }
 }
 
 /// The memory compared among `effects`.
 pub fn compared(effects: &Effects) -> impl Iterator<Item = ArgMemory> + '_ {
-    effects.iter().map(|e| match e {
-        Effect::Compares(m) => *m,
+    effects.iter().filter_map(|e| match e {
+        Effect::Compares(m) => Some(*m),
+        _ => None,
     })
 }
 
-/// A syscall's effects: `sol_memcmp_` compares r1 and r2 over r3 bytes.
+/// The memory holding invoked programs' IDs among `effects`.
+pub fn invoked(effects: &Effects) -> impl Iterator<Item = ArgMemory> + '_ {
+    effects.iter().filter_map(|e| match e {
+        Effect::Invokes(m) => Some(*m),
+        _ => None,
+    })
+}
+
+/// The memory holding the ID of the program an invoke syscall invokes. `sol_invoke_signed_rust`
+/// takes a `StableInstruction` (`repr(C)`: two 24-byte vectors, then the ID itself) at r1; the C
+/// ABI calls take a `SolInstruction`, whose first field points to the ID.
+const RUST_INSTRUCTION_ID: ArgMemory = ArgMemory {
+    reg: R1,
+    derefs: 0,
+    offset: Offset::at(48),
+    len: Len::Fixed(32),
+};
+const C_INSTRUCTION_ID: ArgMemory = ArgMemory {
+    reg: R1,
+    derefs: 1,
+    offset: Offset::ZERO,
+    len: Len::Fixed(32),
+};
+
+/// A syscall's effects: `sol_memcmp_` compares r1 and r2 over r3 bytes, and the invoke syscalls
+/// invoke the program whose ID their instruction holds.
 pub fn syscall_effects(name: &str) -> Effects {
     match name {
+        "sol_invoke_signed_rust" => [Effect::Invokes(RUST_INSTRUCTION_ID)].into(),
+        "sol_invoke_signed_c" | "sol_invoke_signed_v2" => {
+            [Effect::Invokes(C_INSTRUCTION_ID)].into()
+        }
         "sol_memcmp_" => [R1, R2]
             .map(|reg| {
                 Effect::Compares(ArgMemory {
@@ -224,10 +262,47 @@ impl ArgMemory {
     }
 }
 
-/// The 32-byte keys argument memory `m` can hold at call `site`, where the analysis knows its
-/// offset and bytes: four known 8-byte stack slots, or 32 bytes of the program's data at an
-/// address the register may hold (`regs`, resolved there). With one pointer load, the register is
-/// a stack address whose slot holds such a pointer.
+/// Where argument memory starts at a call, in the calling function's terms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Start {
+    /// At this offset in the calling function's frame.
+    Frame(i64),
+    /// At one of these addresses, in the program's data or elsewhere.
+    Data(ConstSet),
+}
+
+/// Where argument memory `m` starts at call `site`, where the analysis knows its offset: the
+/// register's stack address or addresses (`regs`, resolved there). With one pointer load, the
+/// register is a stack address whose slot holds such an address.
+pub fn start_at(
+    fs: &FnSnapshots,
+    site: usize,
+    regs: &Regs<Option<ConstSet>>,
+    m: ArgMemory,
+) -> Option<Start> {
+    let offset = m.offset.exact()?;
+    let stack = fs
+        .raw_calls
+        .get(&site)
+        .and_then(|args| args[m.reg].stack_at());
+    let base = match (m.derefs, stack) {
+        (0, Some(k)) => Start::Frame(k),
+        (0, None) => Start::Data(regs[m.reg].clone()?),
+        (1, Some(k)) => match fs.slot_at_call(site, Place::Frame(Offset::at(k)))? {
+            Val::Consts(s) => Start::Data(s),
+            v => Start::Frame(v.stack_at()?),
+        },
+        _ => return None,
+    };
+    Some(match base {
+        Start::Frame(k) => Start::Frame(k.checked_add(offset)?),
+        Start::Data(s) => Start::Data(s.iter().filter_map(|a| a.checked_add(offset)).collect()),
+    })
+}
+
+/// The 32-byte keys argument memory `m` can hold at call `site`, where the analysis knows where it
+/// starts (`start_at`) and its bytes: four known 8-byte stack slots, or 32 bytes of the program's
+/// data.
 pub fn keys_at(
     fs: &FnSnapshots,
     site: usize,
@@ -235,30 +310,14 @@ pub fn keys_at(
     m: ArgMemory,
     regions: &[DataRegion],
 ) -> BTreeSet<[u8; 32]> {
-    let Some(offset) = m.offset.exact() else {
-        return BTreeSet::new();
-    };
-    let stack = fs
-        .raw_calls
-        .get(&site)
-        .and_then(|args| args[m.reg].stack_at());
-    // Where the memory starts, before `offset`: frame offsets, or data addresses.
-    let (frame, data): (Option<i64>, ConstSet) = match (m.derefs, stack) {
-        (0, Some(k)) => (Some(k), ConstSet::new()),
-        (0, None) => (None, regs[m.reg].clone().unwrap_or_default()),
-        (1, Some(k)) => match fs.slot_at_call(site, Place::Frame(Offset::at(k))) {
-            Some(Val::Consts(s)) => (None, s),
-            Some(v) => (v.stack_at(), ConstSet::new()),
-            None => (None, ConstSet::new()),
-        },
-        _ => (None, ConstSet::new()),
-    };
-    let on_stack = frame.and_then(|k| fs.key_on_stack(site, k.checked_add(offset)?));
-    let in_data = data.into_iter().filter_map(|a| {
-        let a = u64::try_from(a.checked_add(offset)?).ok()?;
-        regions::entry_at(regions, a)
-    });
-    on_stack.into_iter().chain(in_data).collect()
+    match start_at(fs, site, regs, m) {
+        Some(Start::Frame(k)) => fs.key_on_stack(site, k).into_iter().collect(),
+        Some(Start::Data(addresses)) => addresses
+            .into_iter()
+            .filter_map(|a| regions::entry_at(regions, u64::try_from(a).ok()?))
+            .collect(),
+        None => BTreeSet::new(),
+    }
 }
 
 /// The effects a function's own body shows: every argument pair it compares, in unrolled 8-byte

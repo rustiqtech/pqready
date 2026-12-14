@@ -129,6 +129,7 @@ pub const SYSCALLS: &[Syscall] = &[
     b("sol_memset_"),
     b("sol_invoke_signed_c"),
     b("sol_invoke_signed_rust"),
+    b("sol_invoke_signed_v2"),
     b("sol_alloc_free_"),
     b("sol_set_return_data"),
     b("sol_get_return_data"),
