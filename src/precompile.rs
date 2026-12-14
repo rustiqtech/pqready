@@ -1,7 +1,7 @@
 //! Locator of programs that verify signatures through precompiles
 
 use crate::{
-    constprop::{ConstSet, FnSnapshots, Offset::At, Place, Val},
+    constprop::{ConstSet, FnSnapshots, Offset, Place, Val},
     forwarding::{self, ComparedArg, ComparedArgs, Len},
     keys,
     regions::DataRegion,
@@ -247,7 +247,7 @@ pub fn region_facts(
     // the ID assembled on the stack.
     let chunks_at = |fs: &FnSnapshots, site: usize, k: i64| {
         (0..4).all(|i| {
-            fs.slot_at_call(site, Place::Frame(At(k + 8 * i)))
+            fs.slot_at_call(site, Place::Frame(Offset::at(k + 8 * i)))
                 .and_then(|v| v.single())
                 == Some(id.chunks[i as usize])
         })
@@ -257,13 +257,14 @@ pub fn region_facts(
     let holds_id =
         |fs: &FnSnapshots, site: usize, regs: &Regs<Option<ConstSet>>, r: Reg, derefs: u8| {
             let arg = fs.raw_calls.get(&site).map(|args| &args[r]);
-            match (derefs, arg) {
-                (0, Some(Val::Stack(At(k)))) => chunks_at(fs, site, *k),
-                (0, _) => holds_address(&regs[r]),
-                (1, Some(Val::Stack(k))) => match fs.slot_at_call(site, Place::Frame(*k)) {
+            let stack = arg.and_then(Val::stack_at);
+            match (derefs, stack) {
+                (0, Some(k)) => chunks_at(fs, site, k),
+                (0, None) => holds_address(&regs[r]),
+                (1, Some(k)) => match fs.slot_at_call(site, Place::Frame(Offset::at(k))) {
                     Some(Val::Consts(s)) => !s.is_disjoint(&addresses),
-                    Some(Val::Stack(At(p))) => chunks_at(fs, site, p),
-                    _ => false,
+                    Some(v) => v.stack_at().is_some_and(|p| chunks_at(fs, site, p)),
+                    None => false,
                 },
                 _ => false,
             }
@@ -273,7 +274,7 @@ pub fn region_facts(
     let entry_at = |fs: &FnSnapshots, site: usize, k: i64| {
         let words: Vec<Option<i64>> = (0..4)
             .map(|i| {
-                fs.slot_at_call(site, Place::Frame(At(k + 8 * i)))
+                fs.slot_at_call(site, Place::Frame(Offset::at(k + 8 * i)))
                     .and_then(|v| v.single())
             })
             .collect();
@@ -293,10 +294,7 @@ pub fn region_facts(
         let Some(args) = fs.raw_calls.get(&site) else {
             return false;
         };
-        let mut starts = Reg::inputs().filter_map(|r| match args[r] {
-            Val::Stack(At(k)) => Some(k),
-            _ => None,
-        });
+        let mut starts = Reg::inputs().filter_map(|r| args[r].stack_at());
         starts.any(|start| {
             let (mut has_id, mut others) = (false, 0);
             let mut k = start;
@@ -448,8 +446,7 @@ pub fn region_facts(
         // it through a pointer.
         let id_on_stack = !in_stack_key_list
             && fs.raw_calls.iter().any(|(&site, regs)| {
-                Reg::inputs()
-                    .any(|r| matches!(regs[r], Val::Stack(At(k)) if chunks_at(fs, site, k)))
+                Reg::inputs().any(|r| regs[r].stack_at().is_some_and(|k| chunks_at(fs, site, k)))
             });
         let mentions_id = !referencing.is_empty() || chunks_seen || id_on_stack;
 
@@ -528,7 +525,7 @@ pub fn confidence(v: &IdVerdict, sysvar_compared: bool) -> Option<Confidence> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::constprop::Offset::At;
+    use crate::constprop::Offset;
     use crate::registers::*;
 
     const ED25519: usize = 0;
@@ -579,7 +576,7 @@ mod tests {
 
     /// r1 = the ID's copy at frame offset -96, r2 = another key, r3 = `len`.
     fn stack_call(len: Option<i64>) -> (Regs<Val>, Regs<Option<ConstSet>>) {
-        let raw = regs![R1 => Val::Stack(At(-96))];
+        let raw = regs![R1 => Val::Stack(Offset::at(-96))];
         let resolved = regs![R3 => len.map(|n| [n].into())];
         (raw, resolved)
     }
@@ -643,7 +640,7 @@ mod tests {
             .enumerate()
             .flat_map(|(n, (key, partly))| key_on_stack(-0x140 + 32 * n as i64, key, *partly))
             .collect();
-        let raw = regs![R1 => Val::Stack(At(-0x140))];
+        let raw = regs![R1 => Val::Stack(Offset::at(-0x140))];
         let mut region = one_call(Call::Internal(100), raw, Regs::default(), &slots);
         let fs = region.0.get_mut(&0).unwrap();
         for (n, (_, v)) in slots.iter().enumerate() {
@@ -811,9 +808,9 @@ mod tests {
 
     /// r2 = frame offset -24, whose slot points to the ID's copy at -1624 (`&&ID`).
     fn pointer_to_stack_id() -> (BTreeMap<usize, FnSnapshots>, Calls) {
-        let raw = regs![R2 => Val::Stack(At(-24))];
+        let raw = regs![R2 => Val::Stack(Offset::at(-24))];
         let mut slots = id_on_stack(-1624, None);
-        slots.push((-24, Val::Stack(At(-1624))));
+        slots.push((-24, Val::Stack(Offset::at(-1624))));
         one_call(Call::Internal(100), raw, Regs::default(), &slots)
     }
 

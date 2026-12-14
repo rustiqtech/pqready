@@ -12,10 +12,7 @@
 //! `constprop::analyze_range`).
 
 use crate::{
-    constprop::{
-        Offset::{self, At},
-        RawSnapshots, Val,
-    },
+    constprop::{Offset, RawSnapshots, Val},
     forwarding,
     registers::{R1, R3, R4, Reg},
     sbpf::{Call, Calls},
@@ -163,7 +160,7 @@ pub fn summarize<'a>(
         for w in ws {
             let len = match w.len {
                 WriteLen::Reg(r) => match &regs[r] {
-                    Val::Entry(i, At(0)) => WriteLen::Reg(*i),
+                    Val::Entry(i, Offset::ZERO) => WriteLen::Reg(*i),
                     v => v
                         .single()
                         .filter(|&n| n >= 0)
@@ -197,15 +194,32 @@ enum Through {
 /// Classify a write of `len` bytes at `offset` from address `addr`.
 fn through_argument(addr: &Val, offset: i64, len: WriteLen) -> Through {
     match addr {
-        Val::Entry(reg, At(k)) => Through::Argument(Write {
+        // From a known offset, with the write's own length.
+        Val::Entry(reg, o) if let Some(k) = o.exact() => Through::Argument(Write {
             reg: *reg,
             offset: k.wrapping_add(offset),
             len,
         }),
+        // From a range of offsets, as a loop filling a buffer writes: from the lowest to the
+        // highest plus a fixed length, else unbounded. With no lowest, possibly below where the
+        // register points.
+        Val::Entry(reg, o) => {
+            let fixed = match len {
+                WriteLen::Fixed(n) => Some(n),
+                _ => None,
+            };
+            match o.add(offset).bytes(fixed) {
+                (None, _) => Through::Elsewhere,
+                (Some(lo), end) => Through::Argument(Write {
+                    reg: *reg,
+                    offset: lo,
+                    len: end.map_or(WriteLen::Unbounded, |end| WriteLen::Fixed(end - lo)),
+                }),
+            }
+        }
         Val::Stack(_) | Val::Consts(_) => Through::Own,
-        // At an offset not known (possibly below where the register points), or through a number
-        // computed from it.
-        Val::Entry(_, Offset::Any) | Val::From(_) => Through::Elsewhere,
+        // Through a number computed from a register.
+        Val::From(_) => Through::Elsewhere,
         Val::Loaded(_) | Val::Unknown => Through::Elsewhere,
     }
 }

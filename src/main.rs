@@ -16,6 +16,7 @@ mod hashchain;
 mod identity;
 mod keys;
 mod loops;
+mod offset;
 mod pda;
 mod pqtables;
 mod precompile;

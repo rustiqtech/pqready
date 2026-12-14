@@ -1,5 +1,5 @@
 use crate::{
-    constprop::{FnSnapshots, Offset::At, Place, RawSnapshots, Val},
+    constprop::{FnSnapshots, Offset, Place, RawSnapshots, Val},
     registers::{R1, R2, R3, Reg, Regs},
     sbpf::{Call, Calls},
 };
@@ -15,9 +15,9 @@ pub struct Target {
 pub const MEMCMP: Target = Target {
     syscalls: &["sol_memcmp_"],
     forwards: |r| {
-        r[R3] == Val::Entry(R3, At(0))
-            && ((r[R1] == Val::Entry(R1, At(0)) && r[R2] == Val::Entry(R2, At(0)))
-                || (r[R1] == Val::Entry(R2, At(0)) && r[R2] == Val::Entry(R1, At(0))))
+        r[R3] == Val::Entry(R3, Offset::ZERO)
+            && ((r[R1] == Val::Entry(R1, Offset::ZERO) && r[R2] == Val::Entry(R2, Offset::ZERO))
+                || (r[R1] == Val::Entry(R2, Offset::ZERO) && r[R2] == Val::Entry(R1, Offset::ZERO)))
     },
 };
 
@@ -27,7 +27,7 @@ pub const HASH: Target = Target {
     forwards: |r| {
         [R1, R2, R3]
             .into_iter()
-            .all(|reg| r[reg] == Val::Entry(reg, At(0)))
+            .all(|reg| r[reg] == Val::Entry(reg, Offset::ZERO))
     },
 };
 
@@ -105,14 +105,12 @@ fn loop_compared_args(
 fn unrolled_compared_args(raw: &RawSnapshots) -> ComparedArgs {
     let mut offsets: BTreeMap<(Reg, Reg), BTreeSet<i64>> = BTreeMap::new();
     for [a, b] in raw.jumps.values().chain(raw.xors.values()) {
-        if let (Val::Loaded(Place::Arg(i, At(x))), Val::Loaded(Place::Arg(j, At(y)))) = (a, b)
+        if let (Val::Loaded(Place::Arg(i, x)), Val::Loaded(Place::Arg(j, y))) = (a, b)
+            && let (Some(x), Some(y)) = (x.exact(), y.exact())
             && i != j
             && x == y
         {
-            offsets
-                .entry((*i.min(j), *i.max(j)))
-                .or_default()
-                .insert(*x);
+            offsets.entry((*i.min(j), *i.max(j))).or_default().insert(x);
         }
     }
     offsets
@@ -237,8 +235,8 @@ pub const MAX_DEREFS: u8 = 1;
 /// call, or another of the caller's arguments.
 fn passed_compared_arg(regs: &Regs<Val>, c: ComparedArg) -> Option<ComparedArg> {
     let (reg, load) = match regs[c.reg] {
-        Val::Entry(i, At(0)) => (i, 0),
-        Val::Loaded(Place::Arg(i, At(0))) => (i, 1),
+        Val::Entry(i, Offset::ZERO) => (i, 0),
+        Val::Loaded(Place::Arg(i, Offset::ZERO)) => (i, 1),
         _ => return None,
     };
     let derefs = c.derefs + load;
@@ -248,7 +246,7 @@ fn passed_compared_arg(regs: &Regs<Val>, c: ComparedArg) -> Option<ComparedArg> 
     let len = match c.len {
         Len::Fixed(n) => Len::Fixed(n),
         Len::Reg(r) => match &regs[r] {
-            Val::Entry(i, At(0)) => Len::Reg(*i),
+            Val::Entry(i, Offset::ZERO) => Len::Reg(*i),
             v => Len::Fixed(v.single()?),
         },
     };
@@ -259,14 +257,14 @@ fn passed_compared_arg(regs: &Regs<Val>, c: ComparedArg) -> Option<ComparedArg> 
 mod tests {
     use super::*;
     use crate::constprop::ConstSet;
-    use crate::constprop::Offset::At;
+    use crate::constprop::Offset;
     use crate::registers::*;
     use Val::Entry;
     use std::collections::BTreeSet;
 
     /// r1 to r5 as on entry: a call forwarding all of them.
     fn forwards() -> Regs<Val> {
-        regs![R1 => Entry(R1, At(0)), R2 => Entry(R2, At(0)), R3 => Entry(R3, At(0)), R4 => Entry(R4, At(0)), R5 => Entry(R5, At(0))]
+        regs![R1 => Entry(R1, Offset::at(0)), R2 => Entry(R2, Offset::at(0)), R3 => Entry(R3, Offset::at(0)), R4 => Entry(R4, Offset::at(0)), R5 => Entry(R5, Offset::at(0))]
     }
 
     fn memcmp() -> Call {
@@ -318,11 +316,11 @@ mod tests {
                     14,
                     memcmp(),
                     regs![
-                        R1 => Entry(R2, At(0)),
-                        R2 => Entry(R1, At(0)),
-                        R3 => Entry(R3, At(0)),
-                        R4 => Entry(R4, At(0)),
-                        R5 => Entry(R5, At(0))
+                        R1 => Entry(R2, Offset::at(0)),
+                        R2 => Entry(R1, Offset::at(0)),
+                        R3 => Entry(R3, Offset::at(0)),
+                        R4 => Entry(R4, Offset::at(0)),
+                        R5 => Entry(R5, Offset::at(0))
                     ]
                 )]
             )]),
@@ -342,11 +340,11 @@ mod tests {
                     13,
                     Call::Internal(20),
                     regs![
-                        R1 => Entry(R2, At(0)),
-                        R2 => Entry(R1, At(0)),
-                        R3 => Entry(R3, At(0)),
-                        R4 => Entry(R4, At(0)),
-                        R5 => Entry(R5, At(0))
+                        R1 => Entry(R2, Offset::at(0)),
+                        R2 => Entry(R1, Offset::at(0)),
+                        R3 => Entry(R3, Offset::at(0)),
+                        R4 => Entry(R4, Offset::at(0)),
+                        R5 => Entry(R5, Offset::at(0))
                     ],
                 )],
             ),
@@ -372,11 +370,11 @@ mod tests {
                     13,
                     syscall("sol_sha256"),
                     regs![
-                        R1 => Entry(R2, At(0)),
-                        R2 => Entry(R1, At(0)),
-                        R3 => Entry(R3, At(0)),
-                        R4 => Entry(R4, At(0)),
-                        R5 => Entry(R5, At(0))
+                        R1 => Entry(R2, Offset::at(0)),
+                        R2 => Entry(R1, Offset::at(0)),
+                        R3 => Entry(R3, Offset::at(0)),
+                        R4 => Entry(R4, Offset::at(0)),
+                        R5 => Entry(R5, Offset::at(0))
                     ],
                 )],
             ),
@@ -417,11 +415,11 @@ mod tests {
                     3,
                     Call::Internal(10),
                     regs![
-                        R1 => Entry(R1, At(0)),
+                        R1 => Entry(R1, Offset::at(0)),
                         R2 => consts(0x1000),
                         R3 => consts(32),
-                        R4 => Entry(R4, At(0)),
-                        R5 => Entry(R5, At(0))],
+                        R4 => Entry(R4, Offset::at(0)),
+                        R5 => Entry(R5, Offset::at(0))],
                 )],
             ),
             (10, &[(14, memcmp(), forwards())]),
@@ -433,31 +431,31 @@ mod tests {
     fn changed_or_missing_arguments_do_not_forward() {
         for regs in [
             regs![
-                R1 => Entry(R1, At(0)),
-                R3 => Entry(R3, At(0)),
-                R4 => Entry(R4, At(0)),
-                R5 => Entry(R5, At(0))
+                R1 => Entry(R1, Offset::at(0)),
+                R3 => Entry(R3, Offset::at(0)),
+                R4 => Entry(R4, Offset::at(0)),
+                R5 => Entry(R5, Offset::at(0))
             ], // r2 changed (rule_wrapper_rearranged)
             regs![
-                R1 => Entry(R1, At(0)),
-                R2 => Entry(R2, At(0)),
+                R1 => Entry(R1, Offset::at(0)),
+                R2 => Entry(R2, Offset::at(0)),
                 R3 => consts(32),
-                R4 => Entry(R4, At(0)),
-                R5 => Entry(R5, At(0))
+                R4 => Entry(R4, Offset::at(0)),
+                R5 => Entry(R5, Offset::at(0))
             ], // fixed length
             regs![
-                R1 => Entry(R1, At(0)),
-                R2 => Entry(R1, At(0)),
-                R3 => Entry(R3, At(0)),
-                R4 => Entry(R4, At(0)),
-                R5 => Entry(R5, At(0))
+                R1 => Entry(R1, Offset::at(0)),
+                R2 => Entry(R1, Offset::at(0)),
+                R3 => Entry(R3, Offset::at(0)),
+                R4 => Entry(R4, Offset::at(0)),
+                R5 => Entry(R5, Offset::at(0))
             ], // same pointer twice
             regs![
-                R1 => Entry(R3, At(0)),
-                R2 => Entry(R2, At(0)),
-                R3 => Entry(R1, At(0)),
-                R4 => Entry(R4, At(0)),
-                R5 => Entry(R5, At(0))
+                R1 => Entry(R3, Offset::at(0)),
+                R2 => Entry(R2, Offset::at(0)),
+                R3 => Entry(R1, Offset::at(0)),
+                R4 => Entry(R4, Offset::at(0)),
+                R5 => Entry(R5, Offset::at(0))
             ], // length moved
         ] {
             assert!(
@@ -505,7 +503,7 @@ mod tests {
                 (
                     12,
                     memcmp(),
-                    regs![R1 => Entry(R1, At(0)), R3 => Entry(R3, At(0)), R4 => Entry(R4, At(0)), R5 => Entry(R5, At(0))],
+                    regs![R1 => Entry(R1, Offset::at(0)), R3 => Entry(R3, Offset::at(0)), R4 => Entry(R4, Offset::at(0)), R5 => Entry(R5, Offset::at(0))],
                 ),
                 (18, memcmp(), forwards()),
             ],
@@ -551,7 +549,8 @@ mod tests {
 
     #[test]
     fn memcmp_with_a_constant_length_is_a_fixed_comparison() {
-        let regs = regs![R1 => Entry(R1, At(0)), R2 => Entry(R2, At(0)), R3 => consts(32)];
+        let regs =
+            regs![R1 => Entry(R1, Offset::at(0)), R2 => Entry(R2, Offset::at(0)), R3 => consts(32)];
         let (s, c) = region(&[(10, &[(14, memcmp(), regs)])]);
         assert!(
             comparators(&s, &c)[&10]
@@ -571,7 +570,7 @@ mod tests {
     #[test]
     fn wrapper_compares_the_arguments_it_passes() {
         // 20 passes its r3 and r1 to 10's compared registers r2 and r3.
-        let regs = regs![R2 => Entry(R3, At(0)), R3 => Entry(R1, At(0))];
+        let regs = regs![R2 => Entry(R3, Offset::at(0)), R3 => Entry(R1, Offset::at(0))];
         let found = comparators_with_body(&[(20, &[(24, Call::Internal(10), regs)])], 10);
         assert_eq!(
             found[&20],
@@ -582,7 +581,7 @@ mod tests {
     #[test]
     fn one_argument_compared_with_something_of_the_function_s_own() {
         // 20 passes its r4 to 10's r3, and a buffer of its own to 10's r2: only r4 is compared.
-        let regs = regs![R2 => Val::Stack(At(-64)), R3 => Entry(R4, At(0))];
+        let regs = regs![R2 => Val::Stack(Offset::at(-64)), R3 => Entry(R4, Offset::at(0))];
         let found = comparators_with_body(&[(20, &[(24, Call::Internal(10), regs)])], 10);
         assert_eq!(found[&20], [fact(R4, 0, Len::Fixed(32))].into());
     }
@@ -590,8 +589,8 @@ mod tests {
     #[test]
     fn a_wrapper_of_a_wrapper_at_a_lower_index() {
         // 0 calls 20 calls 10: found on the second pass.
-        let to_20 = regs![R2 => Entry(R1, At(0)), R3 => Entry(R2, At(0))];
-        let to_10 = regs![R2 => Entry(R2, At(0)), R3 => Entry(R3, At(0))];
+        let to_20 = regs![R2 => Entry(R1, Offset::at(0)), R3 => Entry(R2, Offset::at(0))];
+        let to_10 = regs![R2 => Entry(R2, Offset::at(0)), R3 => Entry(R3, Offset::at(0))];
         let found = comparators_with_body(
             &[
                 (0, &[(3, Call::Internal(20), to_20)]),
@@ -610,9 +609,9 @@ mod tests {
     fn facts_from_a_later_pass_are_added_to_a_function_already_found() {
         // 0 calls memcmp with its r1 (found on the first pass), and 20 with its r2. 20 calls 10
         // further down, so it is found later in the same pass, and 0 gains r2 on the next one.
-        let memcmp_r1 = regs![R1 => Entry(R1, At(0)), R3 => consts(32)];
-        let to_20 = regs![R2 => Entry(R2, At(0))];
-        let to_10 = regs![R2 => Entry(R2, At(0))];
+        let memcmp_r1 = regs![R1 => Entry(R1, Offset::at(0)), R3 => consts(32)];
+        let to_20 = regs![R2 => Entry(R2, Offset::at(0))];
+        let to_10 = regs![R2 => Entry(R2, Offset::at(0))];
         let found = comparators_with_body(
             &[
                 (
@@ -631,13 +630,13 @@ mod tests {
 
     /// What register `r` points to on entry.
     fn pointee(r: Reg) -> Val {
-        Val::Loaded(Place::Arg(r, At(0)))
+        Val::Loaded(Place::Arg(r, Offset::at(0)))
     }
 
     #[test]
     fn passing_what_an_argument_points_to_adds_a_pointer_load() {
         // 20 passes *r2 to 10's r2, and its own r3 to 10's r3.
-        let regs = regs![R2 => pointee(R2), R3 => Entry(R3, At(0))];
+        let regs = regs![R2 => pointee(R2), R3 => Entry(R3, Offset::at(0))];
         let found = comparators_with_body(&[(20, &[(24, Call::Internal(10), regs)])], 10);
         assert_eq!(
             found[&20],
@@ -663,8 +662,8 @@ mod tests {
     #[test]
     fn only_the_function_s_own_arguments_are_compared() {
         // 20 passes a constant and a stack buffer; 30 passes a constant and its own r1.
-        let none = regs![R2 => consts(5), R3 => Val::Stack(At(-64))];
-        let one = regs![R2 => consts(5), R3 => Entry(R1, At(0))];
+        let none = regs![R2 => consts(5), R3 => Val::Stack(Offset::at(-64))];
+        let one = regs![R2 => consts(5), R3 => Entry(R1, Offset::at(0))];
         let found = comparators_with_body(
             &[
                 (20, &[(24, Call::Internal(10), none)]),
@@ -686,7 +685,7 @@ mod tests {
     }
 
     fn arg(r: Reg, off: i64) -> Val {
-        Val::Loaded(Place::Arg(r, At(off)))
+        Val::Loaded(Place::Arg(r, Offset::at(off)))
     }
 
     #[test]

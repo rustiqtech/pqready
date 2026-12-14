@@ -35,31 +35,7 @@ pub const MAX_SET: usize = 16;
 
 pub type ConstSet = BTreeSet<i64>;
 
-/// Bytes past where a base address points.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Offset {
-    At(i64),
-    /// Not known: after a loop advances the address, or a value not known is added to it. The
-    /// address is assumed to stay in the same memory.
-    Any,
-}
-
-use Offset::{Any, At};
-
-impl Offset {
-    /// `delta` bytes further.
-    pub fn add(self, delta: i64) -> Offset {
-        match self {
-            At(k) => At(k.wrapping_add(delta)),
-            Any => Any,
-        }
-    }
-
-    /// The offset on either of two paths.
-    fn join(self, other: Offset) -> Offset {
-        if self == other { self } else { Any }
-    }
-}
+pub use crate::offset::Offset;
 
 /// An address the function can name.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -88,17 +64,50 @@ impl Place {
         }
     }
 
+    /// The offset past the base, if known.
+    #[inline]
+    pub const fn offset_at(self) -> Option<i64> {
+        match self {
+            Place::Frame(o) | Place::Arg(_, o) => o.exact(),
+        }
+    }
+
     /// Whether the offset is known.
-    pub fn has_known_offset(self) -> bool {
-        matches!(self, Place::Frame(At(_)) | Place::Arg(_, At(_)))
+    #[inline]
+    pub const fn has_known_offset(self) -> bool {
+        self.offset_at().is_some()
+    }
+
+    /// The frame offset, if this is a place in the frame at a known offset.
+    #[inline]
+    pub const fn frame_at(self) -> Option<i64> {
+        match self {
+            Place::Frame(o) => o.exact(),
+            Place::Arg(..) => None,
+        }
+    }
+
+    /// Whether both are in the same memory: the frame, or the same register's.
+    fn same_base(self, other: Place) -> bool {
+        match (self, other) {
+            (Place::Frame(_), Place::Frame(_)) => true,
+            (Place::Arg(r, _), Place::Arg(s, _)) => r == s,
+            _ => false,
+        }
     }
 
     /// Whether this place is one of the `len` bytes from `start`: the same base, and an offset
     /// known to be in range.
     pub fn within(self, start: Place, len: i64) -> bool {
         match (self, start) {
-            (Place::Frame(At(k)), Place::Frame(At(s))) => (s..s + len).contains(&k),
-            (Place::Arg(i, At(k)), Place::Arg(j, At(s))) => i == j && (s..s + len).contains(&k),
+            (Place::Frame(a), Place::Frame(b)) | (Place::Arg(_, a), Place::Arg(_, b))
+                if self.same_base(start) =>
+            {
+                match (a.exact(), b.exact()) {
+                    (Some(k), Some(s)) => (s..s + len).contains(&k),
+                    _ => false,
+                }
+            }
             _ => false,
         }
     }
@@ -126,6 +135,27 @@ impl Val {
         match self {
             Val::Stack(o) => Some(Place::Frame(*o)),
             Val::Entry(r, o) => Some(Place::Arg(*r, *o)),
+            _ => None,
+        }
+    }
+
+    /// The frame offset, if this is a stack address at a known offset.
+    #[inline]
+    pub const fn stack_at(&self) -> Option<i64> {
+        match self {
+            Val::Stack(o) => o.exact(),
+            _ => None,
+        }
+    }
+
+    /// The register and offset, if this is a register on entry plus a known offset.
+    #[inline]
+    pub const fn entry_at(&self) -> Option<(Reg, i64)> {
+        match self {
+            Val::Entry(r, o) => match o.exact() {
+                Some(k) => Some((*r, k)),
+                None => None,
+            },
             _ => None,
         }
     }
@@ -266,20 +296,25 @@ fn join_slots<K: Ord + Clone>(cur: &mut OrdMap<K, Val>, new: &OrdMap<K, Val>) ->
     changed
 }
 
-/// Forget the argument-memory slots a write may overwrite. The write covers `len` bytes from
-/// `start` (None: everything from `start` up) in the memory register `through` points to on
-/// entry. That forgets the slots of the same register that overlap it (all of them when `start`
-/// is not known), and all slots of the other registers, since their memory may be the same. With
-/// `through` None, the address written to is not known, so every slot is forgotten.
+/// Whether the 8-byte slot at `k` overlaps the bytes from `lo` to `end` (None: no bound).
+fn overlaps(k: i64, (lo, end): (Option<i64>, Option<i64>)) -> bool {
+    lo.is_none_or(|lo| k.saturating_add(8) > lo) && end.is_none_or(|end| k < end)
+}
+
+/// Forget the argument-memory slots a write may overwrite. The write covers `len` bytes (None:
+/// unbounded) from `start` in the memory register `through` points to on entry. That forgets the
+/// slots of the same register it may overlap (see `Offset::bytes`), and all slots of the other
+/// registers, since their memory may be the same. With `through` None, the address written to is
+/// not known, so every slot is forgotten.
 fn forget_args(args: &mut ArgSlots, through: Option<Reg>, start: Offset, len: Option<i64>) {
-    let (Some(r), At(start)) = (through, start) else {
+    let Some(r) = through else {
         args.clear();
         return;
     };
-    let end = len.map_or(i64::MAX, |n| start.saturating_add(n));
+    let bytes = start.bytes(len);
     let overlapping: Vec<(Reg, i64)> = args
         .keys()
-        .filter(|&&(s, k)| s != r || (k.saturating_add(8) > start && k < end))
+        .filter(|&&(s, k)| s != r || overlaps(k, bytes))
         .copied()
         .collect();
     for key in overlapping {
@@ -287,26 +322,23 @@ fn forget_args(args: &mut ArgSlots, through: Option<Reg>, start: Offset, len: Op
     }
 }
 
-/// Forget the slots overlapping `len` bytes from frame offset `start`, or, with no length,
-/// everything from `start` up.
-fn forget(slots: &mut Slots, start: i64, len: Option<i64>) {
+/// Forget the stack slots a write of `len` bytes (None: unbounded) from frame offset `start` may
+/// overlap (see `Offset::bytes`).
+fn forget_from(slots: &mut Slots, start: Offset, len: Option<i64>) {
+    use std::ops::Bound::{Excluded, Included, Unbounded};
+    let (lo, end) = start.bytes(len);
     // A slot at `k` covers `k..k + 8`, so it overlaps when it starts less than 8 bytes before
-    // `start`, and before the end.
-    let end = len.map_or(i64::MAX, |n| start.saturating_add(n));
-    let overlapping: Vec<i64> = slots
-        .range(start.saturating_sub(7)..end)
-        .map(|(&k, _)| k)
-        .collect();
+    // `lo`, and before the end.
+    let from = lo.map_or(Unbounded, |lo| Included(lo.saturating_sub(7)));
+    let to = end.map_or(Unbounded, Excluded);
+    if let (Included(a), Excluded(b)) = (from, to)
+        && a >= b
+    {
+        return;
+    }
+    let overlapping: Vec<i64> = slots.range((from, to)).map(|(&k, _)| k).collect();
     for k in overlapping {
         slots.remove(&k);
-    }
-}
-
-/// `forget` from a stack offset that may not be known: then every slot.
-fn forget_from(slots: &mut Slots, start: Offset, len: Option<i64>) {
-    match start {
-        At(k) => forget(slots, k, len),
-        Any => slots.clear(),
     }
 }
 
@@ -390,14 +422,10 @@ fn transfer(i: &Instr, st: &State, code: &Code, call: Option<&Call>, writes: &Wr
             // through a pointer does.
             if let Writes::Known(_, values) = writes {
                 for (&(r, off), &v) in values {
-                    match s[r] {
-                        Val::Stack(At(k)) => {
-                            slots.insert(k.wrapping_add(off), consts(v));
-                        }
-                        Val::Entry(e, At(k)) => {
-                            args.insert((e, k.wrapping_add(off)), consts(v));
-                        }
-                        _ => {}
+                    if let Some(k) = s[r].stack_at() {
+                        slots.insert(k.wrapping_add(off), consts(v));
+                    } else if let Some((e, k)) = s[r].entry_at() {
+                        args.insert((e, k.wrapping_add(off)), consts(v));
                     }
                 }
             }
@@ -448,13 +476,13 @@ fn transfer(i: &Instr, st: &State, code: &Code, call: Option<&Call>, writes: &Wr
             ) {
                 (true, Some(size), Val::Stack(o)) => {
                     forget_from(slots, o, Some(i64::from(size)));
-                    if let (8, At(k)) = (size, o) {
+                    if let (8, Some(k)) = (size, o.exact()) {
                         slots.insert(k, value());
                     }
                 }
                 (true, Some(size), Val::Entry(r, o)) => {
                     forget_args(args, Some(r), o, Some(i64::from(size)));
-                    if let (8, At(k)) = (size, o) {
+                    if let (8, Some(k)) = (size, o.exact()) {
                         args.insert((r, k), value());
                     }
                 }
@@ -465,10 +493,14 @@ fn transfer(i: &Instr, st: &State, code: &Code, call: Option<&Call>, writes: &Wr
         // place it was read from.
         opc if writable && model_alu && load_size(opc).is_some() => {
             let place = offset(&get(i.src), i64::from(i.off)).place();
-            o[d] = match (place, load_size(opc)) {
-                (Some(Place::Frame(At(k))), Some(8)) if slots.contains_key(&k) => slots[&k].clone(),
-                (Some(p), _) => Val::Loaded(p),
-                (None, _) => Val::Unknown,
+            let known = place
+                .and_then(Place::frame_at)
+                .filter(|_| load_size(opc) == Some(8))
+                .and_then(|k| slots.get(&k));
+            o[d] = match (known, place) {
+                (Some(v), _) => v.clone(),
+                (None, Some(p)) => Val::Loaded(p),
+                (None, None) => Val::Unknown,
             }
         }
         _ if writable => o[d] = Val::Unknown,
@@ -559,10 +591,7 @@ impl FnSnapshots {
 
     /// What the 8-byte stack slot at `place` holds just before call `site`, if known there.
     pub fn slot_at_call(&self, site: usize, place: Place) -> Option<Val> {
-        match place {
-            Place::Frame(At(k)) => self.call_slots.get(&site)?.get(&k).cloned(),
-            Place::Frame(Any) | Place::Arg(..) => None,
-        }
+        self.call_slots.get(&site)?.get(&place.frame_at()?).cloned()
     }
 }
 
@@ -620,20 +649,14 @@ fn record(code: &Code, calls: &Calls, idx: usize, st: &State, raw: &mut RawSnaps
         // ID built on the stack) above any other register.
         let mut known = BTreeMap::new();
         for (r, v) in args.set() {
-            if let Val::Stack(At(k)) = *v {
+            if let Some(k) = v.stack_at() {
                 let window = if r == R1 { CALL_MEMORY } else { KEY_MEMORY };
                 known.extend(st.slots.range(k..k + window).map(|(&k, v)| (k, v.clone())));
             }
         }
         // One level deeper: the key a recorded slot points to, for arguments passed as a pointer to
         // a pointer (`&&Pubkey`).
-        let pointed: Vec<i64> = known
-            .values()
-            .filter_map(|v| match v {
-                Val::Stack(At(k)) => Some(*k),
-                _ => None,
-            })
-            .collect();
+        let pointed: Vec<i64> = known.values().filter_map(Val::stack_at).collect();
         for k in pointed {
             known.extend(
                 st.slots
@@ -679,9 +702,9 @@ pub fn analyze_function<'a>(
 ) -> FnInfo {
     let mut init = Regs::default();
     for r in Reg::inputs() {
-        init[r] = Val::Entry(r, At(0));
+        init[r] = Val::Entry(r, Offset::ZERO);
     }
-    init[R10] = Val::Stack(At(0));
+    init[R10] = Val::Stack(Offset::ZERO);
     let init = State {
         regs: init,
         slots: OrdMap::new(),
@@ -781,7 +804,7 @@ type EntryVals = Regs<Option<ConstSet>>;
 fn resolve(v: &Val, ev: &EntryVals) -> Option<ConstSet> {
     match v {
         Val::Consts(s) => Some(s.clone()),
-        Val::Entry(r, At(0)) => ev[*r].clone(),
+        Val::Entry(r, Offset::ZERO) => ev[*r].clone(),
         // An argument plus an offset could resolve to the callers' constants plus the offset.
         // Left unresolved for now, so that existing results do not change.
         Val::Entry(_, _) => None,
@@ -1091,8 +1114,10 @@ fn add_sets(a: &Val, b: &Val) -> Val {
         (Val::Consts(_), Val::Consts(_)) => Val::Unknown,
         // An index added to an address: in an indexed loop, say. An argument added to a stack
         // address is such an index; of two arguments, either may be the address.
-        (Val::Stack(_), n) | (n, Val::Stack(_)) if !matches!(n, Val::Stack(_)) => Val::Stack(Any),
-        (Val::Entry(r, _), n) | (n, Val::Entry(r, _)) if !address(n) => Val::Entry(*r, Any),
+        (Val::Stack(_), n) | (n, Val::Stack(_)) if !matches!(n, Val::Stack(_)) => {
+            Val::Stack(Offset::ANY)
+        }
+        (Val::Entry(r, _), n) | (n, Val::Entry(r, _)) if !address(n) => Val::Entry(*r, Offset::ANY),
         _ => derived(a, b),
     }
 }
@@ -1100,7 +1125,6 @@ fn add_sets(a: &Val, b: &Val) -> Val {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::constprop::Offset::{Any, At};
     use crate::forwarding::{ComparedArg, Len};
     use crate::registers::*;
     use crate::sbpf::{Code, RelocCalls, classify_calls};
@@ -1604,7 +1628,7 @@ mod tests {
         let w = &r.snapshots[&at_slot(&code, 5)];
         assert_eq!(
             w.raw_calls[&at_slot(&code, 8)],
-            on_entry().with(R8, Val::Entry(R2, At(0)))
+            on_entry().with(R8, Val::Entry(R2, Offset::at(0)))
         );
         // Resolved through the caller, r2 and r3 are the constants it passed.
         let site = &w.calls[&at_slot(&code, 8)];
@@ -1628,7 +1652,7 @@ mod tests {
         let w = &r.snapshots[&at_slot(&code, 2)];
         assert_eq!(
             w.raw_calls[&at_slot(&code, 3)],
-            on_entry().with(R2, Val::Entry(R2, At(8)))
+            on_entry().with(R2, Val::Entry(R2, Offset::at(8)))
         );
     }
 
@@ -1636,7 +1660,7 @@ mod tests {
     fn on_entry() -> Regs<Val> {
         let mut regs = Regs::default();
         for r in Reg::inputs() {
-            regs[r] = Val::Entry(r, At(0));
+            regs[r] = Val::Entry(r, Offset::at(0));
         }
         regs
     }
@@ -1662,8 +1686,8 @@ mod tests {
             instr(sbpf::OP_ADD64_REG, 2, 4, 0, 0),
             syscall(CURVE),
         ];
-        assert_eq!(raw_before_last(&prog, R1), Val::Stack(At(-64)));
-        assert_eq!(raw_before_last(&prog, R2), Val::Stack(At(16)));
+        assert_eq!(raw_before_last(&prog, R1), Val::Stack(Offset::at(-64)));
+        assert_eq!(raw_before_last(&prog, R2), Val::Stack(Offset::at(16)));
     }
 
     #[test]
@@ -1673,7 +1697,7 @@ mod tests {
             instr(sbpf::OP_MOV64_REG, 1, 10, 0, 0),
             syscall(CURVE),
         ];
-        assert_eq!(raw_before_last(&prog, R1), Val::Stack(At(-32)));
+        assert_eq!(raw_before_last(&prog, R1), Val::Stack(Offset::at(-32)));
     }
 
     #[test]
@@ -1692,14 +1716,17 @@ mod tests {
     }
 
     #[test]
-    fn different_stack_addresses_join_to_somewhere_on_the_stack() {
+    fn different_stack_addresses_join_to_their_bounds() {
         let prog = [
             instr(sbpf::OP_MOV64_REG, 1, 10, 0, 0), // 0
             instr(0x15, 2, 0, 1, 0),                // 1: if r2 == 0 goto 3
             instr(sbpf::OP_ADD64_IMM, 1, 0, 0, -8), // 2
             syscall(CURVE),                         // 3
         ];
-        assert_eq!(raw_before_last(&prog, R1), Val::Stack(Any));
+        assert_eq!(
+            raw_before_last(&prog, R1),
+            Val::Stack(range(Some(-8), Some(0)))
+        );
     }
 
     #[test]
@@ -1717,7 +1744,7 @@ mod tests {
         let info = analyze_function(&code, &calls, 0, &|_| None);
         assert_eq!(
             info.raw.stores[&2],
-            (Val::Stack(At(-48)), Val::Stack(At(-32)), 8)
+            (Val::Stack(Offset::at(-48)), Val::Stack(Offset::at(-32)), 8)
         );
     }
 
@@ -1749,13 +1776,21 @@ mod tests {
         let stores = analyze_function(&code, &calls, 0, &|_| None).raw.stores;
         assert_eq!(
             stores[&1],
-            (Val::Stack(At(-15)), Val::Loaded(Place::Frame(At(-72))), 1)
+            (
+                Val::Stack(Offset::at(-15)),
+                Val::Loaded(Place::Frame(Offset::at(-72))),
+                1
+            )
         );
         assert_eq!(
             stores[&3],
-            (Val::Stack(At(-14)), Val::Loaded(Place::Arg(R3, At(4))), 1)
+            (
+                Val::Stack(Offset::at(-14)),
+                Val::Loaded(Place::Arg(R3, Offset::at(4))),
+                1
+            )
         );
-        assert_eq!(stores[&6], (Val::Stack(At(-13)), Val::Unknown, 1));
+        assert_eq!(stores[&6], (Val::Stack(Offset::at(-13)), Val::Unknown, 1));
     }
 
     #[test]
@@ -1805,8 +1840,8 @@ mod tests {
             mov(1, 0),
             syscall(CURVE),
         ]);
-        assert_eq!(regs[R2], Val::Stack(At(-8)));
-        assert_eq!(slots[&-8], Val::Stack(At(-64)));
+        assert_eq!(regs[R2], Val::Stack(Offset::at(-8)));
+        assert_eq!(slots[&-8], Val::Stack(Offset::at(-64)));
         assert_eq!(slots[&-64], consts(7));
     }
 
@@ -1820,7 +1855,7 @@ mod tests {
             instr(LDXDW, 2, 10, -8, 0), // reload into r2
             syscall(CURVE),
         ]);
-        assert_eq!(regs[R2], Val::Stack(At(-64)));
+        assert_eq!(regs[R2], Val::Stack(Offset::at(-64)));
     }
 
     #[test]
@@ -1832,7 +1867,7 @@ mod tests {
             instr(LDXDW, 2, 10, -8, 0),
             syscall(CURVE),
         ]);
-        assert_eq!(regs[R2], Val::Loaded(Place::Frame(At(-8))));
+        assert_eq!(regs[R2], Val::Loaded(Place::Frame(Offset::at(-8))));
     }
 
     #[test]
@@ -1844,7 +1879,7 @@ mod tests {
             instr(LDXDW, 2, 10, -8, 0), // 3
             syscall(CURVE),             // 4
         ]);
-        assert_eq!(regs[R2], Val::Loaded(Place::Frame(At(-8))));
+        assert_eq!(regs[R2], Val::Loaded(Place::Frame(Offset::at(-8))));
     }
 
     #[test]
@@ -1864,7 +1899,7 @@ mod tests {
         ];
         let (regs, _) = at_last_call(&prog);
         assert_eq!(regs[R1], consts(7));
-        assert_eq!(regs[R2], Val::Loaded(Place::Frame(At(-24))));
+        assert_eq!(regs[R2], Val::Loaded(Place::Frame(Offset::at(-24))));
     }
 
     #[test]
@@ -1890,7 +1925,7 @@ mod tests {
         let site = &raw.calls[&8];
         assert_eq!(
             [&site[R1], &site[R2]],
-            [&consts(7), &Val::Loaded(Place::Frame(At(-16)))]
+            [&consts(7), &Val::Loaded(Place::Frame(Offset::at(-16)))]
         );
     }
 
@@ -1939,7 +1974,7 @@ mod tests {
     #[test]
     fn a_copy_over_a_slot_forgets_it() {
         let (r2, _) = spill_across(64, &memcpy_wrapper());
-        assert_eq!(r2, Val::Loaded(Place::Frame(At(-16))));
+        assert_eq!(r2, Val::Loaded(Place::Frame(Offset::at(-16))));
     }
 
     #[test]
@@ -1949,7 +1984,7 @@ mod tests {
             0,
             &[instr(LDXDW, 1, 1, 0, 0), instr(0x7a, 1, 0, 0, 1), exit()],
         );
-        assert_eq!(r2, Val::Loaded(Place::Frame(At(-16))));
+        assert_eq!(r2, Val::Loaded(Place::Frame(Offset::at(-16))));
         assert_eq!(r.summaries[&12], Writes::Unknown);
     }
 
@@ -2064,7 +2099,7 @@ mod tests {
         assert!(values.is_empty());
         assert_eq!(
             r.snapshots[&0].raw_calls[&5][R2],
-            Val::Loaded(Place::Frame(At(-32)))
+            Val::Loaded(Place::Frame(Offset::at(-32)))
         );
     }
 
@@ -2104,7 +2139,7 @@ mod tests {
             ],
         );
         assert_eq!(r.summaries[&12], Writes::Unknown);
-        assert_eq!(r2, Val::Loaded(Place::Frame(At(-16))));
+        assert_eq!(r2, Val::Loaded(Place::Frame(Offset::at(-16))));
     }
 
     #[test]
@@ -2121,7 +2156,7 @@ mod tests {
         ]);
         assert_eq!(
             slots,
-            [(-32, Val::Stack(At(-64))), (-24, consts(32))].into()
+            [(-32, Val::Stack(Offset::at(-64))), (-24, consts(32))].into()
         );
     }
 
@@ -2146,7 +2181,7 @@ mod tests {
     fn joining_a_state_that_shares_everything_changes_nothing() {
         let mut cur = state(
             &[(R1, consts(7))],
-            &[(-8, consts(1)), (-16, Val::Stack(At(-64)))],
+            &[(-8, consts(1)), (-16, Val::Stack(Offset::at(-64)))],
         );
         let new = State {
             regs: cur.regs.clone(),
@@ -2166,11 +2201,11 @@ mod tests {
 
     #[test]
     fn registers_are_joined() {
-        let mut cur = state(&[(R1, consts(1)), (R2, Val::Stack(At(-8)))], &[]);
-        let new = state(&[(R1, consts(2)), (R2, Val::Stack(At(-16)))], &[]);
+        let mut cur = state(&[(R1, consts(1)), (R2, Val::Stack(Offset::at(-8)))], &[]);
+        let new = state(&[(R1, consts(2)), (R2, Val::Stack(Offset::at(-16)))], &[]);
         assert!(cur.join_into(&new));
         assert_eq!(cur.regs[R1], consts_of(&[1, 2]));
-        assert_eq!(cur.regs[R2], Val::Stack(Any));
+        assert_eq!(cur.regs[R2], Val::Stack(range(Some(-16), Some(-8))));
     }
 
     #[test]
@@ -2191,13 +2226,20 @@ mod tests {
 
     #[test]
     fn differing_slots_are_joined_or_dropped() {
-        let mut cur = state(&[], &[(-8, consts(1)), (-16, Val::Stack(At(-64)))]);
-        let new = state(&[], &[(-8, consts(2)), (-16, Val::Stack(At(-72)))]);
+        let mut cur = state(&[], &[(-8, consts(1)), (-16, Val::Stack(Offset::at(-64)))]);
+        let new = state(&[], &[(-8, consts(2)), (-16, Val::Stack(Offset::at(-72)))]);
         assert!(cur.join_into(&new));
-        // Constants join into a set; two different stack addresses into one somewhere on the stack.
+        // Constants join into a set; two different stack addresses into one between them.
         assert_eq!(
             cur.slots,
-            state(&[], &[(-8, consts_of(&[1, 2])), (-16, Val::Stack(Any))]).slots
+            state(
+                &[],
+                &[
+                    (-8, consts_of(&[1, 2])),
+                    (-16, Val::Stack(range(Some(-72), Some(-64))))
+                ]
+            )
+            .slots
         );
     }
 
@@ -2420,6 +2462,97 @@ mod tests {
         assert!(compares(&prog).is_empty());
     }
 
+    /// The offset with these bounds, written as a range: `range(Some(0), Some(8))` is `0..=8`.
+    fn range(lo: Option<i64>, hi: Option<i64>) -> Offset {
+        Offset::between(lo, hi).expect("valid bounds")
+    }
+
+    /// The registers at the call after a loop moving r7 (from r2) by `step` while *r7 != 0.
+    fn after_a_loop_moving_r7(step: i32) -> Val {
+        let prog = [
+            instr(sbpf::OP_MOV64_REG, 7, 2, 0, 0),    // 0: r7 = r2
+            instr(LDXDW, 4, 7, 0, 0),                 // 1: r4 = *r7
+            instr(sbpf::OP_ADD64_IMM, 7, 0, 0, step), // 2
+            instr(0x55, 4, 0, -3, 0),                 // 3: if r4 != 0 goto 1
+            instr(sbpf::OP_MOV64_REG, 1, 7, 0, 0),    // 4: r1 = r7
+            syscall(CURVE),                           // 5
+        ];
+        raw_before_last(&prog, R1)
+    }
+
+    #[test]
+    fn a_pointer_moved_up_in_a_loop_is_at_least_its_start() {
+        assert_eq!(
+            after_a_loop_moving_r7(8),
+            Val::Entry(R2, range(Some(8), None))
+        );
+    }
+
+    #[test]
+    fn a_pointer_moved_down_in_a_loop_is_at_most_its_start() {
+        assert_eq!(
+            after_a_loop_moving_r7(-8),
+            Val::Entry(R2, range(None, Some(-8)))
+        );
+    }
+
+    #[test]
+    fn a_buffer_filled_in_a_loop_keeps_the_slots_below_it() {
+        // *(r10 - 80) = 7 and *(r10 - 8) = 7; zero 8 bytes at a time from r10 - 64 up while r2 != 0;
+        // then r2 = *(r10 - 80), r3 = *(r10 - 8).
+        let prog = [
+            mov(6, 7),                               // 0
+            instr(STXDW, 10, 6, -80, 0),             // 1
+            instr(STXDW, 10, 6, -8, 0),              // 2
+            instr(sbpf::OP_MOV64_REG, 1, 10, 0, 0),  // 3
+            instr(sbpf::OP_ADD64_IMM, 1, 0, 0, -64), // 4
+            instr(0x7a, 1, 0, 0, 0),                 // 5: *r1 = 0
+            instr(sbpf::OP_ADD64_IMM, 1, 0, 0, 8),   // 6
+            instr(sbpf::OP_ADD64_IMM, 2, 0, 0, -1),  // 7
+            instr(0x55, 2, 0, -4, 0),                // 8: if r2 != 0 goto 5
+            instr(LDXDW, 2, 10, -80, 0),             // 9
+            instr(LDXDW, 3, 10, -8, 0),              // 10
+            syscall(CURVE),                          // 11
+        ];
+        assert_eq!(raw_before_last(&prog, R2), consts(7));
+        assert_eq!(
+            raw_before_last(&prog, R3),
+            Val::Loaded(Place::Frame(Offset::at(-8)))
+        );
+    }
+
+    #[test]
+    fn a_buffer_filled_in_a_loop_through_an_argument_is_a_known_write() {
+        // memset-like: *(u8 *)r1 = 0, r1 += 1, r2 -= 1, while r2 != 0. Its caller (the wrapper at
+        // 12, passing its own r1 + 16) writes from 16 up through its r1.
+        let (_, r) = spill_across(
+            0,
+            &[
+                instr(sbpf::OP_ADD64_IMM, 1, 0, 0, 16), // 12
+                call_to(13, 15),                        // 13
+                exit(),                                 // 14
+                instr(0x72, 1, 0, 0, 0),                // 15: *(u8 *)r1 = 0
+                instr(sbpf::OP_ADD64_IMM, 1, 0, 0, 1),  // 16
+                instr(sbpf::OP_ADD64_IMM, 2, 0, 0, -1), // 17
+                instr(0x55, 2, 0, -4, 0),               // 18: if r2 != 0 goto 15
+                exit(),                                 // 19
+            ],
+        );
+        let from = |offset| {
+            Writes::Known(
+                [writes::Write {
+                    reg: R1,
+                    offset,
+                    len: WriteLen::Unbounded,
+                }]
+                .into(),
+                Values::new(),
+            )
+        };
+        assert_eq!(r.summaries[&15], from(0));
+        assert_eq!(r.summaries[&12], from(16));
+    }
+
     #[test]
     fn a_store_somewhere_on_the_stack_forgets_every_slot() {
         // *(r10 - 8) = 7; r1 = r10 - 64 + r2 (an index); *r1 = 0; then r2 = *(r10 - 8).
@@ -2433,10 +2566,10 @@ mod tests {
             instr(LDXDW, 2, 10, -8, 0),
             syscall(CURVE),
         ];
-        assert_eq!(raw_before_last(&prog, R1), Val::Stack(Any));
+        assert_eq!(raw_before_last(&prog, R1), Val::Stack(Offset::ANY));
         assert_eq!(
             raw_before_last(&prog, R2),
-            Val::Loaded(Place::Frame(At(-8)))
+            Val::Loaded(Place::Frame(Offset::at(-8)))
         );
     }
 
@@ -2453,7 +2586,7 @@ mod tests {
             syscall(CURVE),
         ];
         assert_eq!(raw_before_last(&prog, R1), Val::From(R3));
-        assert_eq!(raw_before_last(&prog, R2), Val::Entry(R4, Any));
+        assert_eq!(raw_before_last(&prog, R2), Val::Entry(R4, Offset::ANY));
     }
 
     #[test]
