@@ -2,7 +2,7 @@
 
 use crate::{
     constprop::{ConstSet, FnSnapshots, Offset, Place, Val},
-    forwarding::{self, ComparedArg, ComparedArgs, Len},
+    forwarding::{self, ArgMemory, ComparedArgs, Len},
     keys,
     regions::DataRegion,
     registers::{R1, R2, R3, Reg, Regs},
@@ -111,6 +111,17 @@ pub struct LocatedId {
     pub addresses: BTreeSet<u64>,
     pub chunks: [i64; 4],
     pub in_file: bool,
+}
+
+impl LocatedId {
+    /// The ID's 32 bytes.
+    pub fn bytes(&self) -> [u8; 32] {
+        let mut key = [0u8; 32];
+        for (word, chunk) in key.chunks_exact_mut(8).zip(self.chunks) {
+            word.copy_from_slice(&chunk.to_le_bytes());
+        }
+        key
+    }
 }
 
 pub fn locate_ids(
@@ -222,6 +233,7 @@ pub fn region_facts(
     snapshots: &BTreeMap<usize, FnSnapshots>,
     calls: &Calls,
     comparators: &BTreeMap<usize, ComparedArgs>,
+    regions: &[DataRegion],
 ) -> IdFacts {
     const REGISTER_PAIRS: [(Reg, Reg); 6] =
         [(R1, R2), (R1, R3), (R2, R1), (R2, R3), (R3, R1), (R3, R2)];
@@ -235,6 +247,7 @@ pub fn region_facts(
             .any(|&a| s.range(a..a + 32).next().is_some())
     };
     let chunk_set: ConstSet = id.chunks.into();
+    let id_bytes = id.bytes();
     let length_32 = ConstSet::from([32]);
     // The arguments a call compares: `sol_memcmp_`'s, or a comparing function's.
     let compared_at = |site: &usize| match calls.get(site) {
@@ -243,32 +256,9 @@ pub fn region_facts(
         _ => ComparedArgs::new(),
     };
 
-    // The ID's four chunks, in order, in the 8-byte stack slots from frame offset `k` at the call:
-    // the ID assembled on the stack.
-    let chunks_at = |fs: &FnSnapshots, site: usize, k: i64| {
-        (0..4).all(|i| {
-            fs.slot_at_call(site, Place::Frame(Offset::at(k + 8 * i)))
-                .and_then(|v| v.single())
-                == Some(id.chunks[i as usize])
-        })
-    };
-    // Register `r`, after `derefs` pointer loads, reaches the ID: one of its data addresses, or its
-    // copy on the stack. With one load, `r` is a stack address whose slot holds such a pointer.
-    let holds_id =
-        |fs: &FnSnapshots, site: usize, regs: &Regs<Option<ConstSet>>, r: Reg, derefs: u8| {
-            let arg = fs.raw_calls.get(&site).map(|args| &args[r]);
-            let stack = arg.and_then(Val::stack_at);
-            match (derefs, stack) {
-                (0, Some(k)) => chunks_at(fs, site, k),
-                (0, None) => holds_address(&regs[r]),
-                (1, Some(k)) => match fs.slot_at_call(site, Place::Frame(Offset::at(k))) {
-                    Some(Val::Consts(s)) => !s.is_disjoint(&addresses),
-                    Some(v) => v.stack_at().is_some_and(|p| chunks_at(fs, site, p)),
-                    None => false,
-                },
-                _ => false,
-            }
-        };
+    // The ID assembled on the stack, in the 8-byte slots from frame offset `k` at the call.
+    let id_on_stack_at =
+        |fs: &FnSnapshots, site: usize, k: i64| fs.key_on_stack(site, k) == Some(id_bytes);
     // The 32-byte entry at frame offset `k` at the call: Some(Some(words)) when all four 8-byte
     // slots hold one known constant, Some(None) when only some do, None when none does.
     let entry_at = |fs: &FnSnapshots, site: usize, k: i64| {
@@ -319,13 +309,14 @@ pub fn region_facts(
             has_id && others >= MIN_STACK_KEY_LIST_OTHERS
         })
     };
-    let compares_32 = |c: ComparedArg, regs: &Regs<Option<ConstSet>>| match c.len {
+    let compares_32 = |c: ArgMemory, regs: &Regs<Option<ConstSet>>| match c.len {
         Len::Fixed(n) => n == 32,
         Len::Reg(r) => regs[r].as_ref() == Some(&length_32),
     };
     let is_compared =
-        |fs: &FnSnapshots, site: usize, regs: &Regs<Option<ConstSet>>, c: ComparedArg| {
-            holds_id(fs, site, regs, c.reg, c.derefs) && compares_32(c, regs)
+        |fs: &FnSnapshots, site: usize, regs: &Regs<Option<ConstSet>>, c: ArgMemory| {
+            compares_32(c, regs)
+                && forwarding::keys_at(fs, site, regs, c, regions).contains(&id_bytes)
         };
 
     let step = |mut facts: IdFacts, fs: &FnSnapshots| {
@@ -358,7 +349,7 @@ pub fn region_facts(
                     && REGISTER_PAIRS.into_iter().any(|(r1, r2)| {
                         holds_address(&regs[r1])
                             && regs[r2].as_ref() == Some(&length_32)
-                            && !compared.iter().any(|c| c.reg == r1)
+                            && !compared.iter().any(|c| c.reg == r1 && c.offset == 0)
                     })
             })
             .count();
@@ -430,12 +421,15 @@ pub fn region_facts(
             .iter()
             .filter(|(site, regs)| {
                 let args = compared_at(site);
-                let open = |c: &ComparedArg| {
+                let open = |c: &ArgMemory| {
                     let length_open = match c.len {
                         Len::Fixed(n) => n == 32,
                         Len::Reg(r) => regs[r].as_ref().is_none_or(|l| *l == length_32),
                     };
-                    length_open && (unknown(fs, **site, regs, c.reg) || holds_address(&regs[c.reg]))
+                    // Holding the ID's address opens it only where the memory compared starts
+                    // there.
+                    let at_id = c.offset == 0 && holds_address(&regs[c.reg]);
+                    length_open && (unknown(fs, **site, regs, c.reg) || at_id)
                 };
                 args.iter().any(open) && !args.iter().any(|&c| is_compared(fs, **site, regs, c))
             })
@@ -446,7 +440,11 @@ pub fn region_facts(
         // it through a pointer.
         let id_on_stack = !in_stack_key_list
             && fs.raw_calls.iter().any(|(&site, regs)| {
-                Reg::inputs().any(|r| regs[r].stack_at().is_some_and(|k| chunks_at(fs, site, k)))
+                Reg::inputs().any(|r| {
+                    regs[r]
+                        .stack_at()
+                        .is_some_and(|k| id_on_stack_at(fs, site, k))
+                })
             });
         let mentions_id = !referencing.is_empty() || chunks_seen || id_on_stack;
 
@@ -593,6 +591,7 @@ mod tests {
             &region.0,
             &region.1,
             &[(100, compares_at_100)].into(),
+            &[],
         )
     }
 
@@ -600,9 +599,10 @@ mod tests {
     /// pointer loads each.
     fn compares_r1_r2(derefs: u8, len: i64) -> ComparedArgs {
         [R1, R2]
-            .map(|reg| ComparedArg {
+            .map(|reg| ArgMemory {
                 reg,
                 derefs,
+                offset: 0,
                 len: Len::Fixed(len),
             })
             .into()
@@ -715,6 +715,55 @@ mod tests {
     }
 
     #[test]
+    fn keys_are_read_on_the_stack_and_in_the_programs_data() {
+        let ids = locate_ids(&[], &[], &decoded_refs());
+        let key = ids[ED25519].bytes();
+        let data = [vec![0u8; 8], key.to_vec()].concat();
+        let regions = [DataRegion {
+            bytes: &data,
+            address: 0x1000,
+        }];
+        // r1: the key on the stack at -96; r2: its address in data, 0x1008.
+        let raw = regs![R1 => Val::Stack(Offset::at(-96))];
+        let resolved = regs![R2 => Some([0x1008].into())];
+        let (snaps, _) = one_call(
+            Call::Internal(100),
+            raw,
+            resolved.clone(),
+            &id_on_stack(-96, None),
+        );
+        let fs = &snaps[&0];
+        let at = |reg, offset| ArgMemory {
+            reg,
+            derefs: 0,
+            offset,
+            len: Len::Fixed(32),
+        };
+        let keys = |m| forwarding::keys_at(fs, 5, &resolved, m, &regions);
+        assert_eq!(keys(at(R1, 0)), [key].into());
+        assert_eq!(keys(at(R2, 0)), [key].into());
+        // 8 bytes on, neither is the key; in data, 8 bytes before it is not.
+        assert!(!keys(at(R1, 8)).contains(&key));
+        assert!(!keys(at(R2, -8)).contains(&key));
+        assert!(keys(at(R3, 0)).is_empty());
+    }
+
+    #[test]
+    fn a_located_id_gives_back_its_bytes() {
+        for rb in decoded_refs() {
+            let id = &locate_ids(
+                &[],
+                &[],
+                &[RefBytes {
+                    r: rb.r,
+                    bytes: rb.bytes,
+                }],
+            )[0];
+            assert_eq!(id.bytes(), rb.bytes);
+        }
+    }
+
+    #[test]
     fn id_on_the_stack_compared_by_a_comparator() {
         let (raw, resolved) = stack_call(None);
         let region = one_call(Call::Internal(100), raw, resolved, &id_on_stack(-96, None));
@@ -786,9 +835,10 @@ mod tests {
         // The ID's copy is in r1; the callee compares r1 with something of its own.
         let (raw, resolved) = stack_call(None);
         let region = one_call(Call::Internal(100), raw, resolved, &id_on_stack(-96, None));
-        let only_r1 = ComparedArgs::from([ComparedArg {
+        let only_r1 = ComparedArgs::from([ArgMemory {
             reg: R1,
             derefs: 0,
+            offset: 0,
             len: Len::Fixed(32),
         }]);
         assert_eq!(facts_for(ED25519, &region, only_r1).compared_sites, 1);
@@ -798,9 +848,10 @@ mod tests {
     fn a_function_comparing_another_register_does_not_compare_the_id() {
         let (raw, resolved) = stack_call(None);
         let region = one_call(Call::Internal(100), raw, resolved, &id_on_stack(-96, None));
-        let only_r2 = ComparedArgs::from([ComparedArg {
+        let only_r2 = ComparedArgs::from([ArgMemory {
             reg: R2,
             derefs: 0,
+            offset: 0,
             len: Len::Fixed(32),
         }]);
         assert_eq!(facts_for(ED25519, &region, only_r2).compared_sites, 0);

@@ -1,5 +1,6 @@
 use crate::{
-    constprop::{FnSnapshots, Offset, Place, RawSnapshots, Val},
+    constprop::{ConstSet, FnSnapshots, Offset, Place, RawSnapshots, Val},
+    regions::{self, DataRegion},
     registers::{R1, R2, R3, Reg, Regs},
     sbpf::{Call, Calls},
 };
@@ -31,15 +32,52 @@ pub const HASH: Target = Target {
     },
 };
 
-/// A function that compares memory through its argument.
+/// Memory a function reaches through a register it is given: from where the register points on
+/// entry, after `derefs` pointer loads, `offset` bytes on, `len` bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ComparedArg {
+pub struct ArgMemory {
     pub reg: Reg,
     pub derefs: u8,
+    pub offset: i64,
     pub len: Len,
 }
 
-pub type ComparedArgs = BTreeSet<ComparedArg>;
+/// The argument memory a function compares.
+pub type ComparedArgs = BTreeSet<ArgMemory>;
+
+/// The 32-byte keys argument memory `m` can hold at call `site`, where the analysis knows its
+/// bytes: four known 8-byte stack slots, or 32 bytes of the program's data at an address the
+/// register may hold (`regs`, resolved there). With one pointer load, the register is a stack
+/// address whose slot holds such a pointer.
+pub fn keys_at(
+    fs: &FnSnapshots,
+    site: usize,
+    regs: &Regs<Option<ConstSet>>,
+    m: ArgMemory,
+    regions: &[DataRegion],
+) -> BTreeSet<[u8; 32]> {
+    let stack = fs
+        .raw_calls
+        .get(&site)
+        .and_then(|args| args[m.reg].stack_at());
+    // Where the memory starts, before `offset`: frame offsets, or data addresses.
+    let (frame, data): (Option<i64>, ConstSet) = match (m.derefs, stack) {
+        (0, Some(k)) => (Some(k), ConstSet::new()),
+        (0, None) => (None, regs[m.reg].clone().unwrap_or_default()),
+        (1, Some(k)) => match fs.slot_at_call(site, Place::Frame(Offset::at(k))) {
+            Some(Val::Consts(s)) => (None, s),
+            Some(v) => (v.stack_at(), ConstSet::new()),
+            None => (None, ConstSet::new()),
+        },
+        _ => (None, ConstSet::new()),
+    };
+    let on_stack = frame.and_then(|k| fs.key_on_stack(site, k.checked_add(m.offset)?));
+    let in_data = data.into_iter().filter_map(|a| {
+        let a = u64::try_from(a.checked_add(m.offset)?).ok()?;
+        regions::entry_at(regions, a)
+    });
+    on_stack.into_iter().chain(in_data).collect()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Len {
@@ -90,9 +128,10 @@ fn loop_compared_args(
                 .filter(|&k| k != i && k != j)
                 .collect();
             if let (1, Some(&k)) = (bounds.len(), bounds.first()) {
-                out.extend([i, j].map(|reg| ComparedArg {
+                out.extend([i, j].map(|reg| ArgMemory {
                     reg,
                     derefs: 0,
+                    offset: 0,
                     len: Len::Reg(k),
                 }));
             }
@@ -123,9 +162,10 @@ fn unrolled_compared_args(raw: &RawSnapshots) -> ComparedArgs {
                 .then_some((regs, 8 * n))
         })
         .flat_map(|((a, b), len)| {
-            [a, b].map(|reg| ComparedArg {
+            [a, b].map(|reg| ArgMemory {
                 reg,
                 derefs: 0,
+                offset: 0,
                 len: Len::Fixed(len),
             })
         })
@@ -180,9 +220,10 @@ pub fn syscall_compared_args(name: &str) -> ComparedArgs {
         return BTreeSet::new();
     }
     [R1, R2]
-        .map(|reg| ComparedArg {
+        .map(|reg| ArgMemory {
             reg,
             derefs: 0,
+            offset: 0,
             len: Len::Reg(R3),
         })
         .into()
@@ -233,16 +274,20 @@ pub const MAX_DEREFS: u8 = 1;
 /// The callee's fact `c` in terms of the calling function's own arguments: register `c.reg` holds
 /// one of the caller's arguments, or what it points to, and the length is fixed, a constant at the
 /// call, or another of the caller's arguments.
-fn passed_compared_arg(regs: &Regs<Val>, c: ComparedArg) -> Option<ComparedArg> {
-    let (reg, load) = match regs[c.reg] {
-        Val::Entry(i, Offset::ZERO) => (i, 0),
-        Val::Loaded(Place::Arg(i, Offset::ZERO)) => (i, 1),
+fn passed_compared_arg(regs: &Regs<Val>, c: ArgMemory) -> Option<ArgMemory> {
+    // The caller's register and pointer loads reaching the callee's, and the offset to add: a
+    // pointer moved before the call moves the memory, unless the callee loads through it first.
+    let (reg, load, moved) = match regs[c.reg] {
+        Val::Entry(i, o) if c.derefs == 0 => (i, 0, o.exact()?),
+        Val::Entry(i, Offset::ZERO) => (i, 0, 0),
+        Val::Loaded(Place::Arg(i, Offset::ZERO)) => (i, 1, 0),
         _ => return None,
     };
     let derefs = c.derefs + load;
     if derefs > MAX_DEREFS {
         return None;
     }
+    let offset = c.offset.checked_add(moved)?;
     let len = match c.len {
         Len::Fixed(n) => Len::Fixed(n),
         Len::Reg(r) => match &regs[r] {
@@ -250,7 +295,12 @@ fn passed_compared_arg(regs: &Regs<Val>, c: ComparedArg) -> Option<ComparedArg> 
             v => Len::Fixed(v.single()?),
         },
     };
-    Some(ComparedArg { reg, derefs, len })
+    Some(ArgMemory {
+        reg,
+        derefs,
+        offset,
+        len,
+    })
 }
 
 #[cfg(test)]
@@ -525,8 +575,13 @@ mod tests {
     }
 
     /// A fact: argument `reg`, after `derefs` pointer loads, compared over `len`.
-    fn fact(reg: Reg, derefs: u8, len: Len) -> ComparedArg {
-        ComparedArg { reg, derefs, len }
+    fn fact(reg: Reg, derefs: u8, len: Len) -> ArgMemory {
+        ArgMemory {
+            reg,
+            derefs,
+            offset: 0,
+            len,
+        }
     }
 
     /// The comparisons found in a region whose function at `body_entry` compares r2 and r3 over 32
@@ -536,6 +591,42 @@ mod tests {
         s.entry(body_entry).or_default().compares_args =
             [fact(R2, 0, Len::Fixed(32)), fact(R3, 0, Len::Fixed(32))].into();
         comparators(&s, &c)
+    }
+
+    #[test]
+    fn a_pointer_moved_before_the_call_moves_the_memory() {
+        // memcmp(r1, r2 + 8, r3): r2's memory from 8 on.
+        let moved = forwards().with(R2, Entry(R2, Offset::at(8)));
+        let (s, c) = region(&[(10, &[(14, memcmp(), moved)])]);
+        let at_8 = ArgMemory {
+            offset: 8,
+            ..fact(R2, 0, Len::Reg(R3))
+        };
+        assert_eq!(
+            comparators(&s, &c)[&10],
+            [fact(R1, 0, Len::Reg(R3)), at_8].into()
+        );
+    }
+
+    #[test]
+    fn a_pointer_moved_before_a_load_is_not_followed() {
+        // The callee loads through its r1 first: r1 + 8 in the caller would need the pointer's
+        // own offset as well as the memory's, which a fact cannot hold.
+        let (mut s, c) = region(&[
+            (
+                10,
+                &[(
+                    14,
+                    Call::Internal(20),
+                    forwards().with(R1, Entry(R1, Offset::at(8))),
+                )],
+            ),
+            (20, &[]),
+        ]);
+        s.entry(20).or_default().compares_args = [fact(R1, 1, Len::Fixed(32))].into();
+        let found = comparators(&s, &c);
+        assert!(found.contains_key(&20));
+        assert!(found.get(&10).is_none_or(|f| f.is_empty()));
     }
 
     #[test]
@@ -715,9 +806,10 @@ mod tests {
         assert_eq!(
             compared_args(&r, &BTreeMap::new()),
             [R2, R3]
-                .map(|reg| ComparedArg {
+                .map(|reg| ArgMemory {
                     reg,
                     derefs: 0,
+                    offset: 0,
                     len: Len::Fixed(32)
                 })
                 .into()
@@ -753,9 +845,10 @@ mod tests {
         assert_eq!(
             compared_args(&r, &BTreeMap::new()),
             [R2, R3]
-                .map(|reg| ComparedArg {
+                .map(|reg| ArgMemory {
                     reg,
                     derefs: 0,
+                    offset: 0,
                     len: Len::Fixed(16)
                 })
                 .into()

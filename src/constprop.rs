@@ -593,6 +593,17 @@ impl FnSnapshots {
     pub fn slot_at_call(&self, site: usize, place: Place) -> Option<Val> {
         self.call_slots.get(&site)?.get(&place.frame_at()?).cloned()
     }
+
+    /// The 32-byte key in the stack slots from frame offset `k` just before call `site`: four
+    /// 8-byte slots, each holding one known constant.
+    pub fn key_on_stack(&self, site: usize, k: i64) -> Option<[u8; 32]> {
+        let mut key = [0u8; 32];
+        for (i, word) in key.chunks_exact_mut(8).enumerate() {
+            let slot = self.slot_at_call(site, Place::Frame(Offset::at(k + 8 * i as i64)))?;
+            word.copy_from_slice(&slot.single()?.to_le_bytes());
+        }
+        Some(key)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1125,7 +1136,7 @@ fn add_sets(a: &Val, b: &Val) -> Val {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::forwarding::{ComparedArg, Len};
+    use crate::forwarding::{ArgMemory, Len};
     use crate::registers::*;
     use crate::sbpf::{Code, RelocCalls, classify_calls};
     use crate::syscalls::{hash_table, syscall_hash};
@@ -2313,9 +2324,10 @@ mod tests {
     }
 
     fn compared(regs: [Reg; 2], len: Len) -> ComparedArgs {
-        regs.map(|reg| ComparedArg {
+        regs.map(|reg| ArgMemory {
             reg,
             derefs: 0,
+            offset: 0,
             len,
         })
         .into()
@@ -2420,7 +2432,7 @@ mod tests {
             in_file: false,
         };
         assert_eq!(id.r.name, precompile::RefName::Secp256k1Precompile);
-        let facts = precompile::region_facts(&id, &r.snapshots, &calls, &comparators);
+        let facts = precompile::region_facts(&id, &r.snapshots, &calls, &comparators, &[]);
         assert_eq!(facts.compared_sites, 1);
         assert_eq!(precompile::rule_for(&facts, 0), Rule::IdCompared);
     }
@@ -2601,9 +2613,10 @@ mod tests {
         assert_eq!(
             compares(&prog),
             [R6, R7]
-                .map(|reg| ComparedArg {
+                .map(|reg| ArgMemory {
                     reg,
                     derefs: 0,
+                    offset: 0,
                     len: Len::Fixed(8)
                 })
                 .into()
@@ -2627,9 +2640,10 @@ mod tests {
         assert_eq!(
             compares(&prog),
             [R1, R2]
-                .map(|reg| ComparedArg {
+                .map(|reg| ArgMemory {
                     reg,
                     derefs: 0,
+                    offset: 0,
                     len: Len::Fixed(16)
                 })
                 .into()

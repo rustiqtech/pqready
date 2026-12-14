@@ -373,6 +373,7 @@ pub fn scan_elf(
                 &res.snapshots,
                 &calls,
                 &comparators,
+                &regions,
             ));
         }
         let hash_wrappers = forwarding::wrappers(&res.snapshots, &calls, &forwarding::HASH);
