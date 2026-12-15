@@ -34,7 +34,9 @@ mod writes;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use indicatif::{ParallelProgressIterator, ProgressBar, ProgressStyle};
-use pqready_schema::{Class, Confidence, PqKind, PqRow, SummaryRow, VulnerableKind, VulnerableRow};
+use pqready_schema::{
+    Class, Confidence, CpiRow, CpiTarget, PqKind, PqRow, SummaryRow, VulnerableKind, VulnerableRow,
+};
 use precompile::RefName;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -393,10 +395,10 @@ impl Tally {
 }
 
 /// One program's scan: its summary, vulnerable and PQ rows.
-type Scan = (SummaryRow, Vec<VulnerableRow>, Vec<PqRow>);
+type Scan = (SummaryRow, Vec<VulnerableRow>, Vec<PqRow>, Vec<CpiRow>);
 
 /// A scan of the same ELF, as program `p`'s: its ID, loader and upgradeability.
-fn with_identity((s, vs, ps): &Scan, p: &fetch::ProgramRow) -> Scan {
+fn with_identity((s, vs, ps, cs): &Scan, p: &fetch::ProgramRow) -> Scan {
     let id = &p.program_id;
     let summary = SummaryRow {
         program_id: id.clone(),
@@ -412,7 +414,11 @@ fn with_identity((s, vs, ps): &Scan, p: &fetch::ProgramRow) -> Scan {
         program_id: id.clone(),
         ..q.clone()
     });
-    (summary, vulnerable.collect(), pq.collect())
+    let cpi = cs.iter().map(|c| CpiRow {
+        program_id: id.clone(),
+        ..c.clone()
+    });
+    (summary, vulnerable.collect(), pq.collect(), cpi.collect())
 }
 
 fn scan_all(raw: &Path, out: &Path) -> Result<()> {
@@ -465,8 +471,9 @@ fn scan_all(raw: &Path, out: &Path) -> Result<()> {
     let mut summary = csv::Writer::from_path(out.join("scan_summary.csv"))?;
     let mut vulnerable = csv::Writer::from_path(out.join("vulnerable.csv"))?;
     let mut pq = csv::Writer::from_path(out.join("pq.csv"))?;
+    let mut cpi = csv::Writer::from_path(out.join("cpi.csv"))?;
     let (mut vtally, mut ptally) = (Tally::default(), Tally::default());
-    for (s, vs, ps) in &results {
+    for (s, vs, ps, cs) in &results {
         vtally.add(s.vulnerable);
         ptally.add(s.post_quantum);
         summary.serialize(s)?;
@@ -476,10 +483,14 @@ fn scan_all(raw: &Path, out: &Path) -> Result<()> {
         for q in ps {
             pq.serialize(q)?;
         }
+        for c in cs {
+            cpi.serialize(c)?;
+        }
     }
     summary.flush()?;
     vulnerable.flush()?;
     pq.flush()?;
+    cpi.flush()?;
 
     println!(
         "scanned {} programs ({} distinct ELFs) in {}",
@@ -622,6 +633,50 @@ fn vulnerable_rows(program_id: &str, r: &elf::ElfReport) -> Vec<VulnerableRow> {
 
 /// Rows for pq.csv: lattice tables found in data, and PQ constants found only
 /// as immediates. Keccak constants are not rows; see the summary.
+/// cpi.csv rows: one per place an invoked program's ID is read, and one per ID where several are
+/// read there.
+fn cpi_rows(program_id: &str, invokes: &[cpi::Invoke]) -> Vec<CpiRow> {
+    let joined = |vals: &[constprop::Val]| {
+        vals.iter()
+            .map(|v| format!("{v:?}"))
+            .collect::<Vec<_>>()
+            .join(";")
+    };
+    let mut rows = Vec::new();
+    for i in invokes {
+        let base = |target| CpiRow {
+            program_id: program_id.to_string(),
+            address: format!("{:#x}", i.address),
+            target,
+            invoked: None,
+            via: None,
+            slots: None,
+            memory: None,
+        };
+        match &i.target {
+            cpi::Target::Keys(keys) => rows.extend(keys.iter().map(|k| CpiRow {
+                invoked: Some(bs58::encode(k).into_string()),
+                ..base(CpiTarget::Id)
+            })),
+            cpi::Target::Unknown { via, slots } => rows.push(CpiRow {
+                via: Some(joined(via)),
+                slots: slots.as_ref().map(|s| joined(s)),
+                ..base(CpiTarget::Unknown)
+            }),
+            cpi::Target::Argument(m) => rows.push(CpiRow {
+                memory: Some(format!(
+                    "{}{:?}[{:?}]",
+                    "*".repeat(m.derefs.into()),
+                    m.reg,
+                    m.offset
+                )),
+                ..base(CpiTarget::Argument)
+            }),
+        }
+    }
+    rows
+}
+
 fn pq_rows(program_id: &str, r: &elf::ElfReport) -> Vec<PqRow> {
     let base = |kind, scheme: &str, confidence| PqRow {
         program_id: program_id.to_string(),
@@ -673,7 +728,7 @@ fn scan_program(
     raw: &Path,
     table: &FxHashMap<u32, &'static syscalls::Syscall>,
     refs: &[precompile::RefBytes],
-) -> (SummaryRow, Vec<VulnerableRow>, Vec<PqRow>) {
+) -> Scan {
     let mut s = SummaryRow {
         program_id: p.program_id.clone(),
         loader: p.loader,
@@ -700,19 +755,20 @@ fn scan_program(
         Ok(b) => b,
         Err(e) => {
             s.error = format!("read: {e}");
-            return (s, Vec::new(), Vec::new());
+            return (s, Vec::new(), Vec::new(), Vec::new());
         }
     };
     let r = match elf::scan_elf(&bytes, table, refs) {
         Ok(r) => r,
         Err(e) => {
             s.error = format!("{e:#}");
-            return (s, Vec::new(), Vec::new());
+            return (s, Vec::new(), Vec::new(), Vec::new());
         }
     };
 
     let vrows = vulnerable_rows(&p.program_id, &r);
     let prows = pq_rows(&p.program_id, &r);
+    let crows = cpi_rows(&p.program_id, &r.invokes);
 
     s.parse_ok = true;
     s.e_machine = Some(r.e_machine);
@@ -745,5 +801,64 @@ fn scan_program(
         .collect::<Vec<_>>()
         .join(";");
 
-    (s, vrows, prows)
+    (s, vrows, prows, crows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::constprop::{Offset, Val};
+    use crate::effects::{ArgMemory, Len};
+    use crate::registers::R1;
+
+    #[test]
+    fn cpi_rows_give_one_row_per_id_and_spell_out_the_rest() {
+        let invoke = |address, target| cpi::Invoke { address, target };
+        let rows = cpi_rows(
+            "P",
+            &[
+                invoke(0x10, cpi::Target::Keys([[0; 32], [1; 32]].into())),
+                invoke(
+                    0x20,
+                    cpi::Target::Unknown {
+                        via: vec![Val::Stack(Offset::at(-96)), Val::Unknown],
+                        slots: None,
+                    },
+                ),
+                invoke(
+                    0x30,
+                    cpi::Target::Argument(ArgMemory {
+                        reg: R1,
+                        derefs: 1,
+                        offset: Offset::ZERO,
+                        len: Len::Fixed(32),
+                    }),
+                ),
+            ],
+        );
+        let shown: Vec<(&str, CpiTarget, Option<&str>)> = rows
+            .iter()
+            .map(|r| {
+                let detail = [&r.invoked, &r.via, &r.memory].into_iter().flatten().next();
+                (r.address.as_str(), r.target, detail.map(String::as_str))
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (
+                    "0x10",
+                    CpiTarget::Id,
+                    Some("11111111111111111111111111111111")
+                ),
+                (
+                    "0x10",
+                    CpiTarget::Id,
+                    Some("4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi")
+                ),
+                ("0x20", CpiTarget::Unknown, Some("Stack(-96);Unknown")),
+                ("0x30", CpiTarget::Argument, Some("*r1[0]")),
+            ]
+        );
+    }
 }

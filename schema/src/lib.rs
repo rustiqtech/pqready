@@ -123,6 +123,29 @@ impl PqKind {
     }
 }
 
+/// Where the ID of an invoked program comes from, in cpi.csv.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CpiTarget {
+    /// An ID the analysis reads at the call.
+    Id,
+    /// Memory whose bytes the analysis does not know at the call.
+    Unknown,
+    /// Memory given to a function no call in the program reaches: from the program's input, or
+    /// an indirect call.
+    Argument,
+}
+
+impl CpiTarget {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CpiTarget::Id => "id",
+            CpiTarget::Unknown => "unknown",
+            CpiTarget::Argument => "argument",
+        }
+    }
+}
+
 macro_rules! as_text {
     ($($t:ty),*) => {$(
         impl fmt::Display for $t {
@@ -137,7 +160,14 @@ macro_rules! as_text {
         }
     )*};
 }
-as_text!(Class, Confidence, LoaderVersion, VulnerableKind, PqKind);
+as_text!(
+    Class,
+    Confidence,
+    LoaderVersion,
+    VulnerableKind,
+    PqKind,
+    CpiTarget
+);
 
 /// One row of scan_summary.csv: one per program scanned.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,6 +245,24 @@ pub struct PqRow {
     pub count: Option<usize>,
 }
 
+/// One row of cpi.csv: one place a program reads the ID of a program it invokes, with one row per
+/// ID where it reads several.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CpiRow {
+    pub program_id: String,
+    /// The call's virtual address, or the function's entry's for `argument`, in hex.
+    pub address: String,
+    pub target: CpiTarget,
+    /// `id`: the invoked program's ID, in base58.
+    pub invoked: Option<String>,
+    /// `unknown`: what the register holds, then each pointer loaded on the way, ';'-separated.
+    pub via: Option<String>,
+    /// `unknown`, memory on the stack: its four 8-byte slots, ';'-separated.
+    pub slots: Option<String>,
+    /// `argument`: the memory, as pointer loads, register and offset range: `r1[48]`, `*r1[0]`.
+    pub memory: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,6 +311,7 @@ mod tests {
             VulnerableKind::InlinePieces,
         ]);
         round_trip(&[PqKind::Table, PqKind::Constant, PqKind::HashChain]);
+        round_trip(&[CpiTarget::Id, CpiTarget::Unknown, CpiTarget::Argument]);
     }
 
     #[test]
@@ -304,6 +353,7 @@ mod tests {
             precompile_ids_unused: "ed25519_precompile:key_list".into(),
             keccak_table: false,
             keccak_constants_inline: 0,
+            pda_off_curve_checks: None,
             unresolved_static_hashes: 0,
             indirect_calls: 0,
             roots_found: false,
@@ -322,6 +372,15 @@ mod tests {
             unknown_argument_sites: 7,
             unreachable_sites: 0,
             matched: String::new(),
+        });
+        check(CpiRow {
+            program_id: "P".into(),
+            address: "0x13f8".into(),
+            target: CpiTarget::Unknown,
+            invoked: None,
+            via: Some("Stack(-96);Unknown".into()),
+            slots: None,
+            memory: None,
         });
         let text = check(PqRow {
             program_id: "P".into(),
