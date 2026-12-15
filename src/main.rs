@@ -22,6 +22,7 @@ mod keys;
 mod loops;
 mod offset;
 mod pda;
+mod pointers;
 mod pqtables;
 mod precompile;
 mod profile;
@@ -249,10 +250,7 @@ fn print_invokes(invokes: &[cpi::Invoke]) {
                     cpi::Target::Input(_) => "input",
                     _ => "argument",
                 };
-                println!(
-                    "cpi {kind} of function at {:#x}: {:?} derefs={} offset={:?}",
-                    i.address, m.reg, m.derefs, m.offset
-                )
+                println!("cpi {kind} of function at {:#x}: {m}", i.address)
             }
         }
     }
@@ -671,12 +669,7 @@ fn cpi_rows(program_id: &str, invokes: &[cpi::Invoke]) -> Vec<CpiRow> {
                 ..base(CpiTarget::Unknown)
             }),
             cpi::Target::Input(m) | cpi::Target::Argument(m) => rows.push(CpiRow {
-                memory: Some(format!(
-                    "{}{:?}[{:?}]",
-                    "*".repeat(m.derefs.into()),
-                    m.reg,
-                    m.offset
-                )),
+                memory: Some(m.to_string()),
                 ..base(match i.target {
                     cpi::Target::Input(_) => CpiTarget::Input,
                     _ => CpiTarget::Argument,
@@ -817,7 +810,7 @@ fn scan_program(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::constprop::{Offset, Val};
+    use crate::constprop::{Offset, Pointers, Val};
     use crate::effects::{ArgMemory, Len};
     use crate::registers::R1;
 
@@ -839,7 +832,7 @@ mod tests {
                     0x30,
                     cpi::Target::Argument(ArgMemory {
                         reg: R1,
-                        derefs: 1,
+                        pointers: Pointers::at(0),
                         offset: Offset::ZERO,
                         len: Len::Fixed(32),
                     }),
@@ -848,7 +841,7 @@ mod tests {
                     0x40,
                     cpi::Target::Input(ArgMemory {
                         reg: R1,
-                        derefs: 0,
+                        pointers: Pointers::NONE,
                         offset: Offset::at(48),
                         len: Len::Fixed(32),
                     }),
@@ -876,7 +869,7 @@ mod tests {
                     Some("4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi")
                 ),
                 ("0x20", CpiTarget::Unknown, Some("Stack(-96);Unknown")),
-                ("0x30", CpiTarget::Argument, Some("*r1[0]")),
+                ("0x30", CpiTarget::Argument, Some("r1[0]->[0]")),
                 ("0x40", CpiTarget::Input, Some("r1[48]")),
             ]
         );

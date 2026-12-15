@@ -526,7 +526,7 @@ pub fn confidence(v: &IdVerdict, sysvar_compared: bool) -> Option<Confidence> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::constprop::Offset;
+    use crate::constprop::{Offset, Pointers};
     use crate::effects::Effect;
     use crate::registers::*;
 
@@ -602,14 +602,18 @@ mod tests {
         )
     }
 
-    /// A function comparing the memory behind its r1 and r2 over `len` bytes, after `derefs`
-    /// pointer loads each.
-    fn compares_r1_r2(derefs: u8, len: i64) -> Effects {
+    /// A function comparing the memory of its r1 and r2 over `len` bytes, or the memory behind the
+    /// pointer at the start of each where `behind`.
+    fn compares_r1_r2(behind: bool, len: i64) -> Effects {
         [R1, R2]
             .map(|reg| {
                 Effect::Compares(ArgMemory {
                     reg,
-                    derefs,
+                    pointers: if behind {
+                        Pointers::at(0)
+                    } else {
+                        Pointers::NONE
+                    },
                     offset: Offset::ZERO,
                     len: Len::Fixed(len),
                 })
@@ -655,7 +659,7 @@ mod tests {
         for (n, (_, v)) in slots.iter().enumerate() {
             fs.lddws.insert(200 + 2 * n, v.single().unwrap());
         }
-        facts_for(SECP256K1, &region, compares_r1_r2(0, 32))
+        facts_for(SECP256K1, &region, compares_r1_r2(false, 32))
     }
 
     /// The list in `Pubkey::create_program_address` of an older solana-program, as built on the
@@ -747,7 +751,7 @@ mod tests {
         let call = &snaps[&0].calls[&5][0];
         let at = |reg, offset| ArgMemory {
             reg,
-            derefs: 0,
+            pointers: Pointers::NONE,
             offset: Offset::at(offset),
             len: Len::Fixed(32),
         };
@@ -779,7 +783,7 @@ mod tests {
     fn id_on_the_stack_compared_by_a_comparator() {
         let (raw, resolved) = stack_call(None);
         let region = one_call(Call::Internal(100), raw, resolved, &id_on_stack(-96, None));
-        let f = facts_for(ED25519, &region, compares_r1_r2(0, 32));
+        let f = facts_for(ED25519, &region, compares_r1_r2(false, 32));
         assert_eq!(f.compared_sites, 1);
         assert_eq!(f.unknown_argument_sites, 0);
         assert_eq!(rule_for(&f, 0), Rule::IdCompared);
@@ -790,7 +794,7 @@ mod tests {
         let (raw, resolved) = stack_call(Some(32));
         let region = one_call(memcmp(), raw, resolved, &id_on_stack(-96, None));
         assert_eq!(
-            facts_for(ED25519, &region, compares_r1_r2(0, 32)).compared_sites,
+            facts_for(ED25519, &region, compares_r1_r2(false, 32)).compared_sites,
             1
         );
     }
@@ -804,7 +808,7 @@ mod tests {
             resolved,
             &id_on_stack(-96, Some(2)),
         );
-        let f = facts_for(ED25519, &region, compares_r1_r2(0, 32));
+        let f = facts_for(ED25519, &region, compares_r1_r2(false, 32));
         assert_eq!(f.compared_sites, 0);
         assert_eq!(
             f.unknown_argument_sites, 0,
@@ -817,7 +821,7 @@ mod tests {
         let (raw, resolved) = stack_call(None);
         let region = one_call(Call::Internal(100), raw, resolved, &id_on_stack(-64, None));
         assert_eq!(
-            facts_for(ED25519, &region, compares_r1_r2(0, 32)).compared_sites,
+            facts_for(ED25519, &region, compares_r1_r2(false, 32)).compared_sites,
             0
         );
     }
@@ -827,7 +831,7 @@ mod tests {
         let (raw, resolved) = stack_call(None);
         let region = one_call(Call::Internal(100), raw, resolved, &id_on_stack(-96, None));
         assert_eq!(
-            facts_for(ED25519, &region, compares_r1_r2(0, 16)).compared_sites,
+            facts_for(ED25519, &region, compares_r1_r2(false, 16)).compared_sites,
             0
         );
     }
@@ -837,7 +841,7 @@ mod tests {
         let (raw, resolved) = stack_call(None);
         let region = one_call(Call::Internal(100), raw, resolved, &id_on_stack(-96, None));
         assert_eq!(
-            facts_for(SYSVAR, &region, compares_r1_r2(0, 32)).compared_sites,
+            facts_for(SYSVAR, &region, compares_r1_r2(false, 32)).compared_sites,
             0
         );
     }
@@ -849,7 +853,7 @@ mod tests {
         let region = one_call(Call::Internal(100), raw, resolved, &id_on_stack(-96, None));
         let only_r1 = Effects::from([Effect::Compares(ArgMemory {
             reg: R1,
-            derefs: 0,
+            pointers: Pointers::NONE,
             offset: Offset::ZERO,
             len: Len::Fixed(32),
         })]);
@@ -862,7 +866,7 @@ mod tests {
         let region = one_call(Call::Internal(100), raw, resolved, &id_on_stack(-96, None));
         let only_r2 = Effects::from([Effect::Compares(ArgMemory {
             reg: R2,
-            derefs: 0,
+            pointers: Pointers::NONE,
             offset: Offset::ZERO,
             len: Len::Fixed(32),
         })]);
@@ -880,7 +884,7 @@ mod tests {
     #[test]
     fn id_behind_a_pointer_compared_by_a_comparator_that_loads_it() {
         assert_eq!(
-            facts_for(ED25519, &pointer_to_stack_id(), compares_r1_r2(1, 32)).compared_sites,
+            facts_for(ED25519, &pointer_to_stack_id(), compares_r1_r2(true, 32)).compared_sites,
             1
         );
     }
@@ -889,7 +893,7 @@ mod tests {
     fn a_pointer_to_the_id_is_not_the_id() {
         // The same call, to a comparator that compares the pointers' own slots.
         assert_eq!(
-            facts_for(ED25519, &pointer_to_stack_id(), compares_r1_r2(0, 32)).compared_sites,
+            facts_for(ED25519, &pointer_to_stack_id(), compares_r1_r2(false, 32)).compared_sites,
             0
         );
     }

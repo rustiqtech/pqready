@@ -33,6 +33,7 @@ use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 /// Larger constant sets collapse to unknown.
 pub const MAX_SET: usize = 16;
@@ -40,32 +41,86 @@ pub const MAX_SET: usize = 16;
 pub type ConstSet = BTreeSet<i64>;
 
 pub use crate::offset::Offset;
+pub use crate::pointers::Pointers;
 
 /// An address the function can name.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 pub enum Place {
     /// Address in the function's own stack frame.
     Frame(Offset),
-    /// Address in the memory a register points to on entry to the function.
-    Arg(Reg, Offset),
+    /// Address `offset` bytes on from where register `reg` points on entry to the function, after
+    /// following `pointers`.
+    Arg {
+        reg: Reg,
+        pointers: Pointers,
+        offset: Offset,
+    },
+}
+
+impl fmt::Debug for Place {
+    /// `Frame(-8)`; `Arg(r2, 8)`, 8 bytes into r2's memory; `Arg(r2[0], 8)`, 8 bytes on from the
+    /// pointer at the start of r2's memory.
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Place::Frame(o) => write!(f, "Frame({o:?})"),
+            Place::Arg {
+                reg,
+                pointers,
+                offset,
+            } => {
+                write!(f, "Arg({reg:?}")?;
+                for at in pointers.as_slice() {
+                    write!(f, "[{at}]")?;
+                }
+                write!(f, ", {offset:?})")
+            }
+        }
+    }
 }
 
 impl Place {
+    /// Address `offset` bytes into the memory register `reg` points to on entry.
+    pub const fn arg(reg: Reg, offset: Offset) -> Place {
+        Place::Arg {
+            reg,
+            pointers: Pointers::NONE,
+            offset,
+        }
+    }
+
+    /// The offset past the base.
+    const fn base_offset(self) -> Offset {
+        match self {
+            Place::Frame(o) | Place::Arg { offset: o, .. } => o,
+        }
+    }
+
     /// The same base, `delta` bytes further.
     pub fn offset(self, delta: i64) -> Place {
         match self {
             Place::Frame(o) => Place::Frame(o + delta),
-            Place::Arg(r, o) => Place::Arg(r, o + delta),
+            Place::Arg {
+                reg,
+                pointers,
+                offset,
+            } => Place::Arg {
+                reg,
+                pointers,
+                offset: offset + delta,
+            },
         }
     }
 
     /// The place on either of two paths: the same base, the offsets merged as `how` says.
     fn merged(self, other: Place, how: Merge) -> Option<Place> {
-        match (self, other) {
-            (Place::Frame(a), Place::Frame(b)) => Some(Place::Frame(a.merged(&b, how))),
-            (Place::Arg(r, a), Place::Arg(s, b)) if r == s => {
-                Some(Place::Arg(r, a.merged(&b, how)))
-            }
+        let offset = self.base_offset().merged(&other.base_offset(), how);
+        match self {
+            Place::Frame(_) if self.same_base(other) => Some(Place::Frame(offset)),
+            Place::Arg { reg, pointers, .. } if self.same_base(other) => Some(Place::Arg {
+                reg,
+                pointers,
+                offset,
+            }),
             _ => None,
         }
     }
@@ -73,9 +128,7 @@ impl Place {
     /// The offset past the base, if known.
     #[inline]
     pub const fn offset_at(self) -> Option<i64> {
-        match self {
-            Place::Frame(o) | Place::Arg(_, o) => o.exact(),
-        }
+        self.base_offset().exact()
     }
 
     /// Whether the offset is known.
@@ -89,15 +142,27 @@ impl Place {
     pub const fn frame_at(self) -> Option<i64> {
         match self {
             Place::Frame(o) => o.exact(),
-            Place::Arg(..) => None,
+            Place::Arg { .. } => None,
         }
     }
 
-    /// Whether both are in the same memory: the frame, or the same register's.
+    /// Whether both are in the same memory: the frame, or the memory reached from the same
+    /// register by the same pointers.
     fn same_base(self, other: Place) -> bool {
         match (self, other) {
             (Place::Frame(_), Place::Frame(_)) => true,
-            (Place::Arg(r, _), Place::Arg(s, _)) => r == s,
+            (
+                Place::Arg {
+                    reg: r,
+                    pointers: p,
+                    ..
+                },
+                Place::Arg {
+                    reg: s,
+                    pointers: q,
+                    ..
+                },
+            ) => (r, p) == (s, q),
             _ => false,
         }
     }
@@ -105,15 +170,8 @@ impl Place {
     /// Whether this place is one of the `len` bytes from `start`: the same base, and an offset
     /// known to be in range.
     pub fn within(self, start: Place, len: i64) -> bool {
-        match (self, start) {
-            (Place::Frame(a), Place::Frame(b)) | (Place::Arg(_, a), Place::Arg(_, b))
-                if self.same_base(start) =>
-            {
-                match (a.exact(), b.exact()) {
-                    (Some(k), Some(s)) => (s..s + len).contains(&k),
-                    _ => false,
-                }
-            }
+        match (self.offset_at(), start.offset_at()) {
+            (Some(k), Some(s)) if self.same_base(start) => (s..s + len).contains(&k),
             _ => false,
         }
     }
@@ -140,7 +198,21 @@ impl Val {
     pub fn place(&self) -> Option<Place> {
         match self {
             Val::Stack(o) => Some(Place::Frame(*o)),
-            Val::Entry(r, o) => Some(Place::Arg(*r, *o)),
+            Val::Entry(r, o) => Some(Place::arg(*r, *o)),
+            // A pointer read from a known offset of memory reached from a register: one pointer
+            // more to follow, where the path allows.
+            Val::Loaded(
+                Place::Arg {
+                    reg,
+                    pointers,
+                    offset,
+                },
+                8,
+            ) => Some(Place::Arg {
+                reg: *reg,
+                pointers: pointers.then(offset.exact()?)?,
+                offset: Offset::ZERO,
+            }),
             _ => None,
         }
     }
@@ -550,7 +622,7 @@ fn transfer(i: &Instr, st: &State, code: &Code, call: Option<&Call>, writes: &Wr
             && model_alu
             && let Some(size) = load_size(opc) =>
         {
-            let place = offset(&get(i.src), i64::from(i.off)).place();
+            let place = get(i.src).place().map(|p| p.offset(i64::from(i.off)));
             let known = place
                 .and_then(Place::frame_at)
                 .filter(|_| size == 8)
@@ -1910,7 +1982,7 @@ mod tests {
             *one(&stores[&3]),
             (
                 Val::Stack(Offset::at(-14)),
-                Val::Loaded(Place::Arg(R3, Offset::at(4)), 1),
+                Val::Loaded(Place::arg(R3, Offset::at(4)), 1),
                 1
             )
         );
@@ -2294,6 +2366,52 @@ mod tests {
     }
 
     #[test]
+    fn loads_through_pointers_read_from_an_argument_name_the_memory_behind_them() {
+        // r5 = *(r2 + 8); r4 = *(r5 + 16); r3 = *(r4 + 24): through two pointers, as far as a path
+        // goes; r0 = *(r3 + 0) would take a third.
+        let (regs, _) = at_last_call(&[
+            instr(LDXDW, 5, 2, 8, 0),
+            instr(LDXDW, 4, 5, 16, 0),
+            instr(LDXDW, 3, 4, 24, 0),
+            instr(LDXDW, 0, 3, 0, 0),
+            syscall(CURVE),
+        ]);
+        let behind = |pointers: &[i64], offset: i64| {
+            let pointers = pointers
+                .iter()
+                .try_fold(Pointers::NONE, |p, &at| p.then(at))
+                .unwrap();
+            let place = Place::Arg {
+                reg: R2,
+                pointers,
+                offset: Offset::at(offset),
+            };
+            Val::Loaded(place, 8)
+        };
+        assert_eq!(regs[R5], Val::Loaded(Place::arg(R2, Offset::at(8)), 8));
+        assert_eq!(regs[R4], behind(&[8], 16));
+        assert_eq!(regs[R3], behind(&[8, 16], 24));
+        assert_eq!(regs[R0], Val::Unknown);
+        assert_eq!(format!("{:?}", regs[R3]), "Loaded(Arg(r2[8][16], 24), 8)");
+    }
+
+    #[test]
+    fn a_pointer_too_far_into_memory_for_a_path_names_nothing() {
+        // r5 = *(r2 + 0x8000): past what a path's 16-bit offsets hold, so a load through it is
+        // not given a place, rather than a wrong one.
+        let (regs, _) = at_last_call(&[
+            instr(LDXDW, 5, 2, 0x7ff8, 0),
+            instr(sbpf::OP_ADD64_IMM, 2, 0, 0, 8),
+            instr(LDXDW, 4, 2, 0x7ff8, 0),
+            instr(LDXDW, 3, 4, 0, 0),
+            syscall(CURVE),
+        ]);
+        assert_eq!(regs[R4], Val::Loaded(Place::arg(R2, Offset::at(0x8000)), 8));
+        assert_eq!(regs[R3], Val::Unknown);
+        assert!(regs[R5].place().is_some());
+    }
+
+    #[test]
     fn a_call_records_every_known_slot_of_the_frame() {
         let (_, slots) = at_last_call(&[
             instr(sbpf::OP_MOV64_REG, 2, 10, 0, 0),
@@ -2531,7 +2649,7 @@ mod tests {
         regs.map(|reg| {
             Effect::Compares(ArgMemory {
                 reg,
-                derefs: 0,
+                pointers: Pointers::NONE,
                 offset: Offset::ZERO,
                 len,
             })

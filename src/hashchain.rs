@@ -373,7 +373,7 @@ mod tests {
         fs.stores.insert(
             4,
             store_to(
-                Place::Arg(R2, Offset::at(40)),
+                Place::arg(R2, Offset::at(40)),
                 Loaded(Place::Frame(Offset::at(-65)), 8),
                 8,
             ),
@@ -385,7 +385,7 @@ mod tests {
         fs.stores.insert(
             4,
             store_to(
-                Place::Arg(R3, Offset::at(40)),
+                Place::arg(R3, Offset::at(40)),
                 Loaded(Place::Frame(Offset::at(-65)), 8),
                 8,
             ),

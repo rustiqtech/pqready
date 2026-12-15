@@ -263,8 +263,9 @@ pub struct CpiRow {
     pub via: Option<String>,
     /// `unknown`, memory on the stack: its four 8-byte slots, ';'-separated.
     pub slots: Option<String>,
-    /// `input` and `argument`: the memory, as pointer loads, register and offset range: `r1[48]`,
-    /// `*r1[0]`.
+    /// `input` and `argument`: the memory, as register and offset range, or register, where in
+    /// its memory each pointer on the way is, and the offset range from the last: `r1[48]`,
+    /// `r1[0]->[0]`, `r2[8]->[16]->[0]`.
     pub memory: Option<String>,
 }
 

@@ -10,7 +10,7 @@
 //! memory holds the invoked program's ID.
 
 use crate::{
-    constprop::{AtCall, ConstSet, FnSnapshots, Offset, Place, RawSnapshots, Val},
+    constprop::{AtCall, ConstSet, FnSnapshots, Offset, Place, Pointers, RawSnapshots, Val},
     join::{Join, Merge},
     regions::{self, DataRegion},
     registers::{R1, R2, R3, Reg},
@@ -19,15 +19,28 @@ use crate::{
 };
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
-/// Memory a function reaches through a register it is given: from where the register points on
-/// entry, after `derefs` pointer loads, `offset` bytes on, `len` bytes.
+/// Memory a function reaches through a register it is given: `offset` bytes on from where the
+/// register points on entry, after following `pointers`; `len` bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ArgMemory {
     pub reg: Reg,
-    pub derefs: u8,
+    pub pointers: Pointers,
     pub offset: Offset,
     pub len: Len,
+}
+
+impl fmt::Display for ArgMemory {
+    /// `r1[48]`: 48 bytes into r1's memory; `r2[0]->[8]`: 8 bytes on from the pointer at the start
+    /// of r2's memory; `r2[0]->[16]->[0]` through two pointers.
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{:?}", self.reg)?;
+        for at in self.pointers.as_slice() {
+            write!(f, "[{at}]->")?;
+        }
+        write!(f, "[{:?}]", self.offset)
+    }
 }
 
 /// How many bytes argument memory covers.
@@ -96,13 +109,13 @@ pub fn invoked(effects: &Effects) -> impl Iterator<Item = ArgMemory> + '_ {
 /// ABI calls take a `SolInstruction`, whose first field points to the ID.
 const RUST_INSTRUCTION_ID: ArgMemory = ArgMemory {
     reg: R1,
-    derefs: 0,
+    pointers: Pointers::NONE,
     offset: Offset::at(48),
     len: Len::Fixed(32),
 };
 const C_INSTRUCTION_ID: ArgMemory = ArgMemory {
     reg: R1,
-    derefs: 1,
+    pointers: Pointers::at(0),
     offset: Offset::ZERO,
     len: Len::Fixed(32),
 };
@@ -119,7 +132,7 @@ pub fn syscall_effects(name: &str) -> Effects {
             .map(|reg| {
                 Effect::Compares(ArgMemory {
                     reg,
-                    derefs: 0,
+                    pointers: Pointers::NONE,
                     offset: Offset::ZERO,
                     len: Len::Reg(R3),
                 })
@@ -215,14 +228,11 @@ fn own_and_passed(fs: &FnSnapshots, calls: &Calls, found: &BTreeMap<usize, Effec
     effects
 }
 
-/// The most pointer loads allowed on the way to compared memory.
-pub const MAX_DEREFS: u8 = 1;
-
 impl ArgMemory {
     /// This memory and `other` as one, where they differ only in offsets: `self`'s widened by
     /// `other`'s.
     fn widened(self, other: ArgMemory) -> Option<ArgMemory> {
-        let same = (self.reg, self.derefs, self.len) == (other.reg, other.derefs, other.len);
+        let same = (self.reg, self.pointers, self.len) == (other.reg, other.pointers, other.len);
         same.then(|| ArgMemory {
             offset: self.offset.merged(&other.offset, Merge::Widen),
             ..self
@@ -230,29 +240,16 @@ impl ArgMemory {
     }
 
     /// This memory, a callee's, in terms of the calling function's own registers, given what call
-    /// `c` is given: register `reg` holds one of the caller's, or what it points to; or it holds
-    /// the caller's stack address, where the caller keeps a pointer into its own argument memory or
-    /// a copy of it (`through_stack`). The length is fixed, a constant at the call, or another of
-    /// the caller's registers. None where the caller's registers do not reach it.
+    /// `c` is given: register `reg` holds an address the caller reaches from one of its own
+    /// (`behind`); or the caller's stack address, where the caller keeps such an address or a copy
+    /// of such memory (`through_stack`). The length is fixed, a constant at the call, or another
+    /// of the caller's registers. None where the caller's registers do not reach it, or the path
+    /// would follow more pointers than `Pointers` holds.
     pub fn through_call(self, c: &AtCall) -> Option<ArgMemory> {
-        let (reg, derefs, offset) = match c.raw[self.reg] {
+        let (reg, pointers, offset) = match &c.raw[self.reg] {
             Val::Stack(k) => self.through_stack(c, k.exact()?)?,
-            ref v => {
-                // The caller's register and pointer loads reaching the callee's, and the offset to
-                // add: a pointer moved before the call moves the memory, unless the callee loads
-                // through it first.
-                let (reg, load, moved) = match *v {
-                    Val::Entry(i, o) if self.derefs == 0 => (i, 0, o),
-                    Val::Entry(i, Offset::ZERO) => (i, 0, Offset::ZERO),
-                    Val::Loaded(Place::Arg(i, Offset::ZERO), 8) => (i, 1, Offset::ZERO),
-                    _ => return None,
-                };
-                (reg, self.derefs + load, self.offset + moved)
-            }
+            held => behind(held, self.pointers, self.offset)?,
         };
-        if derefs > MAX_DEREFS {
-            return None;
-        }
         let len = match self.len {
             Len::Fixed(n) => Len::Fixed(n),
             Len::Reg(r) => match &c.raw[r] {
@@ -262,28 +259,23 @@ impl ArgMemory {
         };
         Some(ArgMemory {
             reg,
-            derefs,
+            pointers,
             offset,
             len,
         })
     }
 
     /// This memory, where the callee's register holds the caller's stack address `k`, as the
-    /// caller's register, pointer loads and offset, read from the stack slots known at call `c`:
-    /// - with a pointer load, the pointer the slot at `k` holds: the caller's own register plus an
-    ///   offset, or a pointer it loaded through one;
+    /// caller's register, pointers and offset, read from the stack slots known at call `c`:
+    /// - with pointers, the first one is the caller's slot there: an address the caller reaches
+    ///   from one of its own registers (`behind`), the callee's other pointers followed from it;
     /// - without, a copy: 8-byte slots each holding 8 bytes the caller loaded from consecutive
-    ///   offsets of one register's memory, over the whole fixed length. The memory is then that
-    ///   register's, as it was when loaded.
-    fn through_stack(self, c: &AtCall, k: i64) -> Option<(Reg, u8, Offset)> {
-        if self.derefs > 0 {
-            // The callee's first load reads the slot at `k`; its other loads go on from there.
-            return match c.slot(Place::Frame(Offset::at(k)))? {
-                Val::Entry(i, o) if self.derefs == 1 => Some((i, 0, self.offset + o)),
-                Val::Entry(i, Offset::ZERO) => Some((i, self.derefs - 1, self.offset)),
-                Val::Loaded(Place::Arg(i, Offset::ZERO), 8) => Some((i, self.derefs, self.offset)),
-                _ => None,
-            };
+    ///   offsets of memory it reaches from one register, over the whole fixed length. The memory is
+    ///   then that one, as it was when loaded.
+    fn through_stack(self, c: &AtCall, k: i64) -> Option<(Reg, Pointers, Offset)> {
+        if let Some((first, rest)) = self.pointers.split_first() {
+            let pointer = c.slot(Place::Frame(Offset::at(k.checked_add(first)?)))?;
+            return behind(&pointer, rest, self.offset);
         }
         let Len::Fixed(n) = self.len else {
             return None;
@@ -292,14 +284,43 @@ impl ArgMemory {
             return None;
         }
         let start = k.checked_add(self.offset.exact()?)?;
+        // Where slot j was copied from, less 8·j: the same for every slot of a copy.
         let copied = |j: i64| match c.slot(Place::Frame(Offset::at(start + 8 * j)))? {
-            Val::Loaded(Place::Arg(i, o), 8) => Some((i, o.exact()? - 8 * j)),
+            Val::Loaded(
+                Place::Arg {
+                    reg,
+                    pointers,
+                    offset,
+                },
+                8,
+            ) => Some((reg, pointers, offset.exact()? - 8 * j)),
             _ => None,
         };
-        let (reg, from) = copied(0)?;
+        let (reg, pointers, from) = copied(0)?;
         (1..n / 8)
-            .all(|j| copied(j) == Some((reg, from)))
-            .then_some((reg, 0, Offset::at(from)))
+            .all(|j| copied(j) == Some((reg, pointers, from)))
+            .then_some((reg, pointers, Offset::at(from)))
+    }
+}
+
+/// The memory `offset` bytes on from address `held`, after following `pointers`, as the caller's
+/// register, pointers and offset: `held` is the caller's own register moved, which moves the memory
+/// or, with pointers, where the first is; or a pointer the caller read from memory it reaches from
+/// one of its registers, followed by `pointers`. None for any other address, or past the pointers
+/// a path holds.
+fn behind(held: &Val, pointers: Pointers, offset: Offset) -> Option<(Reg, Pointers, Offset)> {
+    match held {
+        Val::Entry(i, moved) if pointers.is_none() => Some((*i, Pointers::NONE, offset + *moved)),
+        Val::Entry(i, moved) => Some((*i, pointers.moved(moved.exact()?)?, offset)),
+        Val::Loaded(
+            Place::Arg {
+                reg,
+                pointers: before,
+                offset: at,
+            },
+            8,
+        ) => Some((*reg, before.then(at.exact()?)?.then_all(pointers)?, offset)),
+        _ => None,
     }
 }
 
@@ -313,17 +334,20 @@ pub enum Start {
 }
 
 /// Where argument memory `m` starts given what call `c` is given, where the analysis knows its
-/// offset: the register's stack address or addresses. With one pointer load, the register is a
-/// stack address whose slot holds such an address.
+/// offset: the register's stack address or addresses. With one pointer, the register is a stack
+/// address whose slot that far on holds such an address.
 pub fn start_at(c: &AtCall, m: ArgMemory) -> Option<Start> {
     let offset = m.offset.exact()?;
-    let base = match (m.derefs, c.raw[m.reg].stack_at()) {
-        (0, Some(k)) => Start::Frame(k),
-        (0, None) => Start::Data(c.regs[m.reg].clone()?),
-        (1, Some(k)) => match c.slot(Place::Frame(Offset::at(k)))? {
-            Val::Consts(s) => Start::Data(s),
-            v => Start::Frame(v.stack_at()?),
-        },
+    let pointer = m.pointers.split_first();
+    let base = match (pointer, c.raw[m.reg].stack_at()) {
+        (None, Some(k)) => Start::Frame(k),
+        (None, None) => Start::Data(c.regs[m.reg].clone()?),
+        (Some((at, Pointers::NONE)), Some(k)) => {
+            match c.slot(Place::Frame(Offset::at(k.checked_add(at)?)))? {
+                Val::Consts(s) => Start::Data(s),
+                v => Start::Frame(v.stack_at()?),
+            }
+        }
         _ => return None,
     };
     Some(match base {
@@ -363,6 +387,18 @@ fn compared_args(raw: &RawSnapshots, loops: &BTreeMap<usize, BTreeSet<usize>>) -
     out
 }
 
+/// The register whose own memory `p` is in, with no pointer followed.
+fn own(p: &Place) -> Option<Reg> {
+    match p {
+        Place::Arg {
+            reg,
+            pointers: Pointers::NONE,
+            ..
+        } => Some(*reg),
+        _ => None,
+    }
+}
+
 /// Argument pairs compared in a loop, as `memcmp` compiled into a program does: in one loop's
 /// body, a jump comparing values loaded through two arguments, and jumps on numbers computed from
 /// one other argument, the loop's bound and so the length. With more than one such other
@@ -382,10 +418,10 @@ fn loop_compared_args(
         let pairs: BTreeSet<(Reg, Reg)> = jumps
             .iter()
             .filter_map(|operands| match operands {
-                [
-                    Val::Loaded(Place::Arg(i, _), _),
-                    Val::Loaded(Place::Arg(j, _), _),
-                ] if i != j => Some((*i.min(j), *i.max(j))),
+                [Val::Loaded(a, _), Val::Loaded(b, _)] => {
+                    let (i, j) = (own(a)?, own(b)?);
+                    (i != j).then(|| (i.min(j), i.max(j)))
+                }
                 _ => None,
             })
             .collect();
@@ -399,7 +435,7 @@ fn loop_compared_args(
             if let (1, Some(&k)) = (bounds.len(), bounds.first()) {
                 out.extend([i, j].map(|reg| ArgMemory {
                     reg,
-                    derefs: 0,
+                    pointers: Pointers::NONE,
                     offset: Offset::ZERO,
                     len: Len::Reg(k),
                 }));
@@ -413,12 +449,13 @@ fn loop_compared_args(
 fn unrolled_compared_args(raw: &RawSnapshots) -> ComparedArgs {
     let mut offsets: BTreeMap<(Reg, Reg), BTreeSet<i64>> = BTreeMap::new();
     for [a, b] in raw.jumps.values().chain(raw.xors.values()).flatten() {
-        if let (Val::Loaded(Place::Arg(i, x), 8), Val::Loaded(Place::Arg(j, y), 8)) = (a, b)
-            && let (Some(x), Some(y)) = (x.exact(), y.exact())
+        if let (Val::Loaded(a, 8), Val::Loaded(b, 8)) = (a, b)
+            && let (Some(i), Some(j)) = (own(a), own(b))
+            && let (Some(x), Some(y)) = (a.offset_at(), b.offset_at())
             && i != j
             && x == y
         {
-            offsets.entry((*i.min(j), *i.max(j))).or_default().insert(x);
+            offsets.entry((i.min(j), i.max(j))).or_default().insert(x);
         }
     }
     offsets
@@ -433,7 +470,7 @@ fn unrolled_compared_args(raw: &RawSnapshots) -> ComparedArgs {
         .flat_map(|((a, b), len)| {
             [a, b].map(|reg| ArgMemory {
                 reg,
-                derefs: 0,
+                pointers: Pointers::NONE,
                 offset: Offset::ZERO,
                 len: Len::Fixed(len),
             })
@@ -485,11 +522,15 @@ mod tests {
         (snapshots, calls)
     }
 
-    /// A fact: argument `reg`, after `derefs` pointer loads, compared over `len`.
-    fn fact(reg: Reg, derefs: u8, len: Len) -> ArgMemory {
+    /// A fact: argument `reg`, or the pointer at its start where `behind`, compared over `len`.
+    fn fact(reg: Reg, behind: bool, len: Len) -> ArgMemory {
         ArgMemory {
             reg,
-            derefs,
+            pointers: if behind {
+                Pointers::at(0)
+            } else {
+                Pointers::NONE
+            },
             offset: Offset::ZERO,
             len,
         }
@@ -504,8 +545,10 @@ mod tests {
     /// bytes in its own body.
     fn comparators_with_body(fns: &[Function], body_entry: usize) -> BTreeMap<usize, Effects> {
         let (mut s, c) = region(fns);
-        s.entry(body_entry).or_default().body_effects =
-            compares([fact(R2, 0, Len::Fixed(32)), fact(R3, 0, Len::Fixed(32))]);
+        s.entry(body_entry).or_default().body_effects = compares([
+            fact(R2, false, Len::Fixed(32)),
+            fact(R3, false, Len::Fixed(32)),
+        ]);
         summaries(&s, &c)
     }
 
@@ -516,18 +559,18 @@ mod tests {
         let (s, c) = region(&[(10, &[(14, memcmp(), moved)])]);
         let at_8 = ArgMemory {
             offset: Offset::at(8),
-            ..fact(R2, 0, Len::Reg(R3))
+            ..fact(R2, false, Len::Reg(R3))
         };
         assert_eq!(
             summaries(&s, &c)[&10],
-            compares([fact(R1, 0, Len::Reg(R3)), at_8])
+            compares([fact(R1, false, Len::Reg(R3)), at_8])
         );
     }
 
     #[test]
-    fn a_pointer_moved_before_a_load_is_not_followed() {
-        // The callee loads through its r1 first: r1 + 8 in the caller would need the pointer's
-        // own offset as well as the memory's, which a fact cannot hold.
+    fn a_pointer_moved_before_a_load_moves_where_the_pointer_is() {
+        // The callee compares the memory behind the pointer at the start of its r1; given r1 + 8,
+        // that pointer is 8 bytes into the caller's r1.
         let (mut s, c) = region(&[
             (
                 10,
@@ -539,17 +582,19 @@ mod tests {
             ),
             (20, &[]),
         ]);
-        s.entry(20).or_default().body_effects = compares([fact(R1, 1, Len::Fixed(32))]);
-        let found = summaries(&s, &c);
-        assert!(found.contains_key(&20));
-        assert!(found.get(&10).is_none_or(|f| f.is_empty()));
+        s.entry(20).or_default().body_effects = compares([fact(R1, true, Len::Fixed(32))]);
+        let behind_8 = ArgMemory {
+            pointers: Pointers::at(8),
+            ..fact(R1, true, Len::Fixed(32))
+        };
+        assert_eq!(summaries(&s, &c)[&10], compares([behind_8]));
     }
 
     /// `fact` at `offset`.
     fn fact_at(reg: Reg, offset: Offset) -> ArgMemory {
         ArgMemory {
             offset,
-            ..fact(reg, 0, Len::Fixed(32))
+            ..fact(reg, false, Len::Fixed(32))
         }
     }
 
@@ -561,7 +606,7 @@ mod tests {
         let found = comparators_with_body(&[(20, &[(24, Call::Internal(10), regs)])], 10);
         assert_eq!(
             found[&20],
-            compares([fact_at(R1, moved), fact(R3, 0, Len::Fixed(32))])
+            compares([fact_at(R1, moved), fact(R3, false, Len::Fixed(32))])
         );
     }
 
@@ -573,7 +618,7 @@ mod tests {
         let from_0 = Offset::between(Some(0), None).unwrap();
         assert_eq!(
             found[&10],
-            compares([fact_at(R2, from_0), fact(R3, 0, Len::Fixed(32))])
+            compares([fact_at(R2, from_0), fact(R3, false, Len::Fixed(32))])
         );
     }
 
@@ -582,15 +627,18 @@ mod tests {
         // 20 compares r2 and r3 itself, and passes them 32 bytes on to 10, which compares them.
         let regs = regs![R2 => Entry(R2, Offset::at(32)), R3 => Entry(R3, Offset::at(32))];
         let (mut s, c) = region(&[(20, &[(24, Call::Internal(10), regs)]), (10, &[])]);
-        let both = compares([fact(R2, 0, Len::Fixed(32)), fact(R3, 0, Len::Fixed(32))]);
+        let both = compares([
+            fact(R2, false, Len::Fixed(32)),
+            fact(R3, false, Len::Fixed(32)),
+        ]);
         s.entry(10).or_default().body_effects = both.clone();
         s.entry(20).or_default().body_effects = both;
         let at_32 = Offset::at(32);
         assert_eq!(
             summaries(&s, &c)[&20],
             compares([
-                fact(R2, 0, Len::Fixed(32)),
-                fact(R3, 0, Len::Fixed(32)),
+                fact(R2, false, Len::Fixed(32)),
+                fact(R3, false, Len::Fixed(32)),
                 fact_at(R2, at_32),
                 fact_at(R3, at_32),
             ])
@@ -602,7 +650,7 @@ mod tests {
         let (s, c) = region(&[(10, &[(14, memcmp(), forwards())])]);
         assert_eq!(
             summaries(&s, &c)[&10],
-            compares([fact(R1, 0, Len::Reg(R3)), fact(R2, 0, Len::Reg(R3))])
+            compares([fact(R1, false, Len::Reg(R3)), fact(R2, false, Len::Reg(R3))])
         );
     }
 
@@ -618,7 +666,10 @@ mod tests {
     fn a_body_comparison_compares_both_registers() {
         assert_eq!(
             comparators_with_body(&[], 10)[&10],
-            compares([fact(R2, 0, Len::Fixed(32)), fact(R3, 0, Len::Fixed(32))])
+            compares([
+                fact(R2, false, Len::Fixed(32)),
+                fact(R3, false, Len::Fixed(32))
+            ])
         );
     }
 
@@ -629,7 +680,10 @@ mod tests {
         let found = comparators_with_body(&[(20, &[(24, Call::Internal(10), regs)])], 10);
         assert_eq!(
             found[&20],
-            compares([fact(R1, 0, Len::Fixed(32)), fact(R3, 0, Len::Fixed(32))])
+            compares([
+                fact(R1, false, Len::Fixed(32)),
+                fact(R3, false, Len::Fixed(32))
+            ])
         );
     }
 
@@ -638,7 +692,7 @@ mod tests {
         // 20 passes its r4 to 10's r3, and a buffer of its own to 10's r2: only r4 is compared.
         let regs = regs![R2 => Val::Stack(Offset::at(-64)), R3 => Entry(R4, Offset::at(0))];
         let found = comparators_with_body(&[(20, &[(24, Call::Internal(10), regs)])], 10);
-        assert_eq!(found[&20], compares([fact(R4, 0, Len::Fixed(32))]));
+        assert_eq!(found[&20], compares([fact(R4, false, Len::Fixed(32))]));
     }
 
     #[test]
@@ -656,7 +710,10 @@ mod tests {
         assert_eq!(found.keys().copied().collect::<Vec<_>>(), [0, 10, 20]);
         assert_eq!(
             found[&0],
-            compares([fact(R1, 0, Len::Fixed(32)), fact(R2, 0, Len::Fixed(32))])
+            compares([
+                fact(R1, false, Len::Fixed(32)),
+                fact(R2, false, Len::Fixed(32))
+            ])
         );
     }
 
@@ -679,13 +736,16 @@ mod tests {
         );
         assert_eq!(
             found[&0],
-            compares([fact(R1, 0, Len::Fixed(32)), fact(R2, 0, Len::Fixed(32))])
+            compares([
+                fact(R1, false, Len::Fixed(32)),
+                fact(R2, false, Len::Fixed(32))
+            ])
         );
     }
 
     /// What register `r` points to on entry.
     fn pointee(r: Reg) -> Val {
-        Val::Loaded(Place::Arg(r, Offset::at(0)), 8)
+        Val::Loaded(Place::arg(r, Offset::at(0)), 8)
     }
 
     #[test]
@@ -695,23 +755,30 @@ mod tests {
         let found = comparators_with_body(&[(20, &[(24, Call::Internal(10), regs)])], 10);
         assert_eq!(
             found[&20],
-            compares([fact(R2, 1, Len::Fixed(32)), fact(R3, 0, Len::Fixed(32))])
+            compares([
+                fact(R2, true, Len::Fixed(32)),
+                fact(R3, false, Len::Fixed(32))
+            ])
         );
     }
 
     #[test]
-    fn more_pointer_loads_than_the_limit_are_not_compared() {
-        // 30 passes what its arguments point to into 20, which already loads once.
+    fn more_pointers_than_a_path_holds_are_not_compared() {
+        // Each function passes what its arguments point to on to the one before: 20 compares
+        // through one pointer, 30 through two, and 40 would through three.
         let to_10 = regs![R2 => pointee(R1), R3 => pointee(R2)];
-        let to_20 = regs![R1 => pointee(R1), R2 => pointee(R2)];
+        let pointees = regs![R1 => pointee(R1), R2 => pointee(R2)];
         let found = comparators_with_body(
             &[
                 (20, &[(24, Call::Internal(10), to_10)]),
-                (30, &[(34, Call::Internal(20), to_20)]),
+                (30, &[(34, Call::Internal(20), pointees.clone())]),
+                (40, &[(44, Call::Internal(30), pointees)]),
             ],
             10,
         );
-        assert_eq!(found.keys().copied().collect::<Vec<_>>(), [10, 20]);
+        assert_eq!(found.keys().copied().collect::<Vec<_>>(), [10, 20, 30]);
+        let two = Pointers::at(0).then(0).unwrap();
+        assert!(compared(&found[&30]).all(|m| m.pointers == two));
     }
 
     #[test]
@@ -727,7 +794,7 @@ mod tests {
             10,
         );
         assert!(!found.contains_key(&20));
-        assert_eq!(found[&30], compares([fact(R1, 0, Len::Fixed(32))]));
+        assert_eq!(found[&30], compares([fact(R1, false, Len::Fixed(32))]));
     }
 
     /// Raw snapshots whose jumps compare these operand pairs.
@@ -740,7 +807,7 @@ mod tests {
     }
 
     fn arg(r: Reg, off: i64) -> Val {
-        Val::Loaded(Place::Arg(r, Offset::at(off)), 8)
+        Val::Loaded(Place::arg(r, Offset::at(off)), 8)
     }
 
     #[test]
@@ -772,7 +839,7 @@ mod tests {
             [R2, R3]
                 .map(|reg| ArgMemory {
                     reg,
-                    derefs: 0,
+                    pointers: Pointers::NONE,
                     offset: Offset::ZERO,
                     len: Len::Fixed(32)
                 })
@@ -794,10 +861,10 @@ mod tests {
         assert_eq!(
             compared_args(&r, &BTreeMap::new()),
             [
-                fact(R1, 0, Len::Fixed(32)),
-                fact(R2, 0, Len::Fixed(32)),
-                fact(R3, 0, Len::Fixed(16)),
-                fact(R4, 0, Len::Fixed(16)),
+                fact(R1, false, Len::Fixed(32)),
+                fact(R2, false, Len::Fixed(32)),
+                fact(R3, false, Len::Fixed(16)),
+                fact(R4, false, Len::Fixed(16)),
             ]
             .into()
         );
@@ -811,7 +878,7 @@ mod tests {
             [R2, R3]
                 .map(|reg| ArgMemory {
                     reg,
-                    derefs: 0,
+                    pointers: Pointers::NONE,
                     offset: Offset::ZERO,
                     len: Len::Fixed(16)
                 })

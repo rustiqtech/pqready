@@ -110,10 +110,8 @@ pub fn invokes(
 /// `Target::Unknown` for memory `m`, given what call `c` is given.
 fn unknown(c: &AtCall, m: ArgMemory) -> Target {
     let mut via = vec![c.raw[m.reg].clone()];
-    if m.derefs == 1
-        && let Some(k) = via[0].stack_at()
-    {
-        let pointer = c.slot(Place::Frame(Offset::at(k)));
+    if let (Some((first, _)), Some(k)) = (m.pointers.split_first(), via[0].stack_at()) {
+        let pointer = c.slot(Place::Frame(Offset::at(k + first)));
         via.push(pointer.unwrap_or_default());
     }
     let slots = match effects::start_at(c, m) {
@@ -129,7 +127,7 @@ fn unknown(c: &AtCall, m: ArgMemory) -> Target {
 mod tests {
     use super::*;
     use crate::constprop;
-    use crate::constprop::ConstSet;
+    use crate::constprop::{ConstSet, Pointers};
     use crate::effects::Len;
     use crate::registers::*;
     use crate::sbpf::{self, RelocCalls, classify_calls};
@@ -243,7 +241,7 @@ mod tests {
     fn input_at(offset: i64) -> Invoke {
         let id = ArgMemory {
             reg: R1,
-            derefs: 0,
+            pointers: Pointers::NONE,
             offset: Offset::at(offset),
             len: Len::Fixed(32),
         };
@@ -266,7 +264,7 @@ mod tests {
         // The Rust instruction at -96: its ID, in the slots from -48, copied 8 bytes at a time
         // from r1 + 16 onwards.
         let copy = |shift: i64, size: u8| {
-            let loaded = |j: i64| Val::Loaded(Place::Arg(R1, Offset::at(16 + 8 * j + shift)), size);
+            let loaded = |j: i64| Val::Loaded(Place::arg(R1, Offset::at(16 + 8 * j + shift)), size);
             (0..4)
                 .map(move |j| (-48 + 8 * j, loaded(j)))
                 .collect::<Vec<_>>()
@@ -287,7 +285,7 @@ mod tests {
             }]
         ));
         let mut gap = copy(0, 8);
-        gap[3].1 = Val::Loaded(Place::Arg(R1, Offset::at(0)), 8);
+        gap[3].1 = Val::Loaded(Place::arg(R1, Offset::at(0)), 8);
         let gap = found(&[(0, site(gap))], &[0], Some(0));
         assert!(matches!(
             gap[..],
@@ -320,7 +318,7 @@ mod tests {
         );
         let id = ArgMemory {
             reg: R1,
-            derefs: 1,
+            pointers: Pointers::at(0),
             offset: Offset::ZERO,
             len: Len::Fixed(32),
         };
@@ -341,8 +339,56 @@ mod tests {
     }
 
     #[test]
+    fn an_id_behind_a_pointer_read_from_an_argument_is_that_argument_s() {
+        // The C instruction's ID pointer, read from 8 bytes into r2's memory: the ID is behind it.
+        let pointer = Val::Loaded(Place::arg(R2, Offset::at(8)), 8);
+        let (regs, slots) = c_instruction(pointer);
+        let site = (5, syscall("sol_invoke_signed_c"), regs, slots);
+        let id = ArgMemory {
+            reg: R2,
+            pointers: Pointers::at(8),
+            offset: Offset::ZERO,
+            len: Len::Fixed(32),
+        };
+        let behind = Invoke {
+            address: 0x1000,
+            target: Target::Argument(id),
+        };
+        assert_eq!(found(&[(0, vec![site])], &[0], Some(0)), [behind]);
+    }
+
+    #[test]
+    fn an_id_copied_from_behind_a_pointer_is_that_argument_s() {
+        // The Rust instruction's ID, copied from the 32 bytes behind the pointer at the start of
+        // r2's memory: an account's key, reached as `accounts.program.key` is.
+        let behind = |j: i64| {
+            let place = Place::Arg {
+                reg: R2,
+                pointers: Pointers::at(0),
+                offset: Offset::at(8 * j),
+            };
+            Val::Loaded(place, 8)
+        };
+        let slots = (0..4).map(|j| (-48 + 8 * j, behind(j))).collect();
+        let regs = regs![R1 => Val::Stack(Offset::at(-96))];
+        let site = (5, syscall("sol_invoke_signed_rust"), regs, slots);
+        let key = ArgMemory {
+            reg: R2,
+            pointers: Pointers::at(0),
+            offset: Offset::ZERO,
+            len: Len::Fixed(32),
+        };
+        let argument = Invoke {
+            address: 0x1000,
+            target: Target::Argument(key),
+        };
+        assert_eq!(found(&[(0, vec![site])], &[0], Some(0)), [argument]);
+    }
+
+    #[test]
     fn an_id_pointer_not_known_is_shown_with_where_it_came_from() {
-        let pointer = Val::Loaded(Place::Arg(R2, Offset::at(8)), 8);
+        // The ID pointer read from a stack slot whose value is not known there.
+        let pointer = Val::Loaded(Place::Frame(Offset::at(-200)), 8);
         let (regs, slots) = c_instruction(pointer.clone());
         let site = (5, syscall("sol_invoke_signed_c"), regs, slots);
         let unknown = Invoke {
