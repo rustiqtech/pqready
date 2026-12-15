@@ -1,8 +1,8 @@
 //! Locator of programs that verify signatures through precompiles
 
 use crate::{
-    constprop::{AtCall, ConstSet, FnSnapshots, Offset, Place, Val},
-    effects::{self, ArgMemory, Effects, Len},
+    constprop::{AtCall, ConstSet, FnSnapshots, Offset, Place},
+    effects::{self, ArgMemory, Effects, Len, Memory},
     keys,
     regions::DataRegion,
     registers::{R1, R2, R3, Reg, Regs},
@@ -251,7 +251,7 @@ pub fn region_facts(
     let length_32 = ConstSet::from([32]);
     // The argument memory a call compares: `sol_memcmp_`'s, or a comparing function's.
     let compared_at = |site: &usize| -> Vec<ArgMemory> {
-        effects::compared(&effects::at_call(calls, summaries, *site)).collect()
+        effects::compared(effects::at_call(calls, summaries, *site)).collect()
     };
 
     // The 32-byte entry at frame offset `k` given what a call is given: Some(Some(words)) when
@@ -305,6 +305,7 @@ pub fn region_facts(
     let compares_32 = |c: ArgMemory, regs: &Regs<Option<ConstSet>>| match c.len {
         Len::Fixed(n) => n == 32,
         Len::Reg(r) => regs[r].as_ref() == Some(&length_32),
+        Len::Unbounded => false,
     };
     let is_compared = |at: &AtCall, c: ArgMemory| {
         compares_32(c, &at.regs) && effects::keys_at(at, c, regions).contains(&id_bytes)
@@ -411,11 +412,9 @@ pub fn region_facts(
             .chain(fs.lddws.values().copied())
             .collect();
 
-        // Register `r` holds a value not known at a call: not a constant, and not a stack address
-        // (whose contents `holds_id` checks).
-        let unknown =
-            |at: &AtCall, r: Reg| at.regs[r].is_none() && !matches!(at.raw[r], Val::Stack(_));
-        // A site is open where some path leaves the compared memory open and none compares the ID.
+        // A site is open where some path leaves the compared memory open and none compares the ID:
+        // memory the calling function cannot tell apart (a callee's memory not told apart is open
+        // where it first was), or that starts at the ID's address, over a length that may be 32.
         let unknown_argument_sites = fs
             .calls
             .iter()
@@ -425,11 +424,13 @@ pub fn region_facts(
                     let length_open = match c.len {
                         Len::Fixed(n) => n == 32,
                         Len::Reg(r) => at.regs[r].as_ref().is_none_or(|l| *l == length_32),
+                        Len::Unbounded => true,
                     };
                     // Holding the ID's address opens it only where the memory compared starts
                     // there.
                     let at_id = c.offset.exact() == Some(0) && holds_address(&at.regs[c.reg]);
-                    length_open && (unknown(at, c.reg) || at_id)
+                    let not_told_apart = c.through_call(&at.raw) == Some(Memory::Unknown);
+                    length_open && (not_told_apart || at_id)
                 };
                 states.iter().any(|at| args.iter().any(|c| open(at, c)))
                     && !states
@@ -526,8 +527,8 @@ pub fn confidence(v: &IdVerdict, sysvar_compared: bool) -> Option<Confidence> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::constprop::{Offset, Pointers, RawCall};
-    use crate::effects::Effect;
+    use crate::constprop::{Offset, Pointers, RawCall, Val};
+    use crate::effects::{Effect, Memory};
     use crate::registers::*;
 
     const ED25519: usize = 0;
@@ -609,7 +610,7 @@ mod tests {
     fn compares_r1_r2(behind: bool, len: i64) -> Effects {
         [R1, R2]
             .map(|reg| {
-                Effect::Compares(ArgMemory {
+                Effect::Compares(Memory::Arg(ArgMemory {
                     reg,
                     pointers: if behind {
                         Pointers::at(0)
@@ -618,7 +619,7 @@ mod tests {
                     },
                     offset: Offset::ZERO,
                     len: Len::Fixed(len),
-                })
+                }))
             })
             .into()
     }
@@ -730,6 +731,42 @@ mod tests {
         let f = facts_for(ED25519, &region, Effects::new());
         assert!(!f.chunks_seen);
         assert_eq!(f.unknown_argument_sites, 1);
+    }
+
+    #[test]
+    fn memory_not_told_apart_is_open_only_where_it_first_is() {
+        // The ID on the stack at a call to 100. A callee comparing memory not told apart was open
+        // where that memory first was; one comparing its r2, given a value not known here, is open
+        // here.
+        let (raw, resolved) = stack_call(None);
+        let region = one_call(
+            Call::Internal(100),
+            raw.clone(),
+            resolved.clone(),
+            &id_on_stack(-96, None),
+        );
+        let not_told_apart = [Effect::Compares(Memory::Unknown)].into();
+        assert_eq!(
+            facts_for(ED25519, &region, not_told_apart).unknown_argument_sites,
+            0
+        );
+        let r2 = ArgMemory {
+            reg: R2,
+            pointers: Pointers::NONE,
+            offset: Offset::ZERO,
+            len: Len::Fixed(32),
+        };
+        let region = one_call(
+            Call::Internal(100),
+            raw.with(R2, Val::Unknown),
+            resolved,
+            &id_on_stack(-96, None),
+        );
+        let compares_r2 = [Effect::Compares(Memory::Arg(r2))].into();
+        assert_eq!(
+            facts_for(ED25519, &region, compares_r2).unknown_argument_sites,
+            1
+        );
     }
 
     #[test]
@@ -853,12 +890,12 @@ mod tests {
         // The ID's copy is in r1; the callee compares r1 with something of its own.
         let (raw, resolved) = stack_call(None);
         let region = one_call(Call::Internal(100), raw, resolved, &id_on_stack(-96, None));
-        let only_r1 = Effects::from([Effect::Compares(ArgMemory {
+        let only_r1 = Effects::from([Effect::Compares(Memory::Arg(ArgMemory {
             reg: R1,
             pointers: Pointers::NONE,
             offset: Offset::ZERO,
             len: Len::Fixed(32),
-        })]);
+        }))]);
         assert_eq!(facts_for(ED25519, &region, only_r1).compared_sites, 1);
     }
 
@@ -866,12 +903,12 @@ mod tests {
     fn a_function_comparing_another_register_does_not_compare_the_id() {
         let (raw, resolved) = stack_call(None);
         let region = one_call(Call::Internal(100), raw, resolved, &id_on_stack(-96, None));
-        let only_r2 = Effects::from([Effect::Compares(ArgMemory {
+        let only_r2 = Effects::from([Effect::Compares(Memory::Arg(ArgMemory {
             reg: R2,
             pointers: Pointers::NONE,
             offset: Offset::ZERO,
             len: Len::Fixed(32),
-        })]);
+        }))]);
         assert_eq!(facts_for(ED25519, &region, only_r2).compared_sites, 0);
     }
 

@@ -19,14 +19,13 @@
 //!   syscall yields a constant; otherwise the site counts as unknown.
 
 use crate::{
-    blocks,
-    effects::{self, Effects},
+    blocks, callgraph,
+    effects::{self, Effects, Len, Memory, Summary, Values},
     join::{Join, Merge},
     loops,
     registers::{R0, R1, R10, Reg, Regs},
     returns,
     sbpf::{self, Call, Calls, Code, Instr, Stops},
-    writes::{self, Summaries, Values, Write, WriteLen, Writes},
 };
 use imbl::{OrdMap, ordmap::DiffItem};
 use rayon::prelude::*;
@@ -466,53 +465,46 @@ fn forget_from(slots: &mut Slots, start: Offset, len: Option<i64>) {
     }
 }
 
-/// The stack memory a call may write, as `forget_from` arguments, from the callee's `writes`:
-/// where those are not known, everything from each stack address it is passed. A callee has its
-/// own frame, so it reaches the caller's only through those.
-fn call_writes(writes: &Writes, regs: &Regs<Val>) -> Vec<(Offset, Option<i64>)> {
-    let stack = |r: Reg| match regs[r] {
-        Val::Stack(o) => Some(o),
-        _ => None,
+/// Forget what a call may write, from its callee's `effects` (see `Effect::written`) with the
+/// call's registers `regs`: the stack slots and argument-memory slots in the memory written, as a
+/// store there does. A callee has its own frame, so it reaches the caller's only through what it is
+/// given: where it may write memory not told apart, or behind a pointer, everything from each stack
+/// address it is given, and every argument-memory slot. A write through an address neither on the
+/// stack nor in argument memory may be into any argument's memory.
+fn call_forgets(slots: &mut Slots, args: &mut ArgSlots, effects: &Effects, regs: &Regs<Val>) {
+    let written = || {
+        effects.iter().filter_map(|e| match e.written()? {
+            Memory::Arg(m) if m.pointers.is_none() => Some(Some(m)),
+            _ => Some(None),
+        })
     };
-    match writes {
-        Writes::Unknown => Reg::inputs().filter_map(stack).map(|o| (o, None)).collect(),
-        Writes::Known(ws, _) => ws
-            .iter()
-            .filter_map(|w| Some((stack(w.reg)? + w.offset, write_len(w, regs))))
-            .collect(),
-    }
-}
-
-/// The bytes `w` covers with the call's registers `regs`; None for everything from its start up.
-fn write_len(w: &Write, regs: &Regs<Val>) -> Option<i64> {
-    match w.len {
-        WriteLen::Fixed(n) => Some(n),
-        WriteLen::Reg(r) => regs[r].single(),
-        WriteLen::Unbounded => None,
-    }
-    .filter(|&n| n >= 0)
-}
-
-/// Forget the argument-memory slots a call may write: through each pointer into argument memory it
-/// is given, as a store there does; every one when its writes are not known, or go through an
-/// address neither on the stack nor in argument memory.
-fn call_forgets_args(args: &mut ArgSlots, writes: &Writes, regs: &Regs<Val>) {
-    let Writes::Known(ws, _) = writes else {
+    if written().any(|m| m.is_none()) {
+        for r in Reg::inputs() {
+            if let Val::Stack(o) = regs[r] {
+                forget_from(slots, o, None);
+            }
+        }
         args.clear();
         return;
-    };
-    for w in ws {
-        match regs[w.reg] {
-            Val::Stack(_) => {}
-            Val::Entry(r, o) => forget_args(args, Some(r), o + w.offset, write_len(w, regs)),
+    }
+    for m in written().flatten() {
+        let len = match m.len {
+            Len::Fixed(n) => Some(n),
+            Len::Reg(r) => regs[r].single(),
+            Len::Unbounded => None,
+        }
+        .filter(|&n| n >= 0);
+        match regs[m.reg] {
+            Val::Stack(o) => forget_from(slots, o + m.offset, len),
+            Val::Entry(r, o) => forget_args(args, Some(r), o + m.offset, len),
             _ => args.clear(),
         }
     }
 }
 
 /// The state after instruction `i`, from `st` before it. If `i` is a call, `call` is what it calls,
-/// and `writes` what that writes through the registers it is given.
-fn transfer(i: &Instr, st: &State, code: &Code, call: Option<&Call>, writes: &Writes) -> State {
+/// and `callee` that callee's summary.
+fn transfer(i: &Instr, st: &State, code: &Code, call: Option<&Call>, callee: &Summary) -> State {
     let model_alu = code.model_alu;
     let s = &st.regs;
     let mut out = st.clone();
@@ -538,19 +530,14 @@ fn transfer(i: &Instr, st: &State, code: &Code, call: Option<&Call>, writes: &Wr
             }
         }
         sbpf::OP_CALL | sbpf::OP_CALLX => {
-            for (start, len) in call_writes(writes, s) {
-                forget_from(slots, start, len);
-            }
-            call_forgets_args(args, writes, s);
+            call_forgets(slots, args, &callee.effects, s);
             // What the callee leaves in the memory it was given, as a function returning a key
             // through a pointer does.
-            if let Writes::Known(_, values) = writes {
-                for (&(r, off), &v) in values {
-                    if let Some(k) = s[r].stack_at() {
-                        slots.insert(k.wrapping_add(off), consts(v));
-                    } else if let Some((e, k)) = s[r].entry_at() {
-                        args.insert((e, k.wrapping_add(off)), consts(v));
-                    }
+            for (&(r, off), &v) in &callee.values {
+                if let Some(k) = s[r].stack_at() {
+                    slots.insert(k.wrapping_add(off), consts(v));
+                } else if let Some((e, k)) = s[r].entry_at() {
+                    args.insert((e, k.wrapping_add(off)), consts(v));
                 }
             }
             // The VM hands a syscall r1 to r5 by value and sets only r0. After an internal call,
@@ -645,7 +632,7 @@ pub struct FnInfo {
     /// Register values just before selected instructions, still in terms of this function's
     /// parameters (resolved across callers in `analyze_range`).
     pub raw: RawSnapshots,
-    /// The 8-byte constants in argument memory at every exit (see `writes::Values`).
+    /// The 8-byte constants in argument memory at every exit (see `effects::Summary`).
     pub exit_values: Values,
     /// The effects its own body shows (see `effects::body_effects`).
     pub body_effects: Effects,
@@ -756,8 +743,9 @@ pub struct FnSnapshots {
     pub mem_loads: BTreeMap<usize, PerState<Option<ConstSet>>>,
     /// Natural loops: header and body.
     pub loops: BTreeMap<usize, BTreeSet<usize>>,
-    /// The effects this function's own body shows (see `effects::body_effects`): for now, the
-    /// argument pairs it compares. Those of the calls it makes are added in `RangeResult::effects`.
+    /// The effects this function's own body shows (see `effects::body_effects`): the argument
+    /// pairs it compares, and what its stores write. Those of the calls it makes are added in
+    /// `RangeResult::effects`.
     pub body_effects: Effects,
 }
 
@@ -865,7 +853,7 @@ pub fn analyze_function<'a>(
     calls: &Calls,
     stops: &Stops,
     entry: usize,
-    internal: &dyn Fn(usize) -> Option<&'a Writes>,
+    internal: &dyn Fn(usize) -> Option<&'a Summary>,
 ) -> FnInfo {
     let mut init = Regs::default();
     for r in Reg::inputs() {
@@ -884,7 +872,7 @@ pub fn analyze_function<'a>(
             st,
             code,
             call,
-            writes::writes_at(call, internal),
+            summary_at(call, internal),
         )
     };
     // The states on entry to each block, to a fixpoint: each of a block's states on exit added to
@@ -951,8 +939,22 @@ pub fn analyze_function<'a>(
     }
     info.reached = cfg.reached;
     info.loops = loops::natural_loops(code, stops, entry, &info.reached);
-    info.body_effects = effects::body_effects(&info.raw, &info.loops);
+    info.body_effects = effects::body_effects(&info.raw, &info.loops, code.model_alu);
     info
+}
+
+/// The summary of the call `call`: a syscall's (`effects::syscall_summary`), an internal callee's
+/// from `internal`, and for a callee not analysed, an indirect or an unresolved call, that it may
+/// write memory not told apart.
+fn summary_at<'a>(
+    call: Option<&Call>,
+    internal: &dyn Fn(usize) -> Option<&'a Summary>,
+) -> &'a Summary {
+    match call {
+        Some(Call::Syscall { name, .. }) => effects::syscall_summary(name),
+        Some(Call::Internal(t)) => internal(*t).unwrap_or(Summary::unknown()),
+        _ => Summary::unknown(),
+    }
 }
 
 /// The 8-byte constants state `st` holds in argument memory.
@@ -983,7 +985,7 @@ pub struct RangeResult {
     pub functions: usize,
     /// Recorded values per reachable function (keyed by its entry instruction).
     pub snapshots: BTreeMap<usize, FnSnapshots>,
-    /// What each function writes through its arguments (keyed by its entry instruction).
+    /// What each function's callers see of it (keyed by its entry instruction).
     #[cfg(test)]
     pub summaries: Summaries,
     /// What each reachable function does with the memory its registers point to, where it does
@@ -1042,7 +1044,7 @@ pub fn analyze_range(code: &Code, calls: &Calls, roots: &BTreeSet<usize>) -> Ran
         _ => None,
     }));
     let stops = returns::stops(code, calls, &entries);
-    let (fns, _summaries, mut effects) = analyze_callees_first(code, calls, &stops, &entries);
+    let (fns, summaries) = analyze_callees_first(code, calls, &stops, &entries);
 
     // Functions reachable from the roots through direct calls.
     let mut reachable_fns = BTreeSet::new();
@@ -1093,7 +1095,11 @@ pub fn analyze_range(code: &Code, calls: &Calls, roots: &BTreeSet<usize>) -> Ran
         }
     }
 
-    effects.retain(|f, _| reachable_fns.contains(f));
+    let effects = summaries
+        .iter()
+        .filter(|(f, s)| reachable_fns.contains(*f) && !s.effects.is_empty())
+        .map(|(&f, s)| (f, s.effects.clone()))
+        .collect();
     let mut out = RangeResult {
         functions: fns.len(),
         effects,
@@ -1101,7 +1107,7 @@ pub fn analyze_range(code: &Code, calls: &Calls, roots: &BTreeSet<usize>) -> Ran
     };
     #[cfg(test)]
     {
-        out.summaries = _summaries;
+        out.summaries = summaries;
     }
     // Snapshots of reachable functions, with parameters resolved through the values their callers
     // pass. An empty set (no caller contributes) is unknown.
@@ -1169,25 +1175,28 @@ pub fn analyze_range(code: &Code, calls: &Calls, roots: &BTreeSet<usize>) -> Ran
     out
 }
 
-/// Rounds the functions of a call cycle get for their summaries to settle, before they are taken as
-/// unknown.
+/// What each function's callers see of it, keyed by its entry instruction (see `effects::Summary`).
+pub type Summaries = FxHashMap<usize, Summary>;
+
+/// Rounds the functions of a call cycle get for their summaries to settle, before they are taken to
+/// write memory not told apart.
 const CYCLE_ROUNDS: usize = 8;
 
-/// Analyse every function callee first, so that each call forgets only what its callee writes
-/// (see `writes`), and work out its effects from its callees' (see `effects`). Components of the
-/// call graph at the same level (one above the highest component they call) do not depend on each
-/// other, and are analysed in parallel.
+/// Analyse every function callee first, so that each call forgets only what its callee writes and
+/// takes up its other effects (see `effects`). Components of the call graph at the same level (one
+/// above the highest component they call) do not depend on each other, and are analysed in
+/// parallel.
 fn analyze_callees_first(
     code: &Code,
     calls: &Calls,
     stops: &Stops,
     entries: &BTreeSet<usize>,
-) -> (BTreeMap<usize, FnInfo>, Summaries, BTreeMap<usize, Effects>) {
+) -> (BTreeMap<usize, FnInfo>, Summaries) {
     let callees: FxHashMap<usize, Vec<usize>> = entries
         .par_iter()
         .map(|&e| (e, internal_callees(code, calls, stops, e)))
         .collect();
-    let components = writes::components(entries, &callees);
+    let components = callgraph::components(entries, &callees);
     let mut component_of: FxHashMap<usize, usize> = FxHashMap::default();
     let mut level_of = vec![0; components.len()];
     let mut levels: Vec<Vec<usize>> = Vec::new();
@@ -1209,37 +1218,26 @@ fn analyze_callees_first(
     }
     let mut fns = BTreeMap::new();
     let mut summaries = Summaries::default();
-    let mut effects = BTreeMap::new();
     for level in levels {
-        let done: Vec<Analysed> = level
+        let done: Vec<Vec<(usize, FnInfo, Summary)>> = level
             .par_iter()
             .map(|&c| {
                 let (members, cyclic) = &components[c];
-                analyze_component(code, calls, stops, members, *cyclic, &summaries, &effects)
+                analyze_component(code, calls, stops, members, *cyclic, &summaries)
             })
             .collect();
-        for component in done {
-            for (e, info, w) in component.functions {
-                fns.insert(e, info);
-                summaries.insert(e, w);
-            }
-            effects.extend(component.effects);
+        for (e, info, summary) in done.into_iter().flatten() {
+            fns.insert(e, info);
+            summaries.insert(e, summary);
         }
     }
-    (fns, summaries, effects)
+    (fns, summaries)
 }
 
-/// One component of the call graph, analysed: each function's entry, what was recorded in it, and
-/// what it writes; and the effects of those that have any.
-struct Analysed {
-    functions: Vec<(usize, FnInfo, Writes)>,
-    effects: BTreeMap<usize, Effects>,
-}
-
-/// Analyse the functions of one component of the call graph, given the summaries and effects of
-/// those it calls. A cycle starts from writing nothing and is analysed again until its summaries
-/// stop changing, or, after `CYCLE_ROUNDS`, once more with them unknown. The effects are worked
-/// out from the analysis that settles (see `effects::of_component`): no analysis reads them.
+/// Analyse the functions of one component of the call graph, given the summaries of those it
+/// calls, and summarise them (`summarize`). A cycle starts from doing nothing and is analysed
+/// again until its summaries stop changing, or, after `CYCLE_ROUNDS`, once more with them writing
+/// memory not told apart.
 fn analyze_component(
     code: &Code,
     calls: &Calls,
@@ -1247,41 +1245,50 @@ fn analyze_component(
     members: &[usize],
     cyclic: bool,
     done: &Summaries,
-    done_effects: &BTreeMap<usize, Effects>,
-) -> Analysed {
-    let analyze = |own: &Summaries| {
+) -> Vec<(usize, FnInfo, Summary)> {
+    let analyze = |own: &Summaries| -> Vec<FnInfo> {
         let lookup = |t: usize| own.get(&t).or_else(|| done.get(&t));
-        let infos: Vec<FnInfo> = members
+        members
             .iter()
             .map(|&m| analyze_function(code, calls, stops, m, &lookup))
-            .collect();
-        let next: Summaries = members
-            .iter()
-            .zip(&infos)
-            .map(|(&m, info)| {
-                let w =
-                    writes::summarize(&info.raw, &info.exit_values, calls, &lookup, code.model_alu);
-                (m, w)
-            })
-            .collect();
-        (infos, next)
+            .collect()
     };
-    let settled = || {
-        let mut own: Summaries = members.iter().map(|&m| (m, Writes::default())).collect();
-        for _ in 0..CYCLE_ROUNDS {
-            let (infos, next) = analyze(&own);
-            if !cyclic || next == own {
-                return (infos, next);
-            }
-            own = next;
+    let summarize = |infos: &[FnInfo]| summarize(members, infos, cyclic, calls, done);
+    let mut own: Summaries = members.iter().map(|&m| (m, Summary::default())).collect();
+    for _ in 0..CYCLE_ROUNDS {
+        let infos = analyze(&own);
+        let next = summarize(&infos);
+        if !cyclic || next == own {
+            return with_summaries(members, infos, &next);
         }
-        let unknown: Summaries = members.iter().map(|&m| (m, Writes::Unknown)).collect();
-        (analyze(&unknown).0, unknown)
-    };
-    let (infos, writes) = settled();
+        own = next;
+    }
+    let unknown: Summaries = members
+        .iter()
+        .map(|&m| (m, Summary::unknown().clone()))
+        .collect();
+    let infos = analyze(&unknown);
+    let mut found = summarize(&infos);
+    for summary in found.values_mut() {
+        summary.effects.insert(effects::WRITES_UNKNOWN);
+        *summary = Summary::new(std::mem::take(&mut summary.effects), &Values::new());
+    }
+    with_summaries(members, infos, &found)
+}
+
+/// The summaries of the functions `members` of one component of the call graph, from what was
+/// recorded in them (`infos`), given those of the functions it calls (`done`): their effects
+/// (`effects::of_component`), and what they leave in the memory they are given.
+fn summarize(
+    members: &[usize],
+    infos: &[FnInfo],
+    cyclic: bool,
+    calls: &Calls,
+    done: &Summaries,
+) -> Summaries {
     let functions: Vec<effects::Function> = members
         .iter()
-        .zip(&infos)
+        .zip(infos)
         .map(|(&entry, info)| effects::Function {
             entry,
             body: &info.body_effects,
@@ -1293,16 +1300,31 @@ fn analyze_component(
                 .collect(),
         })
         .collect();
-    let effects = effects::of_component(&functions, cyclic, calls, done_effects);
-    Analysed {
-        functions: members
-            .iter()
-            .copied()
-            .zip(infos)
-            .map(|(m, info)| (m, info, writes[&m].clone()))
-            .collect(),
-        effects,
-    }
+    let mut found = effects::of_component(&functions, cyclic, calls, &|t| {
+        done.get(&t).map(|s| &s.effects)
+    });
+    members
+        .iter()
+        .zip(infos)
+        .map(|(m, info)| {
+            let effects = found.remove(m).unwrap_or_default();
+            (*m, Summary::new(effects, &info.exit_values))
+        })
+        .collect()
+}
+
+/// Each of `members` with what was recorded in it and its summary.
+fn with_summaries(
+    members: &[usize],
+    infos: Vec<FnInfo>,
+    summaries: &Summaries,
+) -> Vec<(usize, FnInfo, Summary)> {
+    members
+        .iter()
+        .copied()
+        .zip(infos)
+        .map(|(m, info)| (m, info, summaries[&m].clone()))
+        .collect()
 }
 
 /// The internal functions the body entered at `entry` calls. What a function reaches does not
@@ -1352,7 +1374,7 @@ fn add_sets(a: &Val, b: &Val) -> Val {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::effects::{ArgMemory, Effect, Len};
+    use crate::effects::{ArgMemory, Effect};
     use crate::registers::*;
     use crate::sbpf::{Code, RelocCalls, classify_calls};
     use crate::syscalls::{hash_table, syscall_hash};
@@ -2205,20 +2227,26 @@ mod tests {
         [syscall("sol_memcpy_"), exit()]
     }
 
+    /// A summary writing `len` bytes from `offset` in r1's memory, leaving `values`.
+    fn writes_r1(offset: i64, len: Len, values: Values) -> Summary {
+        let m = ArgMemory {
+            reg: R1,
+            pointers: Pointers::NONE,
+            offset: Offset::at(offset),
+            len,
+        };
+        Summary {
+            effects: [Effect::Writes(Memory::Arg(m))].into(),
+            values,
+        }
+    }
+
     #[test]
     fn a_copy_ending_below_a_slot_keeps_it() {
         // 56 bytes from r10 - 72 end at r10 - 16, where the spill starts.
         let (r2, r) = spill_across(56, &memcpy_wrapper());
         assert_eq!(r2, consts(7));
-        let copies = writes::Write {
-            reg: R1,
-            offset: 0,
-            len: WriteLen::Reg(R3),
-        };
-        assert_eq!(
-            r.summaries[&12],
-            Writes::Known([copies].into(), Values::new())
-        );
+        assert_eq!(r.summaries[&12], writes_r1(0, Len::Reg(R3), Values::new()));
     }
 
     #[test]
@@ -2235,7 +2263,7 @@ mod tests {
             &[instr(LDXDW, 1, 1, 0, 0), instr(0x7a, 1, 0, 0, 1), exit()],
         );
         assert_eq!(r2, Val::Loaded(Place::Frame(Offset::at(-16)), 8));
-        assert_eq!(r.summaries[&12], Writes::Unknown);
+        assert_eq!(&r.summaries[&12], Summary::unknown());
     }
 
     #[test]
@@ -2254,15 +2282,10 @@ mod tests {
                 exit(),
             ],
         );
-        let joined = writes::Write {
-            reg: R1,
-            offset: 8,
-            len: WriteLen::Fixed(16),
-        };
         // The stored 1 is left at r1 + 8 on the only path.
         assert_eq!(
             r.summaries[&12],
-            Writes::Known([joined].into(), [((R1, 8), 1)].into())
+            writes_r1(8, Len::Fixed(16), [((R1, 8), 1)].into())
         );
     }
 
@@ -2302,15 +2325,7 @@ mod tests {
         );
         // Neither constant is left on every exit: where r2 == 0 each returns with only its own,
         // and the other may write over it.
-        let both = Writes::Known(
-            [writes::Write {
-                reg: R1,
-                offset: 0,
-                len: WriteLen::Fixed(16),
-            }]
-            .into(),
-            Values::new(),
-        );
+        let both = writes_r1(0, Len::Fixed(16), Values::new());
         assert_eq!(r.summaries[&12], both);
         assert_eq!(r.summaries[&16], both);
     }
@@ -2351,10 +2366,7 @@ mod tests {
         ];
         let (code, r) = returned_through_r1(&getter);
         let left = [((R1, 0), KEY_FIRST), ((R1, 0x18), KEY_LAST)].into();
-        let Writes::Known(_, values) = &r.summaries[&at_slot(&code, 7)] else {
-            panic!("the getter's writes are known");
-        };
-        assert_eq!(*values, left);
+        assert_eq!(r.summaries[&at_slot(&code, 7)].values, left);
         assert_eq!(one(&r.snapshots[&0].calls[&5]).raw[R2], consts(KEY_FIRST));
     }
 
@@ -2363,11 +2375,9 @@ mod tests {
         // if r3 == 0 skip the store; *r1 = 5; exit.
         let getter = [instr(0x15, 3, 0, 1, 0), instr(0x7a, 1, 0, 0, 5), exit()];
         let (code, r) = returned_through_r1(&getter);
-        let Writes::Known(writes, values) = &r.summaries[&at_slot(&code, 7)] else {
-            panic!("the getter's writes are known");
-        };
-        assert_eq!(writes.len(), 1);
-        assert!(values.is_empty());
+        let getter = &r.summaries[&at_slot(&code, 7)];
+        assert_eq!(getter.effects.len(), 1);
+        assert!(getter.values.is_empty());
         assert_eq!(
             one(&r.snapshots[&0].calls[&5]).raw[R2],
             Val::Loaded(Place::Frame(Offset::at(-32)), 8)
@@ -2379,10 +2389,10 @@ mod tests {
         // The getter at 7 calls the one at 9 with its own r1: *r1 = 5.
         let getter = [call_to(7, 9), exit(), instr(0x7a, 1, 0, 0, 5), exit()];
         let (code, r) = returned_through_r1(&getter);
-        let Writes::Known(_, values) = &r.summaries[&at_slot(&code, 7)] else {
-            panic!("the wrapper's writes are known");
-        };
-        assert_eq!(*values, [((R1, 0), 5)].into());
+        assert_eq!(
+            r.summaries[&at_slot(&code, 7)].values,
+            [((R1, 0), 5)].into()
+        );
         assert_eq!(one(&r.snapshots[&0].calls[&5]).raw[R2], consts(5));
     }
 
@@ -2391,14 +2401,14 @@ mod tests {
         // *r1 = 5; *r2 = 6: r2 may point into r1's memory, so only the 6 is known to be left.
         let getter = [instr(0x7a, 1, 0, 0, 5), instr(0x7a, 2, 0, 0, 6), exit()];
         let (code, r) = returned_through_r1(&getter);
-        let Writes::Known(_, values) = &r.summaries[&at_slot(&code, 7)] else {
-            panic!("the getter's writes are known");
-        };
-        assert_eq!(*values, [((R2, 0), 6)].into());
+        assert_eq!(
+            r.summaries[&at_slot(&code, 7)].values,
+            [((R2, 0), 6)].into()
+        );
     }
 
     #[test]
-    fn a_cycle_whose_writes_keep_growing_is_unknown() {
+    fn a_cycle_writing_further_on_every_pass_writes_with_no_upper_bound() {
         // f at 12: *r1 = 1; r1 += 8; unless r2 == 0, call f: one more slot each round.
         let (r2, r) = spill_across(
             0,
@@ -2410,7 +2420,11 @@ mod tests {
                 exit(),
             ],
         );
-        assert_eq!(r.summaries[&12], Writes::Unknown);
+        // The 1 stays at r1 + 0: the call writes only from r1 + 8 up.
+        assert_eq!(
+            r.summaries[&12],
+            writes_r1(0, Len::Unbounded, [((R1, 0), 1)].into())
+        );
         assert_eq!(r2, Val::Loaded(Place::Frame(Offset::at(-16)), 8));
     }
 
@@ -2696,12 +2710,12 @@ mod tests {
 
     fn compared(regs: [Reg; 2], len: Len) -> Effects {
         regs.map(|reg| {
-            Effect::Compares(ArgMemory {
+            Effect::Compares(Memory::Arg(ArgMemory {
                 reg,
                 pointers: Pointers::NONE,
                 offset: Offset::ZERO,
                 len,
-            })
+            }))
         })
         .into()
     }
@@ -2921,17 +2935,7 @@ mod tests {
                 exit(),                                 // 19
             ],
         );
-        let from = |offset| {
-            Writes::Known(
-                [writes::Write {
-                    reg: R1,
-                    offset,
-                    len: WriteLen::Unbounded,
-                }]
-                .into(),
-                Values::new(),
-            )
-        };
+        let from = |offset| writes_r1(offset, Len::Unbounded, Values::new());
         assert_eq!(r.summaries[&15], from(0));
         assert_eq!(r.summaries[&12], from(16));
     }

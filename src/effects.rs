@@ -8,17 +8,29 @@
 //! `keys_at` reads the keys argument memory holds at a call.
 //!
 //! The effects are comparisons, which precompile ID checks are made of; invocations, whose
-//! memory holds the invoked program's ID; and hashing, of which hash chains are made.
+//! memory holds the invoked program's ID; hashing, of which hash chains are made; and writes, so
+//! that a call forgets only what its callee can write (see `constprop`). A function's `Summary`
+//! adds what it leaves in the memory it is given on every path.
 
 use crate::{
     constprop::{AtCall, ConstSet, Offset, Place, Pointers, RawCall, RawSnapshots, Val},
     join::{Join, Merge},
     regions::{self, DataRegion},
-    registers::{R1, R2, R3, Reg},
+    registers::{R1, R2, R3, R4, Reg},
     sbpf::{Call, Calls},
 };
+use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::LazyLock;
+
+/// Memory an effect acts on, as the function sees it: memory it reaches from one of its registers,
+/// or memory it cannot tell apart, which may be any it reaches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Memory {
+    Arg(ArgMemory),
+    Unknown,
+}
 
 /// Memory a function reaches through a register it is given: `offset` bytes on from where the
 /// register points on entry, after following `pointers`; `len` bytes.
@@ -49,6 +61,8 @@ pub enum Len {
     Fixed(i64),
     /// Taken from a register on entry, as r3 for sol_memcmp_.
     Reg(Reg),
+    /// Everything from the start up: written memory only.
+    Unbounded,
 }
 
 /// The argument memory a function compares.
@@ -66,15 +80,12 @@ impl HashFunction {
     /// Bytes of every hash function's output.
     pub const DIGEST_LEN: i64 = 32;
 
-    /// The hash function syscall `name` computes.
-    pub fn of_syscall(name: &str) -> Option<HashFunction> {
-        match name {
-            "sol_sha256" => Some(HashFunction::Sha256),
-            "sol_keccak256" => Some(HashFunction::Keccak256),
-            "sol_blake3" => Some(HashFunction::Blake3),
-            _ => None,
-        }
-    }
+    /// Every hash function a syscall computes.
+    pub const ALL: [HashFunction; 3] = [
+        HashFunction::Sha256,
+        HashFunction::Keccak256,
+        HashFunction::Blake3,
+    ];
 
     /// The syscall computing this hash function.
     pub const fn syscall(self) -> &'static str {
@@ -92,8 +103,8 @@ impl HashFunction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Digest {
     pub function: HashFunction,
-    pub slices: ArgMemory,
-    pub output: ArgMemory,
+    pub slices: Memory,
+    pub output: Memory,
 }
 
 impl Digest {
@@ -108,27 +119,19 @@ impl Digest {
             ..self
         })
     }
-
-    /// This digest, a callee's, in terms of the calling function's own registers: both the
-    /// descriptors and the output reached from them (`ArgMemory::located_through`).
-    fn through_call(self, c: &RawCall) -> Option<Digest> {
-        Some(Digest {
-            slices: self.slices.located_through(c)?,
-            output: self.output.located_through(c)?,
-            ..self
-        })
-    }
 }
 
-/// Something a function does with the memory its registers point to.
+/// Something a function does with memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Effect {
     /// Compares this memory with other memory.
-    Compares(ArgMemory),
+    Compares(Memory),
     /// Invokes the program whose ID is this memory's 32 bytes.
-    Invokes(ArgMemory),
+    Invokes(Memory),
     /// Hashes slices into a digest.
     Hashes(Digest),
+    /// May write this memory.
+    Writes(Memory),
 }
 
 /// A function's effects.
@@ -136,7 +139,7 @@ pub type Effects = BTreeSet<Effect>;
 
 impl Effect {
     /// This effect and `other` as one, where they differ only in offsets: `self`'s widened by
-    /// `other`'s (see `Merge::Widen`).
+    /// `other`'s (see `Merge::Widen`). Writes are widened by what they cover (`widen_writes`).
     fn widened(self, other: Effect) -> Option<Effect> {
         match (self, other) {
             (Effect::Compares(a), Effect::Compares(b)) => a.widened(b).map(Effect::Compares),
@@ -146,29 +149,119 @@ impl Effect {
         }
     }
 
-    /// This effect, a callee's, in terms of the calling function's own registers (`regs` at the
-    /// call); None where those do not reach it.
+    /// This effect, a callee's, in terms of the calling function's own registers given what call
+    /// `c` is given; None where its memory is the caller's own, which its callers do not see (see
+    /// `ArgMemory::through_call`). A hash of the caller's own slices still writes its digest.
     fn through_call(self, c: &RawCall) -> Option<Effect> {
         match self {
             Effect::Compares(m) => m.through_call(c).map(Effect::Compares),
             Effect::Invokes(m) => m.through_call(c).map(Effect::Invokes),
-            Effect::Hashes(d) => d.through_call(c).map(Effect::Hashes),
+            Effect::Hashes(d) => {
+                let output = d.output.located_through(c)?;
+                Some(match d.slices.located_through(c) {
+                    Some(slices) => Effect::Hashes(Digest {
+                        slices,
+                        output,
+                        ..d
+                    }),
+                    None => Effect::Writes(output),
+                })
+            }
+            Effect::Writes(m) => m.located_through(c).map(Effect::Writes),
+        }
+    }
+
+    /// The memory this effect writes.
+    pub fn written(self) -> Option<Memory> {
+        match self {
+            Effect::Writes(m) => Some(m),
+            Effect::Hashes(d) => Some(d.output),
+            _ => None,
         }
     }
 }
 
-/// The memory compared among `effects`.
+impl Memory {
+    /// This memory and `other` as one, where they differ only in offsets (see
+    /// `ArgMemory::widened`).
+    fn widened(self, other: Memory) -> Option<Memory> {
+        match (self, other) {
+            (Memory::Arg(a), Memory::Arg(b)) => a.widened(b).map(Memory::Arg),
+            (Memory::Unknown, Memory::Unknown) => Some(Memory::Unknown),
+            _ => None,
+        }
+    }
+
+    /// Memory a callee reads, in the calling function's terms (`ArgMemory::through_call`).
+    fn through_call(self, c: &RawCall) -> Option<Memory> {
+        match self {
+            Memory::Arg(m) => m.through_call(c),
+            Memory::Unknown => Some(Memory::Unknown),
+        }
+    }
+
+    /// Memory a callee writes or locates, in the calling function's terms
+    /// (`ArgMemory::located_through`).
+    fn located_through(self, c: &RawCall) -> Option<Memory> {
+        match self {
+            Memory::Arg(m) => m.located_through(c),
+            Memory::Unknown => Some(Memory::Unknown),
+        }
+    }
+}
+
+/// What a function's callers see of it: its effects, and what it leaves in the memory it is given
+/// on every path to its exit: the 8-byte constant at each (register, offset), as a function
+/// returning a key through a pointer writes it. None where it may write memory it cannot tell
+/// apart.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Summary {
+    pub effects: Effects,
+    pub values: Values,
+}
+
+/// What a function leaves in memory it is given on every path (see `Summary`).
+pub type Values = BTreeMap<(Reg, i64), i64>;
+
+/// Writing memory not told apart.
+pub const WRITES_UNKNOWN: Effect = Effect::Writes(Memory::Unknown);
+
+impl Summary {
+    /// The summary of a function with these `effects`, the memory they write settled
+    /// (`settle_writes`), leaving `values` on every path.
+    pub fn new(mut effects: Effects, values: &Values) -> Summary {
+        settle_writes(&mut effects);
+        let values = if effects.contains(&WRITES_UNKNOWN) {
+            Values::new()
+        } else {
+            values.clone()
+        };
+        Summary { effects, values }
+    }
+
+    /// The summary of a call to anything not known: it may write memory not told apart.
+    pub fn unknown() -> &'static Summary {
+        &UNKNOWN
+    }
+}
+
+static UNKNOWN: LazyLock<Summary> = LazyLock::new(|| Summary {
+    effects: [WRITES_UNKNOWN].into(),
+    values: Values::new(),
+});
+
+/// The memory compared among `effects`, where it is told apart.
 pub fn compared(effects: &Effects) -> impl Iterator<Item = ArgMemory> + '_ {
     effects.iter().filter_map(|e| match e {
-        Effect::Compares(m) => Some(*m),
+        Effect::Compares(Memory::Arg(m)) => Some(*m),
         _ => None,
     })
 }
 
-/// The memory holding invoked programs' IDs among `effects`.
+/// The memory holding invoked programs' IDs among `effects`, where it is told apart.
 pub fn invoked(effects: &Effects) -> impl Iterator<Item = ArgMemory> + '_ {
     effects.iter().filter_map(|e| match e {
-        Effect::Invokes(m) => Some(*m),
+        Effect::Invokes(Memory::Arg(m)) => Some(*m),
         _ => None,
     })
 }
@@ -197,42 +290,90 @@ const C_INSTRUCTION_ID: ArgMemory = ArgMemory {
     len: Len::Fixed(32),
 };
 
-/// A syscall's effects: `sol_memcmp_` compares r1 and r2 over r3 bytes, the invoke syscalls
-/// invoke the program whose ID their instruction holds, and the hash syscalls hash r2 slices
-/// described at r1 into r3.
-pub fn syscall_effects(name: &str) -> Effects {
-    if let Some(function) = HashFunction::of_syscall(name) {
-        let at = |reg, len| ArgMemory {
+/// A syscall's summary: those listed in `SYSCALLS`, and for any other, that it may write memory
+/// not told apart.
+pub fn syscall_summary(name: &str) -> &'static Summary {
+    SYSCALLS.get(name).unwrap_or(&UNKNOWN)
+}
+
+/// The syscalls whose effects are known: `sol_memcmp_` compares r1 and r2 over r3 bytes and writes
+/// its result at r4; the memory syscalls write r1's memory over r3 bytes; the hash syscalls hash r2
+/// slices described at r1 into r3; logging and stopping write nothing. The invoke syscalls invoke
+/// the program whose ID their instruction holds, and may write memory not told apart, as the
+/// program invoked may.
+static SYSCALLS: LazyLock<FxHashMap<&'static str, Summary>> = LazyLock::new(|| {
+    let at = |reg, len| {
+        Memory::Arg(ArgMemory {
             reg,
             pointers: Pointers::NONE,
             offset: Offset::ZERO,
             len,
-        };
-        return [Effect::Hashes(Digest {
+        })
+    };
+    let hashes = HashFunction::ALL.map(|function| {
+        let digest = Digest {
             function,
             slices: at(R1, Len::Reg(R2)),
             output: at(R3, Len::Fixed(HashFunction::DIGEST_LEN)),
-        })]
-        .into();
-    }
-    match name {
-        "sol_invoke_signed_rust" => [Effect::Invokes(RUST_INSTRUCTION_ID)].into(),
-        "sol_invoke_signed_c" | "sol_invoke_signed_v2" => {
-            [Effect::Invokes(C_INSTRUCTION_ID)].into()
-        }
-        "sol_memcmp_" => [R1, R2]
-            .map(|reg| {
-                Effect::Compares(ArgMemory {
-                    reg,
-                    pointers: Pointers::NONE,
-                    offset: Offset::ZERO,
-                    len: Len::Reg(R3),
-                })
-            })
-            .into(),
-        _ => Effects::new(),
-    }
-}
+        };
+        (function.syscall(), vec![Effect::Hashes(digest)])
+    });
+    let memory = ["sol_memcpy_", "sol_memmove_", "sol_memset_"]
+        .map(|name| (name, vec![Effect::Writes(at(R1, Len::Reg(R3)))]));
+    let none = [
+        "sol_log_",
+        "sol_log_64_",
+        "sol_log_pubkey",
+        "sol_log_compute_units_",
+        "sol_log_data",
+        "sol_panic_",
+        "abort",
+    ]
+    .map(|name| (name, vec![]));
+    let others = [
+        (
+            "sol_memcmp_",
+            vec![
+                Effect::Compares(at(R1, Len::Reg(R3))),
+                Effect::Compares(at(R2, Len::Reg(R3))),
+                Effect::Writes(at(R4, Len::Fixed(4))),
+            ],
+        ),
+        (
+            "sol_invoke_signed_rust",
+            vec![
+                Effect::Invokes(Memory::Arg(RUST_INSTRUCTION_ID)),
+                WRITES_UNKNOWN,
+            ],
+        ),
+        (
+            "sol_invoke_signed_c",
+            vec![
+                Effect::Invokes(Memory::Arg(C_INSTRUCTION_ID)),
+                WRITES_UNKNOWN,
+            ],
+        ),
+        (
+            "sol_invoke_signed_v2",
+            vec![
+                Effect::Invokes(Memory::Arg(C_INSTRUCTION_ID)),
+                WRITES_UNKNOWN,
+            ],
+        ),
+    ];
+    hashes
+        .into_iter()
+        .chain(memory)
+        .chain(none)
+        .chain(others)
+        .map(|(name, effects)| {
+            (
+                name,
+                Summary::new(effects.into_iter().collect(), &Values::new()),
+            )
+        })
+        .collect()
+});
 
 /// A function, as its effects are worked out: what its own body shows (`body_effects`), and each
 /// call it makes, once per state reaching it: the call instruction and what the callee is given.
@@ -242,39 +383,51 @@ pub struct Function<'a> {
     pub calls: Vec<(usize, &'a RawCall)>,
 }
 
-/// The effects of the functions of one component of the call graph (see `writes::components`),
+/// The effects of the functions of one component of the call graph (see `callgraph::components`),
 /// given those of the functions it calls (`done`): each one's own body's, and its calls' on any
-/// path, translated through what each call is given (`Effect::through_call`). The functions of a
-/// cycle are worked out again until none changes. A cycle can move a pointer on every pass, so
-/// there each function keeps one effect per kind, memory and length, widening offsets
-/// (`widen_into`), which ends the passes: the registers, `MAX_POINTERS` and the lengths seen are
-/// finite. Functions with no effects are left out.
-pub fn of_component(
+/// path, translated through what each call is given (`Effect::through_call`), the memory written
+/// settled (`settle_writes`).
+///
+/// The functions of a cycle are worked out again until none changes, each pass adding to what the
+/// last found. As many passes as the cycle has functions take every effect around it once; past
+/// those, a cycle can move a pointer or write further on every pass, so each function keeps one
+/// effect per kind, memory and length, widening offsets (`widen_into`), and the hull of what it
+/// writes through each base, widened (`widen_writes`). That ends the passes: the registers,
+/// `MAX_POINTERS` and the lengths seen are finite.
+pub fn of_component<'a>(
     functions: &[Function],
     cyclic: bool,
     calls: &Calls,
-    done: &BTreeMap<usize, Effects>,
+    done: &dyn Fn(usize) -> Option<&'a Effects>,
 ) -> BTreeMap<usize, Effects> {
     let mut found: BTreeMap<usize, Effects> = BTreeMap::new();
-    loop {
+    for pass in 1.. {
         let mut changed = false;
         for f in functions {
-            let callee = |t: usize| found.get(&t).or_else(|| done.get(&t));
+            let callee = |t: usize| found.get(&t).or_else(|| done(t));
             let mut effects = own_and_passed(f, calls, &callee);
-            if cyclic {
-                let mut widened = found.get(&f.entry).cloned().unwrap_or_default();
-                widen_into(&mut widened, effects);
-                effects = widened;
+            if cyclic && let Some(last) = found.get(&f.entry) {
+                let mut next = last.clone();
+                if pass > functions.len() {
+                    widen_into(&mut next, effects);
+                    settle_writes(&mut next);
+                    widen_writes(last, &mut next);
+                } else {
+                    next.extend(effects);
+                    settle_writes(&mut next);
+                }
+                effects = next;
             }
-            if !effects.is_empty() && found.get(&f.entry) != Some(&effects) {
+            if found.get(&f.entry) != Some(&effects) {
                 found.insert(f.entry, effects);
                 changed = true;
             }
         }
         if !cyclic || !changed {
-            return found;
+            break;
         }
     }
+    found
 }
 
 /// Every function's effects, worked out callee first as `constprop` does, from snapshots: for
@@ -284,8 +437,7 @@ pub fn summaries(
     snapshots: &BTreeMap<usize, crate::constprop::FnSnapshots>,
     calls: &Calls,
 ) -> BTreeMap<usize, Effects> {
-    use crate::writes;
-    use rustc_hash::FxHashMap;
+    use crate::callgraph;
     let entries: BTreeSet<usize> = snapshots.keys().copied().collect();
     let callees: FxHashMap<usize, Vec<usize>> = snapshots
         .iter()
@@ -302,7 +454,7 @@ pub fn summaries(
         })
         .collect();
     let mut found: BTreeMap<usize, Effects> = BTreeMap::new();
-    for (members, cyclic) in writes::components(&entries, &callees) {
+    for (members, cyclic) in callgraph::components(&entries, &callees) {
         let functions: Vec<Function> = members
             .iter()
             .map(|&entry| {
@@ -318,7 +470,7 @@ pub fn summaries(
                 }
             })
             .collect();
-        let component = of_component(&functions, cyclic, calls, &found);
+        let component = of_component(&functions, cyclic, calls, &|t| found.get(&t));
         found.extend(component);
     }
     found
@@ -340,21 +492,26 @@ fn widen_into(summary: &mut Effects, effects: Effects) {
 
 /// The effects of the call at `site`, in the callee's terms: a syscall's, or an internal
 /// function's from `summaries`.
-pub fn at_call(calls: &Calls, summaries: &BTreeMap<usize, Effects>, site: usize) -> Effects {
+pub fn at_call<'a>(
+    calls: &Calls,
+    summaries: &'a BTreeMap<usize, Effects>,
+    site: usize,
+) -> &'a Effects {
     callee_effects(calls, site, &|t| summaries.get(&t))
 }
 
 /// The effects of the call at `site`, in the callee's terms: a syscall's, or an internal
-/// function's from `callee`.
+/// function's from `callee`; for any other call, that it may write memory not told apart.
 fn callee_effects<'a>(
     calls: &Calls,
     site: usize,
     callee: &dyn Fn(usize) -> Option<&'a Effects>,
-) -> Effects {
+) -> &'a Effects {
+    static NONE: Effects = Effects::new();
     match calls.get(&site) {
-        Some(Call::Syscall { name, .. }) => syscall_effects(name),
-        Some(Call::Internal(i)) => callee(*i).cloned().unwrap_or_default(),
-        _ => Effects::new(),
+        Some(Call::Syscall { name, .. }) => &syscall_summary(name).effects,
+        Some(Call::Internal(i)) => callee(*i).unwrap_or(&NONE),
+        _ => &Summary::unknown().effects,
     }
 }
 
@@ -370,7 +527,136 @@ fn own_and_passed<'a>(
         let passed = callee_effects(calls, site, callee);
         effects.extend(passed.iter().filter_map(|e| e.through_call(c)));
     }
+    settle_writes(&mut effects);
     effects
+}
+
+/// What a write covers: from its lowest byte to its highest, through one register and pointers;
+/// None for no bound that way.
+type Covered = (Option<i64>, Option<i64>);
+
+/// The bytes written memory `m` covers, through its register and pointers.
+fn covered(m: ArgMemory) -> ((Reg, Pointers), Covered) {
+    let fixed = match m.len {
+        Len::Fixed(n) => Some(n),
+        _ => None,
+    };
+    ((m.reg, m.pointers), m.offset.bytes(fixed))
+}
+
+/// Written memory covering `bytes` through `base`.
+fn covering((reg, pointers): (Reg, Pointers), bytes: Covered) -> ArgMemory {
+    let (offset, len) = match bytes {
+        (Some(lo), Some(end)) => (Offset::at(lo), Len::Fixed(end - lo)),
+        (Some(lo), None) => (Offset::at(lo), Len::Unbounded),
+        (None, Some(end)) => (
+            Offset::between(None, Some(end)).unwrap_or(Offset::ANY),
+            Len::Fixed(0),
+        ),
+        (None, None) => (Offset::ANY, Len::Unbounded),
+    };
+    ArgMemory {
+        reg,
+        pointers,
+        offset,
+        len,
+    }
+}
+
+/// `effects` with the memory they write settled: only memory not told apart where they write
+/// that; otherwise, through each register and pointers, the bytes covered (`covered`), those
+/// overlapping or adjacent joined. A length taken from a register stays a write of its own.
+fn settle_writes(effects: &mut Effects) {
+    let written: Vec<Memory> = effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::Writes(m) => Some(*m),
+            _ => None,
+        })
+        .collect();
+    effects.retain(|e| !matches!(e, Effect::Writes(_)));
+    if written.contains(&Memory::Unknown) {
+        effects.insert(WRITES_UNKNOWN);
+        return;
+    }
+    let mut by_base: BTreeMap<(Reg, Pointers), Vec<Covered>> = BTreeMap::new();
+    let mut lengths_in_registers = Vec::new();
+    for m in written {
+        let Memory::Arg(m) = m else { continue };
+        if let Len::Reg(_) = m.len {
+            lengths_in_registers.push(m);
+            continue;
+        }
+        let (base, bytes) = covered(m);
+        by_base.entry(base).or_default().push(bytes);
+    }
+    // Those not in what a write with no upper bound covers.
+    for m in lengths_in_registers {
+        let start = m.offset.bytes(None).0;
+        let covered_above = by_base.get(&(m.reg, m.pointers)).is_some_and(|spans| {
+            spans.iter().any(|&(lo, end)| {
+                end.is_none() && lo.is_none_or(|lo| start.is_some_and(|s| lo <= s))
+            })
+        });
+        if !covered_above {
+            effects.insert(Effect::Writes(Memory::Arg(m)));
+        }
+    }
+    for (base, mut spans) in by_base {
+        // From the lowest start (None first), each joined into the last when they touch.
+        spans.sort();
+        let mut joined: Vec<Covered> = Vec::new();
+        for (lo, end) in spans {
+            match joined.last_mut() {
+                Some((_, last_end)) if last_end.is_none_or(|e| lo.is_none_or(|l| l <= e)) => {
+                    *last_end = last_end.zip(end).map(|(a, b)| a.max(b));
+                }
+                _ => joined.push((lo, end)),
+            }
+        }
+        effects.extend(
+            joined
+                .into_iter()
+                .map(|bytes| Effect::Writes(Memory::Arg(covering(base, bytes)))),
+        );
+    }
+}
+
+/// `next`'s writes, widened by `last`'s: through each register and pointers that wrote before,
+/// where the bytes covered grow, their hull, with no bound on each side it grew.
+fn widen_writes(last: &Effects, next: &mut Effects) {
+    let hulls = |effects: &Effects| {
+        let mut hull: BTreeMap<(Reg, Pointers), Covered> = BTreeMap::new();
+        for e in effects {
+            if let Effect::Writes(Memory::Arg(m)) = e
+                && !matches!(m.len, Len::Reg(_))
+            {
+                let (base, (lo, end)) = covered(*m);
+                hull.entry(base)
+                    .and_modify(|(l, e)| {
+                        *l = l.zip(lo).map(|(a, b)| a.min(b));
+                        *e = e.zip(end).map(|(a, b)| a.max(b));
+                    })
+                    .or_insert((lo, end));
+            }
+        }
+        hull
+    };
+    let (before, now) = (hulls(last), hulls(next));
+    for (base, (lo, end)) in now {
+        let Some(&(was_lo, was_end)) = before.get(&base) else {
+            continue;
+        };
+        if (lo, end) == (was_lo, was_end) {
+            continue;
+        }
+        let widened = (lo.filter(|_| lo == was_lo), end.filter(|_| end == was_end));
+        next.retain(|e| {
+            !matches!(e, Effect::Writes(Memory::Arg(m))
+                if (m.reg, m.pointers) == base && !matches!(m.len, Len::Reg(_)))
+        });
+        next.insert(Effect::Writes(Memory::Arg(covering(base, widened))));
+    }
 }
 
 impl ArgMemory {
@@ -384,51 +670,64 @@ impl ArgMemory {
         })
     }
 
-    /// This memory, a callee's, in terms of the calling function's own registers, given what call
-    /// `c` is given: register `reg` holds an address the caller reaches from one of its own
-    /// (`behind`); or the caller's stack address, where the caller keeps such an address or a copy
-    /// of such memory (`through_stack`). The length is fixed, a constant at the call, or another
-    /// of the caller's registers. None where the caller's registers do not reach it, or the path
-    /// would follow more pointers than `Pointers` holds.
-    pub fn through_call(self, c: &RawCall) -> Option<ArgMemory> {
-        let (reg, pointers, offset) = match &c[self.reg] {
-            Val::Stack(k) => self.through_stack(c, k.exact()?)?,
-            held => behind(held, self.pointers, self.offset)?,
+    /// This memory, a callee's, as the calling function sees it, given what call `c` is given
+    /// (`followed`): memory the caller reaches from its own registers (`behind`), or a copy of such
+    /// memory the caller keeps in its own frame (`copied_from`); None where it is otherwise the
+    /// caller's own, in its frame or at a constant address, which its callers do not see; memory
+    /// not told apart otherwise. The length is fixed, a constant at the call, another of the
+    /// caller's registers, or unbounded (`Len::through_call`).
+    pub fn through_call(self, c: &RawCall) -> Option<Memory> {
+        let len = self.len.through_call(c);
+        let Some((held, pointers)) = self.followed(c) else {
+            return Some(Memory::Unknown);
         };
-        Some(ArgMemory {
-            reg,
-            pointers,
-            offset,
-            len: self.len.through_call(c)?,
-        })
-    }
-
-    /// This memory, a callee's, in terms of the calling function's own registers, where only the
-    /// address matters, not what the memory holds when the call is made: memory the callee writes,
-    /// or descriptors of memory it reads. Only `behind`: a copy on the caller's stack is not the
-    /// memory copied.
-    fn located_through(self, c: &RawCall) -> Option<ArgMemory> {
-        let (reg, pointers, offset) = behind(&c[self.reg], self.pointers, self.offset)?;
-        Some(ArgMemory {
-            reg,
-            pointers,
-            offset,
-            len: self.len.through_call(c)?,
-        })
-    }
-
-    /// This memory, where the callee's register holds the caller's stack address `k`, as the
-    /// caller's register, pointers and offset, read from the stack slots known at call `c`:
-    /// - with pointers, the first one is the caller's slot there: an address the caller reaches
-    ///   from one of its own registers (`behind`), the callee's other pointers followed from it;
-    /// - without, a copy: 8-byte slots each holding 8 bytes the caller loaded from consecutive
-    ///   offsets of memory it reaches from one register, over the whole fixed length. The memory is
-    ///   then that one, as it was when loaded.
-    fn through_stack(self, c: &RawCall, k: i64) -> Option<(Reg, Pointers, Offset)> {
-        if let Some((first, rest)) = self.pointers.split_first() {
-            let pointer = c.slot(Place::Frame(Offset::at(k.checked_add(first)?)))?;
-            return behind(&pointer, rest, self.offset);
+        match (&held, pointers.is_none()) {
+            (Val::Stack(k), true) => {
+                let (reg, pointers, offset) = self.copied_from(c, k.exact()?)?;
+                Some(Memory::Arg(ArgMemory {
+                    reg,
+                    pointers,
+                    offset,
+                    len,
+                }))
+            }
+            (Val::Consts(_), true) => None,
+            _ => Some(arg_or_unknown(behind(&held, pointers, self.offset), len)),
         }
+    }
+
+    /// This memory, a callee's, as the calling function sees it, where only the address matters,
+    /// not what the memory holds when the call is made: memory written, or the descriptors of
+    /// memory hashed. As `through_call`, but a copy in the caller's frame is not the memory copied.
+    fn located_through(self, c: &RawCall) -> Option<Memory> {
+        let len = self.len.through_call(c);
+        let Some((held, pointers)) = self.followed(c) else {
+            return Some(Memory::Unknown);
+        };
+        match (&held, pointers.is_none()) {
+            (Val::Stack(_) | Val::Consts(_), true) => None,
+            _ => Some(arg_or_unknown(behind(&held, pointers, self.offset), len)),
+        }
+    }
+
+    /// What this memory's register holds at call `c`, and the pointers left to follow from there:
+    /// those the caller keeps in its own frame read from the slots known at the call. None where
+    /// such a slot is not known.
+    fn followed(self, c: &RawCall) -> Option<(Val, Pointers)> {
+        let (mut held, mut pointers) = (c[self.reg].clone(), self.pointers);
+        while let (Val::Stack(k), Some((first, rest))) = (&held, pointers.split_first()) {
+            let slot = k.exact()?.checked_add(first)?;
+            held = c.slot(Place::Frame(Offset::at(slot)))?;
+            pointers = rest;
+        }
+        Some((held, pointers))
+    }
+
+    /// The memory this one copies, where it is the caller's frame from offset `k`: 8-byte slots
+    /// each holding 8 bytes the caller loaded from consecutive offsets of memory it reaches from
+    /// one register, over the whole fixed length. The memory is then that one, as it was when
+    /// loaded.
+    fn copied_from(self, c: &RawCall, k: i64) -> Option<(Reg, Pointers, Offset)> {
         let Len::Fixed(n) = self.len else {
             return None;
         };
@@ -455,6 +754,19 @@ impl ArgMemory {
     }
 }
 
+/// Memory reached from register, pointers and offset `reached`, `len` bytes; not told apart where
+/// it is not reached.
+fn arg_or_unknown(reached: Option<(Reg, Pointers, Offset)>, len: Len) -> Memory {
+    reached.map_or(Memory::Unknown, |(reg, pointers, offset)| {
+        Memory::Arg(ArgMemory {
+            reg,
+            pointers,
+            offset,
+            len,
+        })
+    })
+}
+
 /// The memory `offset` bytes on from address `held`, after following `pointers`, as the caller's
 /// register, pointers and offset: `held` is the caller's own register moved, which moves the memory
 /// or, with pointers, where the first is; or a pointer the caller read from memory it reaches from
@@ -478,15 +790,19 @@ fn behind(held: &Val, pointers: Pointers, offset: Offset) -> Option<(Reg, Pointe
 
 impl Len {
     /// This length, a callee's, in terms of the calling function's own registers: fixed, a
-    /// constant at call `c`, or another of the caller's registers.
-    fn through_call(self, c: &RawCall) -> Option<Len> {
-        Some(match self {
-            Len::Fixed(n) => Len::Fixed(n),
+    /// constant at call `c`, another of the caller's registers, or unbounded where it is none of
+    /// those.
+    fn through_call(self, c: &RawCall) -> Len {
+        match self {
             Len::Reg(r) => match &c[r] {
                 Val::Entry(i, Offset::ZERO) => Len::Reg(*i),
-                v => Len::Fixed(v.single()?),
+                v => v
+                    .single()
+                    .filter(|&n| n >= 0)
+                    .map_or(Len::Unbounded, Len::Fixed),
             },
-        })
+            len => len,
+        }
     }
 
     /// This length, a callee's, at call `c`: fixed, or the one constant its register holds.
@@ -494,6 +810,7 @@ impl Len {
         match self {
             Len::Fixed(n) => Some(n),
             Len::Reg(r) => c[r].single(),
+            Len::Unbounded => None,
         }
     }
 }
@@ -555,13 +872,38 @@ pub fn keys_at(c: &AtCall, m: ArgMemory, regions: &[DataRegion]) -> BTreeSet<[u8
 }
 
 /// The effects a function's own body shows: every argument pair it compares, in unrolled 8-byte
-/// steps from offset 0, or in a loop (see `loop_compared_args`). `loops` are the function's natural
-/// loops.
-pub fn body_effects(raw: &RawSnapshots, loops: &BTreeMap<usize, BTreeSet<usize>>) -> Effects {
-    compared_args(raw, loops)
+/// steps from offset 0, or in a loop (see `loop_compared_args`); and what its stores write (see
+/// `stores_written`), or memory not told apart where `stores_seen` is false and its stores are not
+/// recorded.
+/// `loops` are the function's natural loops.
+pub fn body_effects(
+    raw: &RawSnapshots,
+    loops: &BTreeMap<usize, BTreeSet<usize>>,
+    stores_seen: bool,
+) -> Effects {
+    let mut effects: Effects = compared_args(raw, loops)
         .into_iter()
-        .map(Effect::Compares)
-        .collect()
+        .map(|m| Effect::Compares(Memory::Arg(m)))
+        .collect();
+    if stores_seen {
+        effects.extend(stores_written(raw));
+    } else {
+        effects.insert(WRITES_UNKNOWN);
+    }
+    effects
+}
+
+/// What a function's own stores write: memory it reaches from its registers (`behind`), none in its
+/// own frame or at a constant address, and memory not told apart through any other address.
+fn stores_written(raw: &RawSnapshots) -> impl Iterator<Item = Effect> + '_ {
+    raw.stores
+        .values()
+        .flatten()
+        .filter(|(addr, _, _)| !matches!(addr, Val::Stack(_) | Val::Consts(_)))
+        .map(|(addr, _, size)| {
+            let reached = behind(addr, Pointers::NONE, Offset::ZERO);
+            Effect::Writes(arg_or_unknown(reached, Len::Fixed(i64::from(*size))))
+        })
 }
 
 /// The argument memory a function's own body compares (see `body_effects`).
@@ -671,6 +1013,21 @@ mod tests {
     use Val::Entry;
 
     /// r1 to r5 as on entry: a call forwarding all of them.
+    /// Every function's effects other than writes, which these tests are not about, where it has
+    /// any (see `super::summaries`).
+    fn summaries(s: &BTreeMap<usize, FnSnapshots>, c: &Calls) -> BTreeMap<usize, Effects> {
+        super::summaries(s, c)
+            .into_iter()
+            .map(|(f, effects)| {
+                let others = effects
+                    .into_iter()
+                    .filter(|e| !matches!(e, Effect::Writes(_)));
+                (f, others.collect::<Effects>())
+            })
+            .filter(|(_, effects)| !effects.is_empty())
+            .collect()
+    }
+
     fn forwards() -> Regs<Val> {
         regs![R1 => Entry(R1, Offset::at(0)), R2 => Entry(R2, Offset::at(0)), R3 => Entry(R3, Offset::at(0)), R4 => Entry(R4, Offset::at(0)), R5 => Entry(R5, Offset::at(0))]
     }
@@ -725,7 +1082,10 @@ mod tests {
 
     /// Comparisons of these facts, as effects.
     fn compares(facts: impl IntoIterator<Item = ArgMemory>) -> Effects {
-        facts.into_iter().map(Effect::Compares).collect()
+        facts
+            .into_iter()
+            .map(|m| Effect::Compares(Memory::Arg(m)))
+            .collect()
     }
 
     /// The effects found in a region whose function at `body_entry` compares r2 and r3 over 32
@@ -855,18 +1215,202 @@ mod tests {
         let (s, c) = region(&[(10, &[(14, sha256(), regs)])]);
         let digest = Digest {
             function: HashFunction::Sha256,
-            slices: fact(R2, false, Len::Reg(R3)),
-            output: fact(R1, false, Len::Fixed(32)),
+            slices: Memory::Arg(fact(R2, false, Len::Reg(R3))),
+            output: Memory::Arg(fact(R1, false, Len::Fixed(32))),
         };
         assert_eq!(summaries(&s, &c)[&10], [Effect::Hashes(digest)].into());
     }
 
     #[test]
     fn a_hash_of_slices_described_in_the_callers_frame_stays_at_the_call() {
-        // The descriptors are the caller's own: nothing its callers give it is hashed.
+        // The descriptors are the caller's own: nothing its callers give it is hashed, but the
+        // digest is still written into its r3's memory.
         let regs = forwards().with(R1, Val::Stack(Offset::at(-48)));
         let (s, c) = region(&[(10, &[(14, sha256(), regs)])]);
-        assert!(summaries(&s, &c).get(&10).is_none_or(|e| e.is_empty()));
+        let output = Effect::Writes(Memory::Arg(fact(R3, false, Len::Fixed(32))));
+        assert_eq!(super::summaries(&s, &c)[&10], [output].into());
+    }
+
+    /// The effects of function 10, calling `callee` at 14 with `regs` and `slots`.
+    fn written_by_a_call(callee: Call, regs: Regs<Val>, slots: &[(i64, Val)]) -> Effects {
+        let (mut s, c) = region(&[(10, &[(14, callee, regs)])]);
+        let fs = s.get_mut(&10).unwrap();
+        let call = &mut fs.calls.get_mut(&14).unwrap()[0];
+        call.raw.slots = slots.iter().cloned().collect();
+        super::summaries(&s, &c).remove(&10).unwrap_or_default()
+    }
+
+    fn memcpy() -> Call {
+        Call::Syscall {
+            name: "sol_memcpy_".into(),
+            via_reloc: true,
+        }
+    }
+
+    #[test]
+    fn a_copy_into_an_argument_is_its_write() {
+        // memcpy(r2 + 8, .., 16).
+        let regs = regs![R1 => Entry(R2, Offset::at(8)), R3 => consts(16)];
+        let at_8 = ArgMemory {
+            offset: Offset::at(8),
+            ..fact(R2, false, Len::Fixed(16))
+        };
+        assert_eq!(
+            written_by_a_call(memcpy(), regs, &[]),
+            [Effect::Writes(Memory::Arg(at_8))].into()
+        );
+    }
+
+    #[test]
+    fn a_copy_into_the_callers_own_frame_is_not_its_write() {
+        let regs = regs![R1 => Val::Stack(Offset::at(-64)), R3 => consts(16)];
+        assert!(written_by_a_call(memcpy(), regs, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_copy_of_a_length_not_known_writes_everything_from_its_start() {
+        let regs = regs![R1 => Entry(R2, Offset::at(0)), R3 => Val::Unknown];
+        assert_eq!(
+            written_by_a_call(memcpy(), regs, &[]),
+            [Effect::Writes(Memory::Arg(fact(R2, false, Len::Unbounded)))].into()
+        );
+    }
+
+    #[test]
+    fn a_copy_moved_by_a_range_writes_from_its_lowest_start_to_its_highest_end() {
+        // memcpy(r2 + 0..=8, .., 16): bytes 0 to 24.
+        let moved = Offset::between(Some(0), Some(8)).unwrap();
+        let regs = regs![R1 => Entry(R2, moved), R3 => consts(16)];
+        assert_eq!(
+            written_by_a_call(memcpy(), regs, &[]),
+            [Effect::Writes(Memory::Arg(fact(R2, false, Len::Fixed(24))))].into()
+        );
+    }
+
+    #[test]
+    fn a_copy_through_a_pointer_read_from_an_argument_is_written_behind_it() {
+        // memcpy(*(r2 + 8), .., 16).
+        let pointer = Val::Loaded(Place::arg(R2, Offset::at(8)), 8);
+        let regs = regs![R1 => pointer, R3 => consts(16)];
+        let behind = ArgMemory {
+            pointers: Pointers::at(8),
+            ..fact(R2, false, Len::Fixed(16))
+        };
+        assert_eq!(
+            written_by_a_call(memcpy(), regs, &[]),
+            [Effect::Writes(Memory::Arg(behind))].into()
+        );
+    }
+
+    #[test]
+    fn a_copy_through_an_address_not_known_writes_memory_not_told_apart() {
+        let regs = regs![R1 => Val::Unknown, R3 => consts(16)];
+        assert_eq!(
+            written_by_a_call(memcpy(), regs, &[]),
+            [WRITES_UNKNOWN].into()
+        );
+    }
+
+    #[test]
+    fn a_write_behind_a_pointer_in_the_callers_frame_reads_the_pointer_there() {
+        // The callee writes behind the pointer at the start of its r1's memory; the caller gives
+        // it r10 - 16, whose slot holds r2 + 8, or something not known.
+        let callee = ArgMemory {
+            pointers: Pointers::at(0),
+            ..fact(R1, false, Len::Fixed(8))
+        };
+        let (mut s, c) = region(&[
+            (
+                10,
+                &[(
+                    14,
+                    Call::Internal(20),
+                    regs![R1 => Val::Stack(Offset::at(-16))],
+                )],
+            ),
+            (20, &[]),
+        ]);
+        s.get_mut(&20).unwrap().body_effects = [Effect::Writes(Memory::Arg(callee))].into();
+        let with_slot = |slot: Val| {
+            let mut s = s.clone();
+            s.get_mut(&10).unwrap().calls.get_mut(&14).unwrap()[0]
+                .raw
+                .slots = [(-16, slot)].into_iter().collect();
+            super::summaries(&s, &c).remove(&10).unwrap_or_default()
+        };
+        let at_8 = ArgMemory {
+            offset: Offset::at(8),
+            ..fact(R2, false, Len::Fixed(8))
+        };
+        assert_eq!(
+            with_slot(Entry(R2, Offset::at(8))),
+            [Effect::Writes(Memory::Arg(at_8))].into()
+        );
+        assert_eq!(with_slot(Val::Unknown), [WRITES_UNKNOWN].into());
+    }
+
+    /// Writes of `len` bytes from `offset` through r1.
+    fn r1_writes(writes: &[(i64, Len)]) -> Effects {
+        writes
+            .iter()
+            .map(|&(offset, len)| {
+                Effect::Writes(Memory::Arg(ArgMemory {
+                    offset: Offset::at(offset),
+                    ..fact(R1, false, len)
+                }))
+            })
+            .collect()
+    }
+
+    /// `r1_writes`, settled.
+    fn settled(writes: &[(i64, Len)]) -> Effects {
+        let mut effects = r1_writes(writes);
+        settle_writes(&mut effects);
+        effects
+    }
+
+    #[test]
+    fn touching_fixed_writes_are_joined() {
+        assert_eq!(
+            settled(&[
+                (0, Len::Fixed(8)),
+                (8, Len::Fixed(8)),
+                (12, Len::Fixed(8)),
+                (32, Len::Fixed(1)),
+            ]),
+            r1_writes(&[(0, Len::Fixed(20)), (32, Len::Fixed(1))])
+        );
+    }
+
+    #[test]
+    fn an_unbounded_write_covers_what_is_above_it() {
+        assert_eq!(
+            settled(&[
+                (0, Len::Fixed(8)),
+                (16, Len::Unbounded),
+                (24, Len::Fixed(8)),
+                (40, Len::Reg(R3)),
+            ]),
+            r1_writes(&[(0, Len::Fixed(8)), (16, Len::Unbounded)])
+        );
+    }
+
+    #[test]
+    fn writing_memory_not_told_apart_takes_in_every_other_write() {
+        let mut effects: Effects = [
+            Effect::Writes(Memory::Arg(fact(R1, false, Len::Fixed(8)))),
+            WRITES_UNKNOWN,
+        ]
+        .into();
+        settle_writes(&mut effects);
+        assert_eq!(effects, [WRITES_UNKNOWN].into());
+    }
+
+    #[test]
+    fn memcmp_writes_its_result_through_r4() {
+        let result = Effect::Writes(Memory::Arg(fact(R4, false, Len::Fixed(4))));
+        assert!(syscall_summary("sol_memcmp_").effects.contains(&result));
+        assert_eq!(syscall_summary("sol_unknown_"), Summary::unknown());
     }
 
     #[test]
@@ -949,13 +1493,13 @@ mod tests {
             ],
             10,
         );
-        assert_eq!(
-            found[&0],
-            compares([
-                fact(R1, false, Len::Fixed(32)),
-                fact(R2, false, Len::Fixed(32))
-            ])
-        );
+        // 10's r3 is not given to it by 20: memory not told apart.
+        let mut expected = compares([
+            fact(R1, false, Len::Fixed(32)),
+            fact(R2, false, Len::Fixed(32)),
+        ]);
+        expected.insert(Effect::Compares(Memory::Unknown));
+        assert_eq!(found[&0], expected);
     }
 
     /// What register `r` points to on entry.
@@ -978,7 +1522,7 @@ mod tests {
     }
 
     #[test]
-    fn more_pointers_than_a_path_holds_are_not_compared() {
+    fn more_pointers_than_a_path_holds_are_not_told_apart() {
         // Each function passes what its arguments point to on to the one before: 20 compares
         // through one pointer, 30 through two, and 40 would through three.
         let to_10 = regs![R2 => pointee(R1), R3 => pointee(R2)];
@@ -991,9 +1535,9 @@ mod tests {
             ],
             10,
         );
-        assert_eq!(found.keys().copied().collect::<Vec<_>>(), [10, 20, 30]);
         let two = Pointers::at(0).then(0).unwrap();
         assert!(compared(&found[&30]).all(|m| m.pointers == two));
+        assert_eq!(found[&40], [Effect::Compares(Memory::Unknown)].into());
     }
 
     #[test]

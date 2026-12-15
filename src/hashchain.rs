@@ -8,7 +8,7 @@
 
 use crate::{
     constprop::{AtCall, FnSnapshots, Place, Val},
-    effects::{self, Digest, Effects, HashFunction},
+    effects::{self, Digest, Effects, HashFunction, Memory},
     sbpf::{Calls, Code},
 };
 use pqready_schema::Confidence;
@@ -51,7 +51,7 @@ pub fn chain_steps(
                 continue;
             };
             let effects = effects::at_call(calls, summaries, site);
-            let Some(function) = effects::hashed(&effects)
+            let Some(function) = effects::hashed(effects)
                 .find(|&d| states.iter().any(|c| feeds_back_alone(fs, c, body, d)))
                 .map(|d| d.function)
             else {
@@ -75,10 +75,13 @@ pub fn chain_steps(
 /// slice has that slice's length. Every slice's length must be known, or a Merkle sibling could not
 /// be ruled out.
 fn feeds_back_alone(fs: &FnSnapshots, c: &AtCall, body: &BTreeSet<usize>, d: Digest) -> bool {
+    let (Memory::Arg(slices), Memory::Arg(output)) = (d.slices, d.output) else {
+        return false;
+    };
     let (Some(array), Some(n), Some(out)) = (
-        effects::place_at(&c.raw, d.slices),
-        d.slices.len.at(&c.raw),
-        effects::place_at(&c.raw, d.output),
+        effects::place_at(&c.raw, slices),
+        slices.len.at(&c.raw),
+        effects::place_at(&c.raw, output),
     ) else {
         return false;
     };
@@ -320,7 +323,7 @@ mod tests {
     #[test]
     fn a_function_hashing_its_arguments_counts_as_the_hash() {
         // 20 hashes as sol_sha256 does, with its own r1..r3; 30 does nothing.
-        let summaries = [(20, effects::syscall_effects("sol_sha256"))].into();
+        let summaries = [(20, effects::syscall_summary("sol_sha256").effects.clone())].into();
         let found = steps(
             Call::Internal(20),
             args(1),

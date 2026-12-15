@@ -10,7 +10,7 @@
 
 use crate::{
     constprop::{AtCall, FnSnapshots, Offset, Place, Val},
-    effects::{self, ArgMemory, Effects, Start},
+    effects::{self, ArgMemory, Effects, Memory, Start},
     regions::DataRegion,
     registers::R1,
     sbpf::{Call, Calls, Code},
@@ -71,11 +71,15 @@ pub fn invokes(
     for (&entry, fs) in snapshots {
         for (&site, states) in &fs.calls {
             let invoked: Vec<ArgMemory> =
-                effects::invoked(&effects::at_call(calls, summaries, site)).collect();
-            // Each set of paths on which the memory is the calling function's own.
+                effects::invoked(effects::at_call(calls, summaries, site)).collect();
+            // Each set of paths on which the memory is not passed up to the calling function's
+            // callers: it is the caller's own, or the caller cannot tell it apart, which a callee
+            // reports as not told apart from there on.
             let mut targets = Vec::new();
             for c in states {
-                for &m in invoked.iter().filter(|m| m.through_call(&c.raw).is_none()) {
+                let passed_up =
+                    |m: &ArgMemory| matches!(m.through_call(&c.raw), Some(Memory::Arg(_)));
+                for &m in invoked.iter().filter(|m| !passed_up(m)) {
                     let keys = effects::keys_at(c, m, regions);
                     let target = if keys.is_empty() {
                         unknown(c, m)
@@ -401,6 +405,21 @@ mod tests {
             },
         };
         assert_eq!(found(&[(0, vec![site])], &[0], Some(0)), [unknown]);
+    }
+
+    #[test]
+    fn an_id_not_known_is_shown_only_where_it_first_is() {
+        // 20 invokes through a pointer not known there; 0 calls 20, which passes up an invocation
+        // of memory not told apart, already shown at 20's call.
+        let pointer = Val::Loaded(Place::Frame(Offset::at(-200)), 8);
+        let (regs, slots) = c_instruction(pointer);
+        let inner = (24, syscall("sol_invoke_signed_c"), regs, slots);
+        let outer = (5, Call::Internal(20), Regs::default(), vec![]);
+        let found = found(&[(0, vec![outer]), (20, vec![inner])], &[0], Some(0));
+        assert_eq!(
+            found.iter().map(|i| i.address).collect::<Vec<_>>(),
+            [0x1000 + 8 * 24]
+        );
     }
 
     /// An instruction's encoding: opcode, registers, offset and immediate.

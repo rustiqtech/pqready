@@ -9,6 +9,7 @@
 
 mod address;
 mod blocks;
+mod callgraph;
 mod constprop;
 mod cpi;
 mod effects;
@@ -30,7 +31,6 @@ mod registers;
 mod returns;
 mod sbpf;
 mod syscalls;
-mod writes;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
