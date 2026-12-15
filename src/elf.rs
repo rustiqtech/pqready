@@ -30,7 +30,7 @@ use crate::precompile::{self, IdFacts, IdVerdict, LocatedId, RefBytes, RefName, 
 use crate::regions::DataRegion;
 use crate::sbpf::{Code, OP_LDDW, RelocCall, classify_calls, has_jmp32, models_alu};
 use crate::syscalls::{Syscall, by_name};
-use crate::{constprop, cpi, effects, forwarding, hashchain, pda, pqtables, regions};
+use crate::{constprop, cpi, effects, hashchain, pda, pqtables, regions};
 use anyhow::{Context, Result, bail};
 use goblin::container::{Container, Ctx};
 use goblin::elf::{Elf, dynamic, header, program_header, reloc::RelocSection, section_header, sym};
@@ -386,12 +386,11 @@ pub fn scan_elf(
             entry_vaddr.and_then(|v| code.idx_at_vaddr(v)),
             &regions,
         ));
-        let hash_wrappers = forwarding::wrappers(&res.snapshots, &calls, &forwarding::HASH);
         report.chain_steps.extend(hashchain::chain_steps(
             code,
             &res.snapshots,
             &calls,
-            &hash_wrappers,
+            &summaries,
         ));
 
         #[cfg(test)]
@@ -864,6 +863,7 @@ fn lddw_relocation_values(elf: &Elf, bytes: &[u8], ranges: &[Range]) -> HashMap<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::effects::HashFunction;
     use crate::registers::*;
     use crate::syscalls::hash_table;
 
@@ -955,7 +955,7 @@ mod tests {
         let found: Vec<(&str, usize)> = r
             .chain_steps
             .iter()
-            .map(|s| (s.syscall.as_str(), s.depth))
+            .map(|s| (s.function.syscall(), s.depth))
             .collect();
         assert_eq!(found, [("sol_keccak256", 2)]);
         assert_eq!(
@@ -976,7 +976,11 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert!(r.chain_steps.iter().all(|s| s.syscall == "sol_sha256"));
+        assert!(
+            r.chain_steps
+                .iter()
+                .all(|s| s.function == HashFunction::Sha256)
+        );
         assert_eq!(r.chain_steps.len(), 6);
         assert_eq!(
             hashchain::confidence(&r.chain_steps),

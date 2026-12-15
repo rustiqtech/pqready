@@ -1,52 +1,46 @@
-//! Hash chains: a hash call in a loop whose only input of its length is the call's own output.
-//! Walking such chains is how Winternitz one-time signatures, and the schemes built on them, are
-//! verified. A Merkle proof also feeds a hash back, but together with a sibling of the same length.
+//! Hash chains: a hash in a loop whose only input of its length is the hash's own output, kept
+//! from one hash to the next. Walking such chains is how Winternitz one-time signatures, and the
+//! schemes built on them, are verified. A Merkle proof also feeds a hash back, but together with a
+//! sibling of the same length.
+//!
+//! Hashes are found as effects (`effects::Effect::Hashes`): the hash syscalls', and those of
+//! functions passing their own arguments on to one.
 
 use crate::{
     constprop::{AtCall, FnSnapshots, Place, Val},
-    forwarding,
-    registers::{R1, R2, R3},
-    sbpf::{Call, Calls, Code},
+    effects::{self, Digest, Effects, HashFunction},
+    sbpf::{Calls, Code},
 };
 use pqready_schema::Confidence;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Output length of every hash in `forwarding::HASH`.
-const HASH_LEN: i64 = 32;
 /// More slices than this are not one step's input.
 const MAX_SLICES: i64 = 8;
+/// Fewer leading bytes of the output than this, fed back, are not a chain step: 16 is the shortest
+/// hash value hash-based signatures use (n = 16 in SPHINCS+-128).
+const MIN_FED_BACK: i64 = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChainStep {
     /// Virtual address of the call.
     pub address: u64,
-    /// The hash syscall reached, directly or through a wrapper.
-    pub syscall: String,
+    /// The hash function computed, by the syscall or a function passing its arguments on to one.
+    pub function: HashFunction,
     /// How many loops contain the call.
     pub depth: usize,
 }
 
+/// The calls walking hash chains, one per call site: where a function's code is shared with
+/// another's, the most loops it is in. `summaries` are the functions' effects.
 pub fn chain_steps(
     code: &Code,
     snapshots: &BTreeMap<usize, FnSnapshots>,
     calls: &Calls,
-    wrappers: &BTreeMap<usize, String>,
+    summaries: &BTreeMap<usize, Effects>,
 ) -> Vec<ChainStep> {
-    let mut steps = Vec::new();
+    let mut steps: BTreeMap<u64, ChainStep> = BTreeMap::new();
     for fs in snapshots.values() {
         for (&site, states) in &fs.calls {
-            let syscall = match calls.get(&site) {
-                Some(Call::Syscall { name, .. })
-                    if forwarding::HASH.syscalls.contains(&name.as_str()) =>
-                {
-                    name
-                }
-                Some(Call::Internal(i)) => match wrappers.get(i) {
-                    Some(name) => name,
-                    None => continue,
-                },
-                _ => continue,
-            };
             // The innermost loop around the call: the smallest body containing it.
             let Some(body) = fs
                 .loops
@@ -56,25 +50,36 @@ pub fn chain_steps(
             else {
                 continue;
             };
-            if states.iter().any(|c| feeds_back_alone(fs, c, body)) {
-                steps.push(ChainStep {
-                    address: code.vaddr_base + 8 * code.instrs[site].slot as u64,
-                    syscall: syscall.clone(),
-                    depth: fs.loops_around(site),
-                });
-            }
+            let effects = effects::at_call(calls, summaries, site);
+            let Some(function) = effects::hashed(&effects)
+                .find(|&d| states.iter().any(|c| feeds_back_alone(fs, c, body, d)))
+                .map(|d| d.function)
+            else {
+                continue;
+            };
+            let address = code.vaddr_base + 8 * code.instrs[site].slot as u64;
+            let depth = fs.loops_around(site);
+            let step = steps.entry(address).or_insert(ChainStep {
+                address,
+                function,
+                depth,
+            });
+            step.depth = step.depth.max(depth);
         }
     }
-    steps
+    steps.into_values().collect()
 }
 
-/// Whether a hash call given `c`, r1 = slice array, r2 = slice count and r3 = output, has exactly
-/// one slice that receives its output, directly or copied within `body`, and no other slice of
-/// that slice's length. Every slice's length must be known, or a Merkle sibling could not be ruled
-/// out.
-fn feeds_back_alone(fs: &FnSnapshots, c: &AtCall, body: &BTreeSet<usize>) -> bool {
-    let (slices, count, output) = (&c.raw[R1], &c.raw[R2], &c.raw[R3]);
-    let (Some(array), Some(n), Some(out)) = (slices.place(), count.single(), output.place()) else {
+/// Whether digest `d`, a callee's, at call `c`: slices described at the call, a known number of
+/// them, into a known output; exactly one slice receives the output (`fed_back`), and no other
+/// slice has that slice's length. Every slice's length must be known, or a Merkle sibling could not
+/// be ruled out.
+fn feeds_back_alone(fs: &FnSnapshots, c: &AtCall, body: &BTreeSet<usize>, d: Digest) -> bool {
+    let (Some(array), Some(n), Some(out)) = (
+        effects::place_at(c, d.slices),
+        d.slices.len.at(c),
+        effects::place_at(c, d.output),
+    ) else {
         return false;
     };
     if !(1..=MAX_SLICES).contains(&n) {
@@ -87,37 +92,69 @@ fn feeds_back_alone(fs: &FnSnapshots, c: &AtCall, body: &BTreeSet<usize>) -> boo
             return false;
         };
         let start = c.slot(array.offset(16 * i)).and_then(|v| v.place());
-        let receives = start.is_some_and(|a| {
-            a.within(out, HASH_LEN) || out.within(a, len) || copied_into(fs, body, out, a, len)
-        });
         lens.push(len);
-        if receives {
+        if start.is_some_and(|s| fed_back(fs, body, out, s, len) >= MIN_FED_BACK) {
             feedback.push(len);
         }
     }
     matches!(feedback[..], [l] if lens.iter().filter(|&&x| x == l).count() == 1)
 }
 
-/// Whether a store in `body` copies a byte of the output into the slice's `len` bytes.
-fn copied_into(
-    fs: &FnSnapshots,
-    body: &BTreeSet<usize>,
-    out: Place,
-    slice: Place,
-    len: i64,
-) -> bool {
-    fs.stores
+/// How many bytes of the output at `out`, from its first on, the slice of `len` bytes at `slice`
+/// receives in loop `body`, all moved by the same distance: the output written into the slice, or
+/// copied there by stores in `body`. 0 where another store in `body` writes into those bytes.
+fn fed_back(fs: &FnSnapshots, body: &BTreeSet<usize>, out: Place, slice: Place, len: i64) -> i64 {
+    let stores: Vec<(Place, &Val, i64)> = fs
+        .stores
         .iter()
         .filter(|(idx, _)| body.contains(idx))
         .flat_map(|(_, states)| states)
-        .filter_map(|s| s.place.as_ref())
-        .any(|(to, value)| {
-            to.within(slice, len)
-                && matches!(value, Val::Loaded(from, _) if from.within(out, HASH_LEN))
+        .filter_map(|s| {
+            let (to, value) = s.place.as_ref()?;
+            Some((*to, value, i64::from(s.size)))
         })
+        .collect();
+    // Where a store copies output bytes into the slice: how far the slice's bytes are from the
+    // output's, and the output bytes copied.
+    let copied = |to: Place, value: &Val| -> Option<(i64, i64, i64)> {
+        let Val::Loaded(from, size) = value else {
+            return None;
+        };
+        let k = from.distance_from(out)?;
+        Some((to.distance_from(slice)? - k, k, i64::from(*size)))
+    };
+    // Per distance, the output bytes the slice receives at that distance, as bits.
+    let mut moved: BTreeMap<i64, u64> = BTreeMap::new();
+    if let Some(at) = out.distance_from(slice) {
+        *moved.entry(at).or_default() |= bits(0, HashFunction::DIGEST_LEN);
+    }
+    for &(to, value, _) in &stores {
+        if let Some((at, k, size)) = copied(to, value) {
+            *moved.entry(at).or_default() |= bits(k, size);
+        }
+    }
+    moved
+        .into_iter()
+        .filter(|&(at, _)| at >= 0)
+        .map(|(at, received)| {
+            let run = i64::from(received.trailing_ones()).min(len - at);
+            let overwritten = stores.iter().any(|&(to, value, size)| {
+                to.distance_from(slice)
+                    .is_some_and(|k| k < at + run && at < k + size)
+                    && copied(to, value).is_none_or(|(moved_by, _, _)| moved_by != at)
+            });
+            if overwritten { 0 } else { run }
+        })
+        .max()
+        .unwrap_or(0)
 }
 
-/// Confirmed for chains walked inside another loop, or at two or more places (an outer loop
+/// Bits `k` to `k + n` of the output's bytes, those within it.
+fn bits(k: i64, n: i64) -> u64 {
+    (k.max(0)..(k + n).min(HashFunction::DIGEST_LEN)).fold(0, |b, i| b | 1 << i)
+}
+
+/// Confirmed for chains walked inside another loop, or at two or more call sites (an outer loop
 /// unrolled); Review for a single loop of iterated hashing, which has other uses.
 pub fn confidence(steps: &[ChainStep]) -> Option<Confidence> {
     match steps {
@@ -133,6 +170,7 @@ mod tests {
     use crate::constprop::{ConstSet, Val::Entry};
     use crate::constprop::{Offset, PerState, Store};
     use crate::registers::*;
+    use crate::sbpf::Call;
     use Val::{Loaded, Stack, Unknown};
     use std::collections::BTreeSet;
 
@@ -175,10 +213,10 @@ mod tests {
         regs: Regs<Val>,
         slots: &[(i64, Val)],
         loop_bodies: &[&[usize]],
-        wrappers: &BTreeMap<usize, String>,
+        summaries: &BTreeMap<usize, Effects>,
     ) -> Vec<ChainStep> {
         let (code, s, c) = region(callee, regs, slots, loop_bodies);
-        chain_steps(&code, &s, &c, wrappers)
+        chain_steps(&code, &s, &c, summaries)
     }
 
     /// r1 = slices at -48, r2 = `n`, r3 = output at -32.
@@ -186,7 +224,7 @@ mod tests {
         regs![R1 => Stack(Offset::at(-48)), R2 => consts(n), R3 => Stack(Offset::at(-32))]
     }
 
-    const IN_A_LOOP: &[&[usize]] = &[&[3, 4, 5, 6]];
+    const IN_A_LOOP: &[&[usize]] = &[&[1, 2, 3, 4, 5, 6]];
 
     #[test]
     fn hashing_its_own_output_in_a_loop_is_a_step() {
@@ -201,7 +239,7 @@ mod tests {
             found,
             [ChainStep {
                 address: 0x1028,
-                syscall: "sol_keccak256".into(),
+                function: HashFunction::Keccak256,
                 depth: 1
             }]
         );
@@ -278,31 +316,49 @@ mod tests {
     }
 
     #[test]
-    fn a_hash_wrapper_counts_with_the_syscall_it_reaches() {
-        let wrappers = [(20, "sol_sha256".to_string())].into();
+    fn a_function_hashing_its_arguments_counts_as_the_hash() {
+        // 20 hashes as sol_sha256 does, with its own r1..r3; 30 does nothing.
+        let summaries = [(20, effects::syscall_effects("sol_sha256"))].into();
         let found = steps(
             Call::Internal(20),
             args(1),
             &[(-48, Stack(Offset::at(-32))), (-40, consts(32))],
             IN_A_LOOP,
-            &wrappers,
+            &summaries,
         );
-        assert_eq!(found[0].syscall, "sol_sha256");
+        assert_eq!(found[0].function, HashFunction::Sha256);
         let other = steps(
             Call::Internal(30),
             args(1),
             &[(-48, Stack(Offset::at(-32))), (-40, consts(32))],
             IN_A_LOOP,
-            &wrappers,
+            &summaries,
         );
         assert!(other.is_empty());
+    }
+
+    #[test]
+    fn a_call_in_code_two_functions_share_is_one_step() {
+        // Function 0's call, also in function 10's code, inside one more loop there.
+        let (code, mut s, c) = region(
+            keccak(),
+            args(1),
+            &[(-48, Stack(Offset::at(-32))), (-40, consts(32))],
+            IN_A_LOOP,
+        );
+        let mut shared = s[&0].clone();
+        shared.loops.insert(0, (0..8).collect());
+        s.insert(10, shared);
+        let found = chain_steps(&code, &s, &c, &BTreeMap::new());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].depth, 2);
     }
 
     #[test]
     fn confidence_by_nesting_and_count() {
         let step = |depth| ChainStep {
             address: 0,
-            syscall: String::new(),
+            function: HashFunction::Sha256,
             depth,
         };
         assert_eq!(confidence(&[]), None);
@@ -323,73 +379,97 @@ mod tests {
         [store].into()
     }
 
+    /// Instructions in the loop, before the call, and outside it.
+    const IN_THE_LOOP: [usize; 4] = [1, 2, 3, 4];
+    const AFTER_THE_LOOP: [usize; 4] = [8, 9, 10, 11];
+
     /// r1 = slices at -96 holding one 48-byte slice at -48 (`[-48, 0)`), r3 = output at -80
-    /// (`[-80, -48)`): disjoint, so feedback can only be copied.
-    fn copy_case(copy_at: usize, from: i64) -> Vec<ChainStep> {
+    /// (`[-80, -48)`): disjoint, so feedback can only be copied. `words` 8-byte words from `from`
+    /// on are copied into the slice from its byte 8 on, by stores at instructions `at`; then
+    /// `stores` too.
+    fn copy_case(at: [usize; 4], from: i64, words: usize, stores: &[(usize, i64, Val)]) -> usize {
         let (code, mut s, c) = region(
             keccak(),
             regs![R1 => Stack(Offset::at(-96)), R2 => consts(1), R3 => Stack(Offset::at(-80))],
             &[(-96, Stack(Offset::at(-48))), (-88, consts(48))],
             IN_A_LOOP,
         );
-        // A byte of the output, loaded and stored into the slice.
-        s.get_mut(&0).unwrap().stores.insert(
-            copy_at,
-            store_to(
-                Place::Frame(Offset::at(-15)),
-                Loaded(Place::Frame(Offset::at(from)), 1),
-                1,
-            ),
-        );
-        chain_steps(&code, &s, &c, &BTreeMap::new())
+        let fs = s.get_mut(&0).unwrap();
+        for (j, &idx) in at.iter().take(words).enumerate() {
+            let j = j as i64;
+            let to = Place::Frame(Offset::at(-40 + 8 * j));
+            let value = Loaded(Place::Frame(Offset::at(from + 8 * j)), 8);
+            fs.stores.insert(idx, store_to(to, value, 8));
+        }
+        for (idx, to, value) in stores {
+            fs.stores.insert(
+                *idx,
+                store_to(Place::Frame(Offset::at(*to)), value.clone(), 8),
+            );
+        }
+        chain_steps(&code, &s, &c, &BTreeMap::new()).len()
     }
 
     #[test]
-    fn output_copied_into_the_slice_is_feedback() {
-        assert_eq!(copy_case(4, -72).len(), 1);
+    fn the_output_copied_into_the_slice_is_feedback() {
+        assert_eq!(copy_case(IN_THE_LOOP, -80, 4, &[]), 1);
     }
 
     #[test]
-    fn a_copy_outside_the_loop_is_not_feedback() {
-        assert!(copy_case(8, -72).is_empty());
+    fn a_copy_after_the_loop_is_not_feedback() {
+        assert_eq!(copy_case(AFTER_THE_LOOP, -80, 4, &[]), 0);
     }
 
     #[test]
     fn a_copy_from_outside_the_output_is_not_feedback() {
-        assert!(copy_case(4, -100).is_empty());
+        assert_eq!(copy_case(IN_THE_LOOP, -120, 4, &[]), 0);
+    }
+
+    #[test]
+    fn fewer_bytes_than_a_hash_value_are_not_feedback() {
+        assert_eq!(copy_case(IN_THE_LOOP, -80, 1, &[]), 0);
+    }
+
+    #[test]
+    fn output_bytes_from_past_its_first_are_not_feedback() {
+        // The output's bytes 8 on: its last 24, and 8 bytes past it.
+        assert_eq!(copy_case(IN_THE_LOOP, -72, 4, &[]), 0);
+    }
+
+    #[test]
+    fn feedback_overwritten_in_the_loop_is_not_feedback() {
+        // Something else stored over the copy's first word, as a next public key would be.
+        assert_eq!(copy_case(IN_THE_LOOP, -80, 4, &[(6, -40, Unknown)]), 0);
+    }
+
+    #[test]
+    fn a_tweak_beside_the_feedback_is_allowed() {
+        // A counter stored in the slice's first 8 bytes, before the copy.
+        assert_eq!(copy_case(IN_THE_LOOP, -80, 4, &[(6, -48, consts(1))]), 1);
     }
 
     #[test]
     fn output_copied_into_an_argument_buffer_is_feedback() {
-        // As in solana-winternitz: the 48-byte chain buffer is the second argument's memory,
-        // and 23 digest bytes are copied to offset 25 onwards.
-        let (code, mut s, c) = region(
-            keccak(),
-            regs![R1 => Stack(Offset::at(-96)), R2 => consts(1), R3 => Stack(Offset::at(-80))],
-            &[(-96, Entry(R2, Offset::at(0))), (-88, consts(48))],
-            IN_A_LOOP,
-        );
-        let fs = s.get_mut(&0).unwrap();
-        fs.stores.insert(
-            4,
-            store_to(
-                Place::arg(R2, Offset::at(40)),
-                Loaded(Place::Frame(Offset::at(-65)), 8),
-                8,
-            ),
-        );
-        assert_eq!(chain_steps(&code, &s, &c, &BTreeMap::new()).len(), 1);
-
-        // The same copy into another argument's memory is not feedback.
-        let fs = s.get_mut(&0).unwrap();
-        fs.stores.insert(
-            4,
-            store_to(
-                Place::arg(R3, Offset::at(40)),
-                Loaded(Place::Frame(Offset::at(-65)), 8),
-                8,
-            ),
-        );
-        assert!(chain_steps(&code, &s, &c, &BTreeMap::new()).is_empty());
+        // As in solana-winternitz: the 48-byte chain buffer is the second argument's memory, and
+        // 23 digest bytes are copied to offset 25 onwards, in 8-byte words from digest bytes 0, 8
+        // and 15.
+        let copies = |reg| {
+            let (code, mut s, c) = region(
+                keccak(),
+                regs![R1 => Stack(Offset::at(-96)), R2 => consts(1), R3 => Stack(Offset::at(-80))],
+                &[(-96, Entry(R2, Offset::at(0))), (-88, consts(48))],
+                IN_A_LOOP,
+            );
+            let fs = s.get_mut(&0).unwrap();
+            for (idx, k) in [(1, 0), (2, 8), (3, 15)] {
+                let to = Place::arg(reg, Offset::at(25 + k));
+                let value = Loaded(Place::Frame(Offset::at(-80 + k)), 8);
+                fs.stores.insert(idx, store_to(to, value, 8));
+            }
+            chain_steps(&code, &s, &c, &BTreeMap::new()).len()
+        };
+        assert_eq!(copies(R2), 1);
+        // The same copies into another argument's memory are not feedback.
+        assert_eq!(copies(R3), 0);
     }
 }

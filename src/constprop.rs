@@ -167,13 +167,10 @@ impl Place {
         }
     }
 
-    /// Whether this place is one of the `len` bytes from `start`: the same base, and an offset
-    /// known to be in range.
-    pub fn within(self, start: Place, len: i64) -> bool {
-        match (self.offset_at(), start.offset_at()) {
-            (Some(k), Some(s)) if self.same_base(start) => (s..s + len).contains(&k),
-            _ => false,
-        }
+    /// How many bytes this place is past `start`: the same base, and both offsets known.
+    pub fn distance_from(self, start: Place) -> Option<i64> {
+        let (k, s) = (self.offset_at()?, start.offset_at()?);
+        self.same_base(start).then(|| k - s)
     }
 }
 

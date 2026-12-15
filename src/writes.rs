@@ -13,7 +13,7 @@
 
 use crate::{
     constprop::{Offset, RawSnapshots, Val},
-    forwarding,
+    effects::HashFunction,
     registers::{R1, R3, R4, Reg},
     sbpf::{Call, Calls},
 };
@@ -101,7 +101,7 @@ static MEMCMP_RESULT: LazyLock<Writes> = LazyLock::new(|| {
 /// What a syscall writes through its arguments. Syscalls not listed are `Unknown`.
 pub fn syscall_writes(name: &str) -> &'static Writes {
     match name {
-        n if forwarding::HASH.syscalls.contains(&n) => &HASH_OUTPUT,
+        n if HashFunction::of_syscall(n).is_some() => &HASH_OUTPUT,
         "sol_memcpy_" | "sol_memmove_" | "sol_memset_" => &MEM_DESTINATION,
         "sol_memcmp_" => &MEMCMP_RESULT,
         "sol_log_"

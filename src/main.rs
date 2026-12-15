@@ -14,7 +14,6 @@ mod cpi;
 mod effects;
 mod elf;
 mod fetch;
-mod forwarding;
 mod hashchain;
 mod identity;
 mod join;
@@ -713,7 +712,7 @@ fn pq_rows(program_id: &str, r: &elf::ElfReport) -> Vec<PqRow> {
         ..base(PqKind::Constant, w.name, Confidence::Weak)
     });
     let chains = hashchain::confidence(&r.chain_steps).map(|confidence| {
-        let hashes: BTreeSet<&str> = r.chain_steps.iter().map(|s| s.syscall.as_str()).collect();
+        let hashes: BTreeSet<&str> = r.chain_steps.iter().map(|s| s.function.syscall()).collect();
         PqRow {
             form: Some(hashes.into_iter().collect::<Vec<_>>().join(";")),
             address: r.chain_steps.first().map(|s| format!("{:#x}", s.address)),

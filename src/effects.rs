@@ -6,8 +6,8 @@
 //! registers at the call (`ArgMemory::through_call`). `summaries` puts these together for every
 //! function, callee first. `keys_at` reads the keys argument memory holds at a call.
 //!
-//! The effects are comparisons, which precompile ID checks are made of, and invocations, whose
-//! memory holds the invoked program's ID.
+//! The effects are comparisons, which precompile ID checks are made of; invocations, whose
+//! memory holds the invoked program's ID; and hashing, of which hash chains are made.
 
 use crate::{
     constprop::{AtCall, ConstSet, FnSnapshots, Offset, Place, Pointers, RawSnapshots, Val},
@@ -55,6 +55,72 @@ pub enum Len {
 /// The argument memory a function compares.
 type ComparedArgs = BTreeSet<ArgMemory>;
 
+/// A hash function a syscall computes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum HashFunction {
+    Sha256,
+    Keccak256,
+    Blake3,
+}
+
+impl HashFunction {
+    /// Bytes of every hash function's output.
+    pub const DIGEST_LEN: i64 = 32;
+
+    /// The hash function syscall `name` computes.
+    pub fn of_syscall(name: &str) -> Option<HashFunction> {
+        match name {
+            "sol_sha256" => Some(HashFunction::Sha256),
+            "sol_keccak256" => Some(HashFunction::Keccak256),
+            "sol_blake3" => Some(HashFunction::Blake3),
+            _ => None,
+        }
+    }
+
+    /// The syscall computing this hash function.
+    pub const fn syscall(self) -> &'static str {
+        match self {
+            HashFunction::Sha256 => "sol_sha256",
+            HashFunction::Keccak256 => "sol_keccak256",
+            HashFunction::Blake3 => "sol_blake3",
+        }
+    }
+}
+
+/// A hash of slices into a digest, as the hash syscalls take them: `slices` holds 16-byte
+/// descriptors, each a slice's address and length, and its `len` counts the descriptors, not
+/// bytes; the digest is written to `output`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Digest {
+    pub function: HashFunction,
+    pub slices: ArgMemory,
+    pub output: ArgMemory,
+}
+
+impl Digest {
+    /// This digest and `other` as one, where they differ only in offsets.
+    fn widened(self, other: Digest) -> Option<Digest> {
+        if self.function != other.function {
+            return None;
+        }
+        Some(Digest {
+            slices: self.slices.widened(other.slices)?,
+            output: self.output.widened(other.output)?,
+            ..self
+        })
+    }
+
+    /// This digest, a callee's, in terms of the calling function's own registers: both the
+    /// descriptors and the output reached from them (`ArgMemory::located_through`).
+    fn through_call(self, c: &AtCall) -> Option<Digest> {
+        Some(Digest {
+            slices: self.slices.located_through(c)?,
+            output: self.output.located_through(c)?,
+            ..self
+        })
+    }
+}
+
 /// Something a function does with the memory its registers point to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Effect {
@@ -62,6 +128,8 @@ pub enum Effect {
     Compares(ArgMemory),
     /// Invokes the program whose ID is this memory's 32 bytes.
     Invokes(ArgMemory),
+    /// Hashes slices into a digest.
+    Hashes(Digest),
 }
 
 /// A function's effects.
@@ -74,6 +142,7 @@ impl Effect {
         match (self, other) {
             (Effect::Compares(a), Effect::Compares(b)) => a.widened(b).map(Effect::Compares),
             (Effect::Invokes(a), Effect::Invokes(b)) => a.widened(b).map(Effect::Invokes),
+            (Effect::Hashes(a), Effect::Hashes(b)) => a.widened(b).map(Effect::Hashes),
             _ => None,
         }
     }
@@ -84,6 +153,7 @@ impl Effect {
         match self {
             Effect::Compares(m) => m.through_call(c).map(Effect::Compares),
             Effect::Invokes(m) => m.through_call(c).map(Effect::Invokes),
+            Effect::Hashes(d) => d.through_call(c).map(Effect::Hashes),
         }
     }
 }
@@ -104,6 +174,14 @@ pub fn invoked(effects: &Effects) -> impl Iterator<Item = ArgMemory> + '_ {
     })
 }
 
+/// The digests among `effects`.
+pub fn hashed(effects: &Effects) -> impl Iterator<Item = Digest> + '_ {
+    effects.iter().filter_map(|e| match e {
+        Effect::Hashes(d) => Some(*d),
+        _ => None,
+    })
+}
+
 /// The memory holding the ID of the program an invoke syscall invokes. `sol_invoke_signed_rust`
 /// takes a `StableInstruction` (`repr(C)`: two 24-byte vectors, then the ID itself) at r1; the C
 /// ABI calls take a `SolInstruction`, whose first field points to the ID.
@@ -120,9 +198,24 @@ const C_INSTRUCTION_ID: ArgMemory = ArgMemory {
     len: Len::Fixed(32),
 };
 
-/// A syscall's effects: `sol_memcmp_` compares r1 and r2 over r3 bytes, and the invoke syscalls
-/// invoke the program whose ID their instruction holds.
+/// A syscall's effects: `sol_memcmp_` compares r1 and r2 over r3 bytes, the invoke syscalls
+/// invoke the program whose ID their instruction holds, and the hash syscalls hash r2 slices
+/// described at r1 into r3.
 pub fn syscall_effects(name: &str) -> Effects {
+    if let Some(function) = HashFunction::of_syscall(name) {
+        let at = |reg, len| ArgMemory {
+            reg,
+            pointers: Pointers::NONE,
+            offset: Offset::ZERO,
+            len,
+        };
+        return [Effect::Hashes(Digest {
+            function,
+            slices: at(R1, Len::Reg(R2)),
+            output: at(R3, Len::Fixed(HashFunction::DIGEST_LEN)),
+        })]
+        .into();
+    }
     match name {
         "sol_invoke_signed_rust" => [Effect::Invokes(RUST_INSTRUCTION_ID)].into(),
         "sol_invoke_signed_c" | "sol_invoke_signed_v2" => {
@@ -146,7 +239,7 @@ pub fn syscall_effects(name: &str) -> Effects {
 /// translated through the registers at each call. Computed callee first, along the call graph's
 /// strongly connected components; the functions of a cycle again until none changes. A cycle can
 /// move a pointer on every pass, so there each function keeps one effect per kind, memory and
-/// length, widening offsets (`widen_into`), which ends the passes: the registers, `MAX_DEREFS`
+/// length, widening offsets (`widen_into`), which ends the passes: the registers, `MAX_POINTERS`
 /// and the lengths seen are finite. Functions with no effects are left out.
 pub fn summaries(
     snapshots: &BTreeMap<usize, FnSnapshots>,
@@ -250,18 +343,25 @@ impl ArgMemory {
             Val::Stack(k) => self.through_stack(c, k.exact()?)?,
             held => behind(held, self.pointers, self.offset)?,
         };
-        let len = match self.len {
-            Len::Fixed(n) => Len::Fixed(n),
-            Len::Reg(r) => match &c.raw[r] {
-                Val::Entry(i, Offset::ZERO) => Len::Reg(*i),
-                v => Len::Fixed(v.single()?),
-            },
-        };
         Some(ArgMemory {
             reg,
             pointers,
             offset,
-            len,
+            len: self.len.through_call(c)?,
+        })
+    }
+
+    /// This memory, a callee's, in terms of the calling function's own registers, where only the
+    /// address matters, not what the memory holds when the call is made: memory the callee writes,
+    /// or descriptors of memory it reads. Only `behind`: a copy on the caller's stack is not the
+    /// memory copied.
+    fn located_through(self, c: &AtCall) -> Option<ArgMemory> {
+        let (reg, pointers, offset) = behind(&c.raw[self.reg], self.pointers, self.offset)?;
+        Some(ArgMemory {
+            reg,
+            pointers,
+            offset,
+            len: self.len.through_call(c)?,
         })
     }
 
@@ -322,6 +422,38 @@ fn behind(held: &Val, pointers: Pointers, offset: Offset) -> Option<(Reg, Pointe
         ) => Some((*reg, before.then(at.exact()?)?.then_all(pointers)?, offset)),
         _ => None,
     }
+}
+
+impl Len {
+    /// This length, a callee's, in terms of the calling function's own registers: fixed, a
+    /// constant at call `c`, or another of the caller's registers.
+    fn through_call(self, c: &AtCall) -> Option<Len> {
+        Some(match self {
+            Len::Fixed(n) => Len::Fixed(n),
+            Len::Reg(r) => match &c.raw[r] {
+                Val::Entry(i, Offset::ZERO) => Len::Reg(*i),
+                v => Len::Fixed(v.single()?),
+            },
+        })
+    }
+
+    /// This length, a callee's, at call `c`: fixed, or the one constant its register holds.
+    pub fn at(self, c: &AtCall) -> Option<i64> {
+        match self {
+            Len::Fixed(n) => Some(n),
+            Len::Reg(r) => c.raw[r].single(),
+        }
+    }
+}
+
+/// Where argument memory `m`, a callee's, starts at call `c`, as a place the calling function
+/// names: the register's place, then each pointer read from the stack slot it is in.
+pub fn place_at(c: &AtCall, m: ArgMemory) -> Option<Place> {
+    let mut place = c.raw[m.reg].place()?;
+    for &at in m.pointers.as_slice() {
+        place = c.slot(place.offset(i64::from(at)))?.place()?;
+    }
+    Some(place.offset(m.offset.exact()?))
 }
 
 /// Where argument memory starts at a call, in the calling function's terms.
@@ -652,6 +784,34 @@ mod tests {
             summaries(&s, &c)[&10],
             compares([fact(R1, false, Len::Reg(R3)), fact(R2, false, Len::Reg(R3))])
         );
+    }
+
+    fn sha256() -> Call {
+        Call::Syscall {
+            name: "sol_sha256".into(),
+            via_reloc: true,
+        }
+    }
+
+    #[test]
+    fn a_hash_passes_up_through_a_function_moving_its_registers() {
+        // sol_sha256(r2, r3, r1): the output first, as a Rust function returning a digest takes it.
+        let regs = regs![R1 => Entry(R2, Offset::at(0)), R2 => Entry(R3, Offset::at(0)), R3 => Entry(R1, Offset::at(0))];
+        let (s, c) = region(&[(10, &[(14, sha256(), regs)])]);
+        let digest = Digest {
+            function: HashFunction::Sha256,
+            slices: fact(R2, false, Len::Reg(R3)),
+            output: fact(R1, false, Len::Fixed(32)),
+        };
+        assert_eq!(summaries(&s, &c)[&10], [Effect::Hashes(digest)].into());
+    }
+
+    #[test]
+    fn a_hash_of_slices_described_in_the_callers_frame_stays_at_the_call() {
+        // The descriptors are the caller's own: nothing its callers give it is hashed.
+        let regs = forwards().with(R1, Val::Stack(Offset::at(-48)));
+        let (s, c) = region(&[(10, &[(14, sha256(), regs)])]);
+        assert!(summaries(&s, &c).get(&10).is_none_or(|e| e.is_empty()));
     }
 
     #[test]
