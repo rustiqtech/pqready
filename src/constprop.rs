@@ -239,7 +239,9 @@ fn merged_val(a: &Val, b: &Val, how: Merge) -> Val {
     }
 }
 
-type Slots = OrdMap<i64, Val>;
+/// The known 8-byte slots of a function's own stack frame: frame offset and value. Persistent, so
+/// that keeping a copy at every call shares what the copies have in common.
+pub type Slots = OrdMap<i64, Val>;
 
 /// 8-byte slots in the memory a register points to on entry: (register, offset) and value.
 type ArgSlots = OrdMap<(Reg, i64), Val>;
@@ -601,9 +603,8 @@ fn push_new<T: PartialEq>(seen: &mut PerState<T>, x: T) {
 pub struct RawCall {
     /// The registers.
     pub regs: Regs<Val>,
-    /// The known 8-byte stack slots from each stack address passed (see `record`): frame offset
-    /// and value.
-    pub slots: BTreeMap<i64, Val>,
+    /// The known 8-byte slots of the calling function's frame, wherever the callee reads them.
+    pub slots: Slots,
 }
 
 /// Values recorded within one function, before resolving parameters: per instruction, one per
@@ -624,11 +625,6 @@ pub struct RawSnapshots {
     pub mem_loads: BTreeMap<usize, PerState<Val>>,
 }
 
-/// How much of the stack above a call's r1 is recorded: enough for 32 slices of a hash call.
-const CALL_MEMORY: i64 = 32 * 16;
-/// How much of the stack above any other register is recorded: one 32-byte key.
-const KEY_MEMORY: i64 = 32;
-
 /// What a call is given on one set of paths, in a reachable function.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AtCall {
@@ -637,8 +633,8 @@ pub struct AtCall {
     pub raw: Regs<Val>,
     /// The registers, parameters resolved: a set of constants, or None.
     pub regs: Regs<Option<ConstSet>>,
-    /// The known 8-byte stack slots from each stack address passed: frame offset and value.
-    pub slots: BTreeMap<i64, Val>,
+    /// The known 8-byte slots of the calling function's frame, wherever the callee reads them.
+    pub slots: Slots,
 }
 
 impl AtCall {
@@ -739,30 +735,12 @@ fn record(code: &Code, calls: &Calls, idx: usize, st: &State, raw: &mut RawSnaps
         }
     };
     if calls.contains_key(&idx) {
-        // r10 is not passed: the callee gets a frame of its own.
-        let args = s.clone().with(R10, Val::Unknown);
-        // The known slots above each stack address passed: hash slices above r1, a key (such as an
-        // ID built on the stack) above any other register.
-        let mut known = BTreeMap::new();
-        for (r, v) in args.set() {
-            if let Some(k) = v.stack_at() {
-                let window = if r == R1 { CALL_MEMORY } else { KEY_MEMORY };
-                known.extend(st.slots.range(k..k + window).map(|(&k, v)| (k, v.clone())));
-            }
-        }
-        // One level deeper: the key a recorded slot points to, for arguments passed as a pointer to
-        // a pointer (`&&Pubkey`).
-        let pointed: Vec<i64> = known.values().filter_map(Val::stack_at).collect();
-        for k in pointed {
-            known.extend(
-                st.slots
-                    .range(k..k + KEY_MEMORY)
-                    .map(|(&k, v)| (k, v.clone())),
-            );
-        }
+        // r10 is not passed: the callee gets a frame of its own. All the known slots are kept:
+        // what the callee reads through the addresses it is given is not known until its effects
+        // are.
         let call = RawCall {
-            regs: args,
-            slots: known,
+            regs: s.clone().with(R10, Val::Unknown),
+            slots: st.slots.clone(),
         };
         push_new(raw.calls.entry(idx).or_default(), call);
     } else if i.opc == sbpf::OP_LDDW && i.len == 2 {
@@ -1963,7 +1941,7 @@ mod tests {
     }
 
     /// r1..r3 at the call that ends `prog`, and the stack slots recorded there.
-    fn at_last_call(prog: &[[u8; 8]]) -> (Regs<Val>, BTreeMap<i64, Val>) {
+    fn at_last_call(prog: &[[u8; 8]]) -> (Regs<Val>, Slots) {
         let mut code = Code::decode(&prog.concat(), 0, 0);
         code.model_alu = true;
         let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
@@ -2316,21 +2294,23 @@ mod tests {
     }
 
     #[test]
-    fn a_call_records_the_slots_above_its_r1() {
+    fn a_call_records_every_known_slot_of_the_frame() {
         let (_, slots) = at_last_call(&[
             instr(sbpf::OP_MOV64_REG, 2, 10, 0, 0),
             instr(sbpf::OP_ADD64_IMM, 2, 0, 0, -64),
             instr(STXDW, 10, 2, -32, 0), // a slice's address
             instr(0x7a, 10, 0, -24, 32), // stdw [r10 - 24], 32: its length
-            instr(0x7a, 10, 0, -72, 5),  // below r1: not recorded
+            instr(0x7a, 10, 0, -72, 5),  // below r1, recorded too
             instr(sbpf::OP_MOV64_REG, 1, 10, 0, 0),
             instr(sbpf::OP_ADD64_IMM, 1, 0, 0, -32),
             syscall("sol_sha256"),
         ]);
-        assert_eq!(
-            slots,
-            [(-32, Val::Stack(Offset::at(-64))), (-24, consts(32))].into()
-        );
+        let known = [
+            (-72, consts(5)),
+            (-32, Val::Stack(Offset::at(-64))),
+            (-24, consts(32)),
+        ];
+        assert_eq!(slots, known.into_iter().collect());
     }
 
     /// A state with `regs` set (register, value), the rest unknown, and `slots` known.
