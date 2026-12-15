@@ -243,10 +243,16 @@ fn print_invokes(invokes: &[cpi::Invoke]) {
                 }
                 println!();
             }
-            cpi::Target::Argument(m) => println!(
-                "cpi argument of function at {:#x}: {:?} derefs={} offset={:?}",
-                i.address, m.reg, m.derefs, m.offset
-            ),
+            cpi::Target::Input(m) | cpi::Target::Argument(m) => {
+                let kind = match i.target {
+                    cpi::Target::Input(_) => "input",
+                    _ => "argument",
+                };
+                println!(
+                    "cpi {kind} of function at {:#x}: {:?} derefs={} offset={:?}",
+                    i.address, m.reg, m.derefs, m.offset
+                )
+            }
         }
     }
 }
@@ -663,14 +669,17 @@ fn cpi_rows(program_id: &str, invokes: &[cpi::Invoke]) -> Vec<CpiRow> {
                 slots: slots.as_ref().map(|s| joined(s)),
                 ..base(CpiTarget::Unknown)
             }),
-            cpi::Target::Argument(m) => rows.push(CpiRow {
+            cpi::Target::Input(m) | cpi::Target::Argument(m) => rows.push(CpiRow {
                 memory: Some(format!(
                     "{}{:?}[{:?}]",
                     "*".repeat(m.derefs.into()),
                     m.reg,
                     m.offset
                 )),
-                ..base(CpiTarget::Argument)
+                ..base(match i.target {
+                    cpi::Target::Input(_) => CpiTarget::Input,
+                    _ => CpiTarget::Argument,
+                })
             }),
         }
     }
@@ -834,6 +843,15 @@ mod tests {
                         len: Len::Fixed(32),
                     }),
                 ),
+                invoke(
+                    0x40,
+                    cpi::Target::Input(ArgMemory {
+                        reg: R1,
+                        derefs: 0,
+                        offset: Offset::at(48),
+                        len: Len::Fixed(32),
+                    }),
+                ),
             ],
         );
         let shown: Vec<(&str, CpiTarget, Option<&str>)> = rows
@@ -858,6 +876,7 @@ mod tests {
                 ),
                 ("0x20", CpiTarget::Unknown, Some("Stack(-96);Unknown")),
                 ("0x30", CpiTarget::Argument, Some("*r1[0]")),
+                ("0x40", CpiTarget::Input, Some("r1[48]")),
             ]
         );
     }

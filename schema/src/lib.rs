@@ -131,8 +131,11 @@ pub enum CpiTarget {
     Id,
     /// Memory whose bytes the analysis does not know at the call.
     Unknown,
-    /// Memory given to a function no call in the program reaches: from the program's input, or
-    /// an indirect call.
+    /// The program's input: memory reached through the entrypoint's r1, the serialized accounts
+    /// and instruction data.
+    Input,
+    /// Memory given to any other function no call in the program reaches, by an indirect or
+    /// external caller.
     Argument,
 }
 
@@ -141,6 +144,7 @@ impl CpiTarget {
         match self {
             CpiTarget::Id => "id",
             CpiTarget::Unknown => "unknown",
+            CpiTarget::Input => "input",
             CpiTarget::Argument => "argument",
         }
     }
@@ -259,7 +263,8 @@ pub struct CpiRow {
     pub via: Option<String>,
     /// `unknown`, memory on the stack: its four 8-byte slots, ';'-separated.
     pub slots: Option<String>,
-    /// `argument`: the memory, as pointer loads, register and offset range: `r1[48]`, `*r1[0]`.
+    /// `input` and `argument`: the memory, as pointer loads, register and offset range: `r1[48]`,
+    /// `*r1[0]`.
     pub memory: Option<String>,
 }
 
@@ -311,7 +316,12 @@ mod tests {
             VulnerableKind::InlinePieces,
         ]);
         round_trip(&[PqKind::Table, PqKind::Constant, PqKind::HashChain]);
-        round_trip(&[CpiTarget::Id, CpiTarget::Unknown, CpiTarget::Argument]);
+        round_trip(&[
+            CpiTarget::Id,
+            CpiTarget::Unknown,
+            CpiTarget::Input,
+            CpiTarget::Argument,
+        ]);
     }
 
     #[test]

@@ -5,13 +5,14 @@
 //! `effects::syscall_effects`). A function that passes such memory on from its own arguments has
 //! the invocation among its effects, so the ID is read where the memory stops being an argument:
 //! at the call in the function that holds it. Where it is still an argument of a function no call
-//! reaches, a root as the entrypoint, the ID comes from outside the code: the program's input, or
-//! an indirect call.
+//! reaches, the ID comes from outside the code: from the program's input, where that function is
+//! the entrypoint and the memory is reached through r1, or from an indirect or external caller.
 
 use crate::{
     constprop::{AtCall, FnSnapshots, Offset, Place, Val},
     effects::{self, ArgMemory, Effects, Start},
     regions::DataRegion,
+    registers::R1,
     sbpf::{Call, Calls, Code},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,14 +29,18 @@ pub enum Target {
         via: Vec<Val>,
         slots: Option<[Val; 4]>,
     },
-    /// Memory a function no call reaches is given.
+    /// The program's input: memory reached through the entrypoint's r1, which the runtime points
+    /// to the serialized accounts and instruction data.
+    Input(ArgMemory),
+    /// Memory any other function no call reaches is given, by an indirect or external caller.
     Argument(ArgMemory),
 }
 
 /// One place an invoked program's ID is read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invoke {
-    /// Virtual address of the call, or, for `Target::Argument`, of the function's entry.
+    /// Virtual address of the call, or, for `Target::Input` and `Target::Argument`, of the
+    /// function's entry.
     pub address: u64,
     pub target: Target,
 }
@@ -43,12 +48,14 @@ pub struct Invoke {
 /// Every place in this code region an invoked program's ID is read: each call whose callee
 /// invokes a program through memory the calling function holds, and each function in `roots`, or
 /// that no call reaches, with an invocation through its arguments among its `summaries`.
+/// `entrypoint`: the program's entrypoint, where it is in this code region.
 pub fn invokes(
     code: &Code,
     snapshots: &BTreeMap<usize, FnSnapshots>,
     calls: &Calls,
     summaries: &BTreeMap<usize, Effects>,
     roots: &BTreeSet<usize>,
+    entrypoint: Option<usize>,
     regions: &[DataRegion],
 ) -> Vec<Invoke> {
     let address = |idx: usize| code.vaddr_base + 8 * code.instrs[idx].slot as u64;
@@ -87,9 +94,13 @@ pub fn invokes(
         }
         if roots.contains(&entry) || !called.contains(&entry) {
             let own = summaries.get(&entry).into_iter().flat_map(effects::invoked);
+            let target = |m: ArgMemory| match m.reg {
+                R1 if entrypoint == Some(entry) => Target::Input(m),
+                _ => Target::Argument(m),
+            };
             out.extend(own.map(|m| Invoke {
                 address: address(entry),
-                target: Target::Argument(m),
+                target: target(m),
             }));
         }
     }
@@ -171,7 +182,12 @@ mod tests {
         (snapshots, calls)
     }
 
-    fn found(fns: &[(usize, Vec<Site>)], roots: &[usize]) -> Vec<Invoke> {
+    /// The invocations found in `fns`, entered at `roots`, the program's entry at `entrypoint`.
+    fn found(
+        fns: &[(usize, Vec<Site>)],
+        roots: &[usize],
+        entrypoint: Option<usize>,
+    ) -> Vec<Invoke> {
         let (s, c) = region(fns);
         let data = data();
         let regions = [DataRegion {
@@ -180,7 +196,7 @@ mod tests {
         }];
         let summaries = effects::summaries(&s, &c);
         let roots = roots.iter().copied().collect();
-        invokes(&code(), &s, &c, &summaries, &roots, &regions)
+        invokes(&code(), &s, &c, &summaries, &roots, entrypoint, &regions)
     }
 
     fn consts(v: i64) -> Val {
@@ -203,7 +219,7 @@ mod tests {
     fn a_c_instruction_pointing_into_data_invokes_the_id_there() {
         let (regs, slots) = c_instruction(consts(0x2000));
         let site = (5, syscall("sol_invoke_signed_c"), regs, slots);
-        assert_eq!(found(&[(0, vec![site])], &[0]), [keys(0x1028)]);
+        assert_eq!(found(&[(0, vec![site])], &[0], Some(0)), [keys(0x1028)]);
     }
 
     #[test]
@@ -217,7 +233,7 @@ mod tests {
             .map(|(k, c)| (k, consts(i64::from_le_bytes(*c))));
         let regs = regs![R1 => Val::Stack(Offset::at(-96))];
         let site = (5, syscall("sol_invoke_signed_rust"), regs, slots.collect());
-        assert_eq!(found(&[(0, vec![site])], &[0]), [keys(0x1028)]);
+        assert_eq!(found(&[(0, vec![site])], &[0], Some(0)), [keys(0x1028)]);
     }
 
     #[test]
@@ -230,11 +246,11 @@ mod tests {
         );
         let (regs, slots) = c_instruction(consts(0x2000));
         let caller = (0, vec![(5, Call::Internal(10), regs, slots)]);
-        assert_eq!(found(&[wrapper, caller], &[0]), [keys(0x1028)]);
+        assert_eq!(found(&[wrapper, caller], &[0], Some(0)), [keys(0x1028)]);
     }
 
     #[test]
-    fn an_instruction_given_from_outside_the_code_is_an_argument() {
+    fn an_instruction_given_from_outside_the_code_is_an_argument_or_the_input() {
         let forwarded = regs![R1 => Val::Entry(R1, Offset::ZERO)];
         let wrapper = (
             10,
@@ -250,7 +266,16 @@ mod tests {
             address: 0x1050,
             target: Target::Argument(id),
         };
-        assert_eq!(found(&[wrapper], &[10]), [argument]);
+        assert_eq!(
+            found(std::slice::from_ref(&wrapper), &[10], None),
+            [argument]
+        );
+        // The same function as the program's entrypoint: its r1 is the program's input.
+        let input = Invoke {
+            address: 0x1050,
+            target: Target::Input(id),
+        };
+        assert_eq!(found(&[wrapper], &[10], Some(10)), [input]);
     }
 
     #[test]
@@ -265,6 +290,6 @@ mod tests {
                 slots: None,
             },
         };
-        assert_eq!(found(&[(0, vec![site])], &[0]), [unknown]);
+        assert_eq!(found(&[(0, vec![site])], &[0], Some(0)), [unknown]);
     }
 }

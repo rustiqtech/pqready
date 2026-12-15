@@ -281,9 +281,8 @@ pub fn scan_elf(
     }
 
     // Roots: entry point and externally visible functions.
-    if !is_rel && elf.header.e_entry != 0 {
-        root_vaddrs.insert(elf.header.e_entry);
-    }
+    let entry_vaddr = (!is_rel && elf.header.e_entry != 0).then_some(elf.header.e_entry);
+    root_vaddrs.extend(entry_vaddr);
     let exported = |s: &sym::Sym| {
         s.st_shndx != 0
             && s.st_type() == sym::STT_FUNC
@@ -384,6 +383,7 @@ pub fn scan_elf(
             &calls,
             &summaries,
             &roots,
+            entry_vaddr.and_then(|v| code.idx_at_vaddr(v)),
             &regions,
         ));
         let hash_wrappers = forwarding::wrappers(&res.snapshots, &calls, &forwarding::HASH);
