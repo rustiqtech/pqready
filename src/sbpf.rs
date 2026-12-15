@@ -33,6 +33,9 @@ const CLASS_JMP: u8 = 0x05;
 const CLASS_JMP32: u8 = 0x06;
 
 pub type Calls = FxHashMap<usize, Call>;
+/// Call instructions after which execution does not go on: calls to a function or syscall that
+/// never returns (see `returns::stops`).
+pub type Stops = rustc_hash::FxHashSet<usize>;
 pub type RelocCalls = FxHashMap<usize, RelocCall>;
 
 #[derive(Clone, Copy, Debug)]
@@ -220,14 +223,15 @@ pub fn stores_register(opc: u8) -> bool {
     opc & CLASS_MASK == CLASS_STX
 }
 
-/// Intra-procedural successors: calls fall through, exits have none.
-pub fn successors(code: &Code, idx: usize, out: &mut Vec<usize>) {
+/// Intra-procedural successors: calls fall through unless they are in `stops`, exits have none.
+pub fn successors(code: &Code, stops: &Stops, idx: usize, out: &mut Vec<usize>) {
     out.clear();
     let i = &code.instrs[idx];
     let target = || code.idx_at_slot(i.slot as i64 + 1 + i64::from(i.off));
     let fall = || code.idx_at_slot((i.slot + i.len) as i64);
     match i.opc {
         OP_EXIT | OP_RETURN => {}
+        OP_CALL if stops.contains(&idx) => {}
         OP_JA => out.extend(target()),
         o if code.is_cond_jump(o) => {
             out.extend(target());

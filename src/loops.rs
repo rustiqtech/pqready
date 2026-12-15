@@ -1,21 +1,23 @@
 //! Loops in a function's control flow: natural loops, found from dominators.
 
-use crate::sbpf::{self, Code};
+use crate::sbpf::{self, Code, Stops};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The natural loops of the function at `entry`, among its `reached` instructions: each loop's
-/// header and body. Backward edges to one header form one loop. A cycle that can be entered at
-/// more than one point (irreducible control flow) has no header and is not a loop here.
+/// The natural loops of the function at `entry`, among its `reached` instructions, execution not
+/// going on after the calls in `stops`: each loop's header and body. Backward edges to one header
+/// form one loop. A cycle that can be entered at more than one point (irreducible control flow)
+/// has no header and is not a loop here.
 pub fn natural_loops(
     code: &Code,
+    stops: &Stops,
     entry: usize,
     reached: &BTreeSet<usize>,
 ) -> BTreeMap<usize, BTreeSet<usize>> {
     let mut succs: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
     let mut out = Vec::new();
     for &i in reached {
-        sbpf::successors(code, i, &mut out);
+        sbpf::successors(code, stops, i, &mut out);
         succs.insert(
             i,
             out.iter()
@@ -144,7 +146,7 @@ mod tests {
     fn loops_of(prog: &[[u8; 8]]) -> BTreeMap<usize, BTreeSet<usize>> {
         let code = Code::decode(&prog.concat(), 0, 0);
         let all: BTreeSet<usize> = (0..code.instrs.len()).collect();
-        natural_loops(&code, 0, &all)
+        natural_loops(&code, &Stops::default(), 0, &all)
     }
 
     fn body(idxs: &[usize]) -> BTreeSet<usize> {

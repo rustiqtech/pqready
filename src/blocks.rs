@@ -3,7 +3,7 @@
 //! along backward edges.
 
 use crate::loops;
-use crate::sbpf::{self, Code};
+use crate::sbpf::{self, Code, Stops};
 use rustc_hash::FxHashMap;
 use std::collections::BTreeSet;
 
@@ -27,10 +27,10 @@ pub struct Blocks {
     pub reached: BTreeSet<usize>,
 }
 
-/// The basic blocks of the function entered at `entry`. An instruction starts a block if it is the
-/// entry, if it has more or fewer than one predecessor, or if its one predecessor has more than one
-/// successor.
-pub fn blocks(code: &Code, entry: usize) -> Blocks {
+/// The basic blocks of the function entered at `entry`, execution not going on after the calls in
+/// `stops`. An instruction starts a block if it is the entry, if it has more or fewer than one
+/// predecessor, or if its one predecessor has more than one successor.
+pub fn blocks(code: &Code, stops: &Stops, entry: usize) -> Blocks {
     let mut succs: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
     let mut preds: FxHashMap<usize, u32> = FxHashMap::default();
     let mut work = vec![entry];
@@ -39,7 +39,7 @@ pub fn blocks(code: &Code, entry: usize) -> Blocks {
         if succs.contains_key(&i) {
             continue;
         }
-        sbpf::successors(code, i, &mut out);
+        sbpf::successors(code, stops, i, &mut out);
         for &n in &out {
             *preds.entry(n).or_default() += 1;
             work.push(n);
@@ -111,6 +111,11 @@ mod tests {
         Code::decode(&text, 0, 0)
     }
 
+    /// The blocks of `code`'s function at `entry`, every call returning.
+    fn blocks_of(code: &Code, entry: usize) -> Blocks {
+        blocks(code, &Stops::default(), entry)
+    }
+
     /// Each block's instructions, by position.
     fn instrs(b: &Blocks) -> Vec<&[usize]> {
         b.blocks.iter().map(|k| &k.instrs[..]).collect()
@@ -129,7 +134,7 @@ mod tests {
     #[test]
     fn a_branch_and_a_loop_split_blocks_in_reverse_postorder() {
         // 0 mov; 1 jeq +2 → 4; 2 mov; 3 ja -4 → 0; 4 exit.
-        let b = blocks(
+        let b = blocks_of(
             &code(&[(MOV, 0), (JEQ, 2), (MOV, 0), (JA, -4), (EXIT, 0)]),
             0,
         );
@@ -154,7 +159,7 @@ mod tests {
     #[test]
     fn a_block_jumping_to_itself_is_entered_backward() {
         // 0 mov; 1 jeq -1 → 1; 2 exit.
-        let b = blocks(&code(&[(MOV, 0), (JEQ, -1), (EXIT, 0)]), 0);
+        let b = blocks_of(&code(&[(MOV, 0), (JEQ, -1), (EXIT, 0)]), 0);
         assert_eq!(instrs(&b), [vec![0], vec![1], vec![2]]);
         assert_eq!(entered_backward(&b), [false, true, false]);
     }
@@ -162,7 +167,7 @@ mod tests {
     #[test]
     fn a_jump_to_an_instruction_with_one_predecessor_continues_the_block() {
         // 0 ja +1 → 2; 1 exit (not reached); 2 exit.
-        let b = blocks(&code(&[(JA, 1), (EXIT, 0), (EXIT, 0)]), 0);
+        let b = blocks_of(&code(&[(JA, 1), (EXIT, 0), (EXIT, 0)]), 0);
         assert_eq!(instrs(&b), [vec![0, 2]]);
         assert_eq!(b.reached, [0, 2].into());
     }
@@ -170,7 +175,7 @@ mod tests {
     #[test]
     fn a_jump_to_the_next_instruction_starts_a_block_there() {
         // 0 jeq +0 → 1, twice; 1 exit: one successor block, listed once.
-        let b = blocks(&code(&[(JEQ, 0), (EXIT, 0)]), 0);
+        let b = blocks_of(&code(&[(JEQ, 0), (EXIT, 0)]), 0);
         assert_eq!(instrs(&b), [vec![0], vec![1]]);
         let succs: Vec<&[usize]> = b.blocks.iter().map(|k| &k.succs[..]).collect();
         assert_eq!(succs, [&[1][..], &[]]);

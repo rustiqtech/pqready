@@ -24,7 +24,8 @@ use crate::{
     join::{Join, Merge},
     loops,
     registers::{R0, R1, R10, Reg, Regs},
-    sbpf::{self, Call, Calls, Code, Instr},
+    returns,
+    sbpf::{self, Call, Calls, Code, Instr, Stops},
     writes::{self, Summaries, Values, Write, WriteLen, Writes},
 };
 use imbl::{OrdMap, ordmap::DiffItem};
@@ -794,11 +795,12 @@ fn record(code: &Code, calls: &Calls, idx: usize, st: &State, raw: &mut RawSnaps
     }
 }
 
-/// Analyse the function entered at `entry`. `internal` gives what an internal callee writes
-/// through its arguments, where known.
+/// Analyse the function entered at `entry`, execution not going on after the calls in `stops`.
+/// `internal` gives what an internal callee writes through its arguments, where known.
 pub fn analyze_function<'a>(
     code: &Code,
     calls: &Calls,
+    stops: &Stops,
     entry: usize,
     internal: &dyn Fn(usize) -> Option<&'a Writes>,
 ) -> FnInfo {
@@ -826,7 +828,7 @@ pub fn analyze_function<'a>(
     // its successors' (see `States::add`), blocks taken in reverse postorder. Merged by widening
     // where a backward edge enters, so that every cycle ends; joined elsewhere, whatever order the
     // paths arrive in.
-    let cfg = blocks::blocks(code, entry);
+    let cfg = blocks::blocks(code, stops, entry);
     let mut state: Vec<States> = vec![States::default(); cfg.blocks.len()];
     state[0].add(&init, Merge::Join);
     let mut work = BTreeSet::from([0]);
@@ -884,7 +886,7 @@ pub fn analyze_function<'a>(
         });
     }
     info.reached = cfg.reached;
-    info.loops = loops::natural_loops(code, entry, &info.reached);
+    info.loops = loops::natural_loops(code, stops, entry, &info.reached);
     info
 }
 
@@ -971,7 +973,8 @@ pub fn analyze_range(code: &Code, calls: &Calls, roots: &BTreeSet<usize>) -> Ran
         Call::Internal(t) => Some(*t),
         _ => None,
     }));
-    let (fns, _summaries) = analyze_callees_first(code, calls, &entries);
+    let stops = returns::stops(code, calls, &entries);
+    let (fns, _summaries) = analyze_callees_first(code, calls, &stops, &entries);
 
     // Functions reachable from the roots through direct calls.
     let mut reachable_fns = BTreeSet::new();
@@ -1107,11 +1110,12 @@ const CYCLE_ROUNDS: usize = 8;
 fn analyze_callees_first(
     code: &Code,
     calls: &Calls,
+    stops: &Stops,
     entries: &BTreeSet<usize>,
 ) -> (BTreeMap<usize, FnInfo>, Summaries) {
     let callees: FxHashMap<usize, Vec<usize>> = entries
         .par_iter()
-        .map(|&e| (e, internal_callees(code, calls, e)))
+        .map(|&e| (e, internal_callees(code, calls, stops, e)))
         .collect();
     let components = writes::components(entries, &callees);
     let mut component_of: FxHashMap<usize, usize> = FxHashMap::default();
@@ -1140,7 +1144,7 @@ fn analyze_callees_first(
             .par_iter()
             .map(|&c| {
                 let (members, cyclic) = &components[c];
-                analyze_component(code, calls, members, *cyclic, &summaries)
+                analyze_component(code, calls, stops, members, *cyclic, &summaries)
             })
             .collect();
         for (e, info, w) in done.into_iter().flatten() {
@@ -1157,6 +1161,7 @@ fn analyze_callees_first(
 fn analyze_component(
     code: &Code,
     calls: &Calls,
+    stops: &Stops,
     members: &[usize],
     cyclic: bool,
     done: &Summaries,
@@ -1165,7 +1170,7 @@ fn analyze_component(
         let lookup = |t: usize| own.get(&t).or_else(|| done.get(&t));
         let infos: Vec<FnInfo> = members
             .iter()
-            .map(|&m| analyze_function(code, calls, m, &lookup))
+            .map(|&m| analyze_function(code, calls, stops, m, &lookup))
             .collect();
         let next: Summaries = members
             .iter()
@@ -1203,7 +1208,7 @@ fn analyze_component(
 
 /// The internal functions the body entered at `entry` calls. What a function reaches does not
 /// depend on values, so this is the call graph `analyze_function` will see.
-fn internal_callees(code: &Code, calls: &Calls, entry: usize) -> Vec<usize> {
+fn internal_callees(code: &Code, calls: &Calls, stops: &Stops, entry: usize) -> Vec<usize> {
     let mut seen = BTreeSet::new();
     let mut found = BTreeSet::new();
     let (mut work, mut succ) = (vec![entry], Vec::new());
@@ -1214,7 +1219,7 @@ fn internal_callees(code: &Code, calls: &Calls, entry: usize) -> Vec<usize> {
         if let Some(Call::Internal(t)) = calls.get(&idx) {
             found.insert(*t);
         }
-        sbpf::successors(code, idx, &mut succ);
+        sbpf::successors(code, stops, idx, &mut succ);
         work.extend(&succ);
     }
     found.into_iter().collect()
@@ -1560,7 +1565,7 @@ mod tests {
         code.model_alu = true;
         code.jmp32 = jmp32;
         let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
-        let info = analyze_function(&code, &calls, 0, &|_| None);
+        let info = analyze_function(&code, &calls, &Stops::default(), 0, &|_| None);
         info.raw.calls.get(&3).map(|c| one(c).regs[R1].clone())
     }
 
@@ -1800,7 +1805,7 @@ mod tests {
         let mut code = Code::decode(&text, 0, 0);
         code.model_alu = true;
         let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
-        let info = analyze_function(&code, &calls, 0, &|_| None);
+        let info = analyze_function(&code, &calls, &Stops::default(), 0, &|_| None);
         let last = code.instrs.len() - 1;
         info.raw.calls[&last]
             .iter()
@@ -1851,7 +1856,7 @@ mod tests {
         let mut code = Code::decode(&text, 0, 0);
         code.model_alu = false;
         let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
-        let info = analyze_function(&code, &calls, 0, &|_| None);
+        let info = analyze_function(&code, &calls, &Stops::default(), 0, &|_| None);
         assert_eq!(one(&info.raw.calls[&2]).regs[R1], Val::Unknown);
     }
 
@@ -1880,7 +1885,7 @@ mod tests {
         let mut code = Code::decode(&text, 0, 0);
         code.model_alu = true;
         let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
-        let info = analyze_function(&code, &calls, 0, &|_| None);
+        let info = analyze_function(&code, &calls, &Stops::default(), 0, &|_| None);
         assert_eq!(
             *one(&info.raw.stores[&2]),
             (Val::Stack(Offset::at(-48)), Val::Stack(Offset::at(-32)), 8)
@@ -1912,7 +1917,9 @@ mod tests {
         let mut code = Code::decode(&prog.concat(), 0, 0);
         code.model_alu = true;
         let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
-        let stores = analyze_function(&code, &calls, 0, &|_| None).raw.stores;
+        let stores = analyze_function(&code, &calls, &Stops::default(), 0, &|_| None)
+            .raw
+            .stores;
         assert_eq!(
             *one(&stores[&1]),
             (
@@ -1948,7 +1955,9 @@ mod tests {
         let mut code = Code::decode(&prog.concat(), 0, 0);
         code.model_alu = true;
         let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
-        let stores = analyze_function(&code, &calls, 0, &|_| None).raw.stores;
+        let stores = analyze_function(&code, &calls, &Stops::default(), 0, &|_| None)
+            .raw
+            .stores;
         let values: Vec<Val> = (1..=4).map(|i| one(&stores[&i]).1.clone()).collect();
         assert_eq!(values, [consts(7), consts(7), consts(5), consts(6)]);
     }
@@ -1958,7 +1967,7 @@ mod tests {
         let mut code = Code::decode(&prog.concat(), 0, 0);
         code.model_alu = true;
         let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
-        let raw = analyze_function(&code, &calls, 0, &|_| None).raw;
+        let raw = analyze_function(&code, &calls, &Stops::default(), 0, &|_| None).raw;
         let last = code.instrs.len() - 1;
         let call = one(&raw.calls[&last]).clone();
         (call.regs, call.slots)
@@ -2063,7 +2072,7 @@ mod tests {
         let mut code = Code::decode(&prog.concat(), 0, 0);
         code.model_alu = true;
         let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
-        let raw = analyze_function(&code, &calls, 0, &|_| None).raw;
+        let raw = analyze_function(&code, &calls, &Stops::default(), 0, &|_| None).raw;
         let site = &one(&raw.calls[&8]).regs;
         assert_eq!(
             [&site[R1], &site[R2]],
@@ -2159,20 +2168,41 @@ mod tests {
     }
 
     #[test]
+    fn a_function_ending_in_a_call_that_never_returns_stops_there() {
+        // f at 0: r1 = 5; call p, which panics. h at 2, right after: the curve call, then exit.
+        let prog = [
+            mov(1, 5),
+            call_to(1, 5),
+            syscall(CURVE),
+            exit(),
+            exit(),
+            syscall("sol_panic_"),
+        ];
+        let (_, r) = snaps(&prog, &[0, 2], true);
+        // The curve call is h's alone: f does not run on into it.
+        assert!(r.snapshots[&0].calls.keys().all(|&site| site != 2));
+        assert!(r.snapshots[&2].calls.contains_key(&2));
+    }
+
+    #[test]
     fn a_cycle_settles_on_the_writes_of_its_members() {
-        // f at 12: *r1 = 1; call g. g at 15: *(r1 + 8) = 2; call f. Both write 0..16 from r1.
+        // f at 12: *r1 = 1; unless r2 == 0, call g. g at 16: *(r1 + 8) = 2; unless r2 == 0, call
+        // f. Both write 0..16 from r1.
         let (_, r) = spill_across(
             0,
             &[
                 instr(0x7a, 1, 0, 0, 1),
-                call_to(13, 15),
+                instr(0x15, 2, 0, 1, 0),
+                call_to(14, 16),
                 exit(),
                 instr(0x7a, 1, 0, 8, 2),
-                call_to(16, 12),
+                instr(0x15, 2, 0, 1, 0),
+                call_to(18, 12),
                 exit(),
             ],
         );
-        // Each also leaves both constants, one stored itself, the other by its callee.
+        // Neither constant is left on every exit: where r2 == 0 each returns with only its own,
+        // and the other may write over it.
         let both = Writes::Known(
             [writes::Write {
                 reg: R1,
@@ -2180,10 +2210,10 @@ mod tests {
                 len: WriteLen::Fixed(16),
             }]
             .into(),
-            [((R1, 0), 1), ((R1, 8), 2)].into(),
+            Values::new(),
         );
         assert_eq!(r.summaries[&12], both);
-        assert_eq!(r.summaries[&15], both);
+        assert_eq!(r.summaries[&16], both);
     }
 
     /// The secp256k1 program ID's first and last 8 bytes, as little-endian words.
@@ -2270,13 +2300,14 @@ mod tests {
 
     #[test]
     fn a_cycle_whose_writes_keep_growing_is_unknown() {
-        // f at 12: *r1 = 1; r1 += 8; call f: one more slot each round.
+        // f at 12: *r1 = 1; r1 += 8; unless r2 == 0, call f: one more slot each round.
         let (r2, r) = spill_across(
             0,
             &[
                 instr(0x7a, 1, 0, 0, 1),
                 instr(sbpf::OP_ADD64_IMM, 1, 0, 0, 8),
-                call_to(14, 12),
+                instr(0x15, 2, 0, 1, 0),
+                call_to(15, 12),
                 exit(),
             ],
         );
