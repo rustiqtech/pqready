@@ -280,7 +280,7 @@ mod tests {
 
     #[test]
     fn an_id_pointer_not_known_is_shown_with_where_it_came_from() {
-        let pointer = Val::Loaded(Place::Arg(R2, Offset::at(8)));
+        let pointer = Val::Loaded(Place::Arg(R2, Offset::at(8)), 8);
         let (regs, slots) = c_instruction(pointer.clone());
         let site = (5, syscall("sol_invoke_signed_c"), regs, slots);
         let unknown = Invoke {

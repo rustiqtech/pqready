@@ -223,7 +223,7 @@ fn through_argument(addr: &Val, offset: i64, len: WriteLen) -> Through {
         Val::Stack(_) | Val::Consts(_) => Through::Own,
         // Through a number computed from a register.
         Val::From(_) => Through::Elsewhere,
-        Val::Loaded(_) | Val::Unknown => Through::Elsewhere,
+        Val::Loaded(..) | Val::Unknown => Through::Elsewhere,
     }
 }
 

@@ -239,7 +239,7 @@ impl ArgMemory {
         let (reg, load, moved) = match regs[self.reg] {
             Val::Entry(i, o) if self.derefs == 0 => (i, 0, o),
             Val::Entry(i, Offset::ZERO) => (i, 0, Offset::ZERO),
-            Val::Loaded(Place::Arg(i, Offset::ZERO)) => (i, 1, Offset::ZERO),
+            Val::Loaded(Place::Arg(i, Offset::ZERO), 8) => (i, 1, Offset::ZERO),
             _ => return None,
         };
         let derefs = self.derefs + load;
@@ -342,9 +342,10 @@ fn loop_compared_args(
         let pairs: BTreeSet<(Reg, Reg)> = jumps
             .iter()
             .filter_map(|operands| match operands {
-                [Val::Loaded(Place::Arg(i, _)), Val::Loaded(Place::Arg(j, _))] if i != j => {
-                    Some((*i.min(j), *i.max(j)))
-                }
+                [
+                    Val::Loaded(Place::Arg(i, _), _),
+                    Val::Loaded(Place::Arg(j, _), _),
+                ] if i != j => Some((*i.min(j), *i.max(j))),
                 _ => None,
             })
             .collect();
@@ -372,7 +373,7 @@ fn loop_compared_args(
 fn unrolled_compared_args(raw: &RawSnapshots) -> ComparedArgs {
     let mut offsets: BTreeMap<(Reg, Reg), BTreeSet<i64>> = BTreeMap::new();
     for [a, b] in raw.jumps.values().chain(raw.xors.values()).flatten() {
-        if let (Val::Loaded(Place::Arg(i, x)), Val::Loaded(Place::Arg(j, y))) = (a, b)
+        if let (Val::Loaded(Place::Arg(i, x), 8), Val::Loaded(Place::Arg(j, y), 8)) = (a, b)
             && let (Some(x), Some(y)) = (x.exact(), y.exact())
             && i != j
             && x == y
@@ -644,7 +645,7 @@ mod tests {
 
     /// What register `r` points to on entry.
     fn pointee(r: Reg) -> Val {
-        Val::Loaded(Place::Arg(r, Offset::at(0)))
+        Val::Loaded(Place::Arg(r, Offset::at(0)), 8)
     }
 
     #[test]
@@ -699,7 +700,7 @@ mod tests {
     }
 
     fn arg(r: Reg, off: i64) -> Val {
-        Val::Loaded(Place::Arg(r, Offset::at(off)))
+        Val::Loaded(Place::Arg(r, Offset::at(off)), 8)
     }
 
     #[test]

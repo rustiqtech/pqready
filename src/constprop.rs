@@ -130,8 +130,8 @@ pub enum Val {
     /// A number computed from a register's value on entry by arithmetic not followed here
     /// (shifts, multiplication and so on), as a loop bound is from a length.
     From(Reg),
-    /// The value read from this place.
-    Loaded(Place),
+    /// The value read from this place: 1, 2, 4 or 8 bytes.
+    Loaded(Place, u8),
 }
 
 impl Val {
@@ -227,7 +227,9 @@ fn merged_val(a: &Val, b: &Val, how: Merge) -> Val {
         (Val::Stack(x), Val::Stack(y)) => Val::Stack(x.merged(y, how)),
         (Val::Entry(r, x), Val::Entry(s, y)) if r == s => Val::Entry(*r, x.merged(y, how)),
         // Read from the same memory, as a load in a loop reads a little further each time.
-        (Val::Loaded(p), Val::Loaded(q)) => p.merged(*q, how).map_or(Val::Unknown, Val::Loaded),
+        (Val::Loaded(p, m), Val::Loaded(q, n)) if m == n => p
+            .merged(*q, how)
+            .map_or(Val::Unknown, |place| Val::Loaded(place, *m)),
         // A number computed from r on one path, r itself or another such number on the other.
         (Val::Entry(r, _) | Val::From(r), Val::Entry(s, _) | Val::From(s)) if r == s => {
             Val::From(*r)
@@ -541,15 +543,18 @@ fn transfer(i: &Instr, st: &State, code: &Code, call: Option<&Call>, writes: &Wr
         }
         // A load gives what is known to be in the slot, such as a spilled register, or else the
         // place it was read from.
-        opc if writable && model_alu && load_size(opc).is_some() => {
+        opc if writable
+            && model_alu
+            && let Some(size) = load_size(opc) =>
+        {
             let place = offset(&get(i.src), i64::from(i.off)).place();
             let known = place
                 .and_then(Place::frame_at)
-                .filter(|_| load_size(opc) == Some(8))
+                .filter(|_| size == 8)
                 .and_then(|k| slots.get(&k));
             o[d] = match (known, place) {
                 (Some(v), _) => v.clone(),
-                (None, Some(p)) => Val::Loaded(p),
+                (None, Some(p)) => Val::Loaded(p, size),
                 (None, None) => Val::Unknown,
             }
         }
@@ -946,7 +951,7 @@ fn resolve(v: &Val, ev: &EntryVals) -> Option<ConstSet> {
         Val::Entry(_, _) => None,
         // A stack address is not a constant: it depends on where the frame is. A number computed
         // from an argument is used only as a loop bound.
-        Val::Stack(_) | Val::From(_) | Val::Loaded(_) | Val::Unknown => None,
+        Val::Stack(_) | Val::From(_) | Val::Loaded(..) | Val::Unknown => None,
     }
 }
 
@@ -1912,7 +1917,7 @@ mod tests {
             *one(&stores[&1]),
             (
                 Val::Stack(Offset::at(-15)),
-                Val::Loaded(Place::Frame(Offset::at(-72))),
+                Val::Loaded(Place::Frame(Offset::at(-72)), 1),
                 1
             )
         );
@@ -1920,7 +1925,7 @@ mod tests {
             *one(&stores[&3]),
             (
                 Val::Stack(Offset::at(-14)),
-                Val::Loaded(Place::Arg(R3, Offset::at(4))),
+                Val::Loaded(Place::Arg(R3, Offset::at(4)), 1),
                 1
             )
         );
@@ -2004,7 +2009,7 @@ mod tests {
             instr(LDXDW, 2, 10, -8, 0),
             syscall(CURVE),
         ]);
-        assert_eq!(regs[R2], Val::Loaded(Place::Frame(Offset::at(-8))));
+        assert_eq!(regs[R2], Val::Loaded(Place::Frame(Offset::at(-8)), 8));
     }
 
     #[test]
@@ -2016,7 +2021,7 @@ mod tests {
             instr(LDXDW, 2, 10, -8, 0), // 3
             syscall(CURVE),             // 4
         ]);
-        assert_eq!(regs[R2], Val::Loaded(Place::Frame(Offset::at(-8))));
+        assert_eq!(regs[R2], Val::Loaded(Place::Frame(Offset::at(-8)), 8));
     }
 
     #[test]
@@ -2036,7 +2041,7 @@ mod tests {
         ];
         let (regs, _) = at_last_call(&prog);
         assert_eq!(regs[R1], consts(7));
-        assert_eq!(regs[R2], Val::Loaded(Place::Frame(Offset::at(-24))));
+        assert_eq!(regs[R2], Val::Loaded(Place::Frame(Offset::at(-24)), 8));
     }
 
     #[test]
@@ -2062,7 +2067,7 @@ mod tests {
         let site = &one(&raw.calls[&8]).regs;
         assert_eq!(
             [&site[R1], &site[R2]],
-            [&consts(7), &Val::Loaded(Place::Frame(Offset::at(-16)))]
+            [&consts(7), &Val::Loaded(Place::Frame(Offset::at(-16)), 8)]
         );
     }
 
@@ -2111,7 +2116,7 @@ mod tests {
     #[test]
     fn a_copy_over_a_slot_forgets_it() {
         let (r2, _) = spill_across(64, &memcpy_wrapper());
-        assert_eq!(r2, Val::Loaded(Place::Frame(Offset::at(-16))));
+        assert_eq!(r2, Val::Loaded(Place::Frame(Offset::at(-16)), 8));
     }
 
     #[test]
@@ -2121,7 +2126,7 @@ mod tests {
             0,
             &[instr(LDXDW, 1, 1, 0, 0), instr(0x7a, 1, 0, 0, 1), exit()],
         );
-        assert_eq!(r2, Val::Loaded(Place::Frame(Offset::at(-16))));
+        assert_eq!(r2, Val::Loaded(Place::Frame(Offset::at(-16)), 8));
         assert_eq!(r.summaries[&12], Writes::Unknown);
     }
 
@@ -2236,7 +2241,7 @@ mod tests {
         assert!(values.is_empty());
         assert_eq!(
             one(&r.snapshots[&0].calls[&5]).raw[R2],
-            Val::Loaded(Place::Frame(Offset::at(-32)))
+            Val::Loaded(Place::Frame(Offset::at(-32)), 8)
         );
     }
 
@@ -2276,7 +2281,7 @@ mod tests {
             ],
         );
         assert_eq!(r.summaries[&12], Writes::Unknown);
-        assert_eq!(r2, Val::Loaded(Place::Frame(Offset::at(-16))));
+        assert_eq!(r2, Val::Loaded(Place::Frame(Offset::at(-16)), 8));
     }
 
     #[test]
@@ -2719,7 +2724,7 @@ mod tests {
         assert_eq!(raw_before_last(&prog, R2), consts(7));
         assert_eq!(
             raw_before_last(&prog, R3),
-            Val::Loaded(Place::Frame(Offset::at(-8)))
+            Val::Loaded(Place::Frame(Offset::at(-8)), 8)
         );
     }
 
@@ -2771,7 +2776,7 @@ mod tests {
         assert_eq!(raw_before_last(&prog, R1), Val::Stack(Offset::ANY));
         assert_eq!(
             raw_before_last(&prog, R2),
-            Val::Loaded(Place::Frame(Offset::at(-8)))
+            Val::Loaded(Place::Frame(Offset::at(-8)), 8)
         );
     }
 

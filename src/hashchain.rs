@@ -113,7 +113,7 @@ fn copied_into(
         .filter_map(|s| s.place.as_ref())
         .any(|(to, value)| {
             to.within(slice, len)
-                && matches!(value, Val::Loaded(from) if from.within(out, HASH_LEN))
+                && matches!(value, Val::Loaded(from, _) if from.within(out, HASH_LEN))
         })
 }
 
@@ -337,7 +337,7 @@ mod tests {
             copy_at,
             store_to(
                 Place::Frame(Offset::at(-15)),
-                Loaded(Place::Frame(Offset::at(from))),
+                Loaded(Place::Frame(Offset::at(from)), 1),
                 1,
             ),
         );
@@ -374,7 +374,7 @@ mod tests {
             4,
             store_to(
                 Place::Arg(R2, Offset::at(40)),
-                Loaded(Place::Frame(Offset::at(-65))),
+                Loaded(Place::Frame(Offset::at(-65)), 8),
                 8,
             ),
         );
@@ -386,7 +386,7 @@ mod tests {
             4,
             store_to(
                 Place::Arg(R3, Offset::at(40)),
-                Loaded(Place::Frame(Offset::at(-65))),
+                Loaded(Place::Frame(Offset::at(-65)), 8),
                 8,
             ),
         );
