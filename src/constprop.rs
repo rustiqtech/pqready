@@ -742,18 +742,19 @@ pub fn analyze_function<'a>(
     // successors', blocks taken in reverse postorder. Merged by widening where a backward edge
     // enters, so that every cycle ends; joined elsewhere, whatever order the paths arrive in.
     let cfg = blocks::blocks(code, entry);
-    let mut state: Vec<Option<State>> = vec![None; cfg.instrs.len()];
+    let mut state: Vec<Option<State>> = vec![None; cfg.blocks.len()];
     state[0] = Some(init);
     let mut work = BTreeSet::from([0]);
     while let Some(b) = work.pop_first() {
         let start = state[b]
             .clone()
             .expect("a block in the work list has a state");
-        let out = cfg.instrs[b].iter().fold(start, |st, &idx| step(idx, &st));
-        for &n in &cfg.succs[b] {
+        let block = &cfg.blocks[b];
+        let out = block.instrs.iter().fold(start, |st, &idx| step(idx, &st));
+        for &n in &block.succs {
             match &mut state[n] {
                 Some(cur) => {
-                    let how = if cfg.entered_backward[n] {
+                    let how = if cfg.blocks[n].entered_backward {
                         Merge::Widen
                     } else {
                         Merge::Join
@@ -780,7 +781,8 @@ pub fn analyze_function<'a>(
     };
     // Each block once more from its entry state, recording the state before each instruction.
     let mut exits = Vec::new();
-    for (b, instrs) in cfg.instrs.iter().enumerate() {
+    for (b, block) in cfg.blocks.iter().enumerate() {
+        let instrs = &block.instrs;
         let mut st = state[b].clone().expect("every block is reached");
         for (n, &idx) in instrs.iter().enumerate() {
             record(code, calls, idx, &st, &mut info.raw);

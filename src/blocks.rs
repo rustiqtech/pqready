@@ -7,22 +7,29 @@ use crate::sbpf::{self, Code};
 use rustc_hash::FxHashMap;
 use std::collections::BTreeSet;
 
-/// One function's basic blocks, by position: the entry's first.
+/// One basic block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Block {
+    /// Its instructions, in execution order.
+    pub instrs: Vec<usize>,
+    /// Its successors, by position.
+    pub succs: Vec<usize>,
+    /// Whether a backward edge enters it: one from itself or a block after it. Every cycle has one,
+    /// the edge that closes it.
+    pub entered_backward: bool,
+}
+
+/// One function's basic blocks.
 pub struct Blocks {
-    /// Each block's instructions, in execution order.
-    pub instrs: Vec<Vec<usize>>,
-    /// Each block's successors, by position.
-    pub succs: Vec<Vec<usize>>,
-    /// Whether a backward edge enters each block: one from the block itself or a block after it.
-    /// Every cycle has one, the edge that closes it.
-    pub entered_backward: Vec<bool>,
+    /// The blocks by position, in reverse postorder: the entry's first.
+    pub blocks: Vec<Block>,
     /// The instructions reached from the entry.
     pub reached: BTreeSet<usize>,
 }
 
 /// The basic blocks of the function entered at `entry`. An instruction starts a block if it is the
-/// entry, if it has more or fewer than one predecessor, or if its one predecessor has more than
-/// one successor.
+/// entry, if it has more or fewer than one predecessor, or if its one predecessor has more than one
+/// successor.
 pub fn blocks(code: &Code, entry: usize) -> Blocks {
     let mut succs: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
     let mut preds: FxHashMap<usize, u32> = FxHashMap::default();
@@ -65,20 +72,25 @@ pub fn blocks(code: &Code, entry: usize) -> Blocks {
     let order = loops::reverse_postorder(entry, &by_leader);
     let position: FxHashMap<usize, usize> =
         order.iter().enumerate().map(|(p, &l)| (l, p)).collect();
-    let block_succs: Vec<Vec<usize>> = order
+    let mut blocks: Vec<Block> = order
         .iter()
-        .map(|l| by_leader[l].iter().map(|n| position[n]).collect())
+        .map(|l| Block {
+            instrs: runs.remove(l).unwrap(),
+            succs: by_leader[l].iter().map(|n| position[n]).collect(),
+            entered_backward: false,
+        })
         .collect();
-    let mut entered_backward = vec![false; order.len()];
-    for (b, s) in block_succs.iter().enumerate() {
-        for &n in s.iter().filter(|&&n| n <= b) {
-            entered_backward[n] = true;
-        }
+    // A backward edge goes to the block itself or one before it.
+    let backward: Vec<usize> = blocks
+        .iter()
+        .enumerate()
+        .flat_map(|(b, k)| k.succs.iter().copied().filter(move |&n| n <= b))
+        .collect();
+    for n in backward {
+        blocks[n].entered_backward = true;
     }
     Blocks {
-        succs: block_succs,
-        entered_backward,
-        instrs: order.iter().map(|l| runs.remove(l).unwrap()).collect(),
+        blocks,
         reached: succs.into_keys().collect(),
     }
 }
@@ -99,6 +111,16 @@ mod tests {
         Code::decode(&text, 0, 0)
     }
 
+    /// Each block's instructions, by position.
+    fn instrs(b: &Blocks) -> Vec<&[usize]> {
+        b.blocks.iter().map(|k| &k.instrs[..]).collect()
+    }
+
+    /// Whether a backward edge enters each block, by position.
+    fn entered_backward(b: &Blocks) -> Vec<bool> {
+        b.blocks.iter().map(|k| k.entered_backward).collect()
+    }
+
     const MOV: u8 = 0xb7;
     const JA: u8 = 0x05;
     const JEQ: u8 = 0x15;
@@ -114,34 +136,34 @@ mod tests {
         assert_eq!(b.reached, (0..5).collect());
         // The loop header 0..=1 first, then either branch; the back edge is the only edge to an
         // earlier block.
-        assert_eq!(b.instrs[0], [0, 1]);
-        let mut rest = b.instrs[1..].to_vec();
+        assert_eq!(instrs(&b)[0], [0, 1]);
+        let mut rest = instrs(&b)[1..].to_vec();
         rest.sort();
         assert_eq!(rest, [vec![2, 3], vec![4]]);
-        let at = |first: usize| b.instrs.iter().position(|i| i[0] == first).unwrap();
+        let at = |first: usize| b.blocks.iter().position(|k| k.instrs[0] == first).unwrap();
         assert_eq!(
-            b.succs[0].iter().copied().collect::<BTreeSet<_>>(),
+            b.blocks[0].succs.iter().copied().collect::<BTreeSet<_>>(),
             [at(2), at(4)].into()
         );
-        assert_eq!(b.succs[at(2)], [0]);
-        assert!(b.succs[at(4)].is_empty());
+        assert_eq!(b.blocks[at(2)].succs, [0]);
+        assert!(b.blocks[at(4)].succs.is_empty());
         // Only the loop header is entered by a backward edge.
-        assert_eq!(b.entered_backward, [true, false, false]);
+        assert_eq!(entered_backward(&b), [true, false, false]);
     }
 
     #[test]
     fn a_block_jumping_to_itself_is_entered_backward() {
         // 0 mov; 1 jeq -1 → 1; 2 exit.
         let b = blocks(&code(&[(MOV, 0), (JEQ, -1), (EXIT, 0)]), 0);
-        assert_eq!(b.instrs, [vec![0], vec![1], vec![2]]);
-        assert_eq!(b.entered_backward, [false, true, false]);
+        assert_eq!(instrs(&b), [vec![0], vec![1], vec![2]]);
+        assert_eq!(entered_backward(&b), [false, true, false]);
     }
 
     #[test]
     fn a_jump_to_an_instruction_with_one_predecessor_continues_the_block() {
         // 0 ja +1 → 2; 1 exit (not reached); 2 exit.
         let b = blocks(&code(&[(JA, 1), (EXIT, 0), (EXIT, 0)]), 0);
-        assert_eq!(b.instrs, [vec![0, 2]]);
+        assert_eq!(instrs(&b), [vec![0, 2]]);
         assert_eq!(b.reached, [0, 2].into());
     }
 
@@ -149,7 +171,8 @@ mod tests {
     fn a_jump_to_the_next_instruction_starts_a_block_there() {
         // 0 jeq +0 → 1, twice; 1 exit: one successor block, listed once.
         let b = blocks(&code(&[(JEQ, 0), (EXIT, 0)]), 0);
-        assert_eq!(b.instrs, [vec![0], vec![1]]);
-        assert_eq!(b.succs, [vec![1], vec![]]);
+        assert_eq!(instrs(&b), [vec![0], vec![1]]);
+        let succs: Vec<&[usize]> = b.blocks.iter().map(|k| &k.succs[..]).collect();
+        assert_eq!(succs, [&[1][..], &[]]);
     }
 }
