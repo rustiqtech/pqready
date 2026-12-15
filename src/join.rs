@@ -21,4 +21,12 @@ pub trait Join: Sized {
         self.merge_into(other, how);
         self
     }
+
+    /// Whether `self` holds all `other` does: joining it in changes nothing.
+    fn covers(&self, other: &Self) -> bool
+    where
+        Self: Clone,
+    {
+        !self.clone().merge_into(other, Merge::Join)
+    }
 }

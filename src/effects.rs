@@ -10,7 +10,7 @@
 //! memory holds the invoked program's ID.
 
 use crate::{
-    constprop::{ConstSet, FnSnapshots, Offset, Place, RawSnapshots, Val},
+    constprop::{AtCall, ConstSet, FnSnapshots, Offset, Place, RawSnapshots, Val},
     join::{Join, Merge},
     regions::{self, DataRegion},
     registers::{R1, R2, R3, Reg, Regs},
@@ -144,7 +144,7 @@ pub fn summaries(
         .iter()
         .map(|(&e, fs)| {
             let called: BTreeSet<usize> = fs
-                .raw_calls
+                .calls
                 .keys()
                 .filter_map(|site| match calls.get(site) {
                     Some(Call::Internal(t)) if entries.contains(t) => Some(*t),
@@ -202,17 +202,17 @@ pub fn at_call(calls: &Calls, summaries: &BTreeMap<usize, Effects>, site: usize)
     }
 }
 
-/// A function's effects: its body's, and its calls', in its own terms; `found` gives callees'.
+/// A function's effects: its body's, and its calls' on any path, in its own terms; `found` gives
+/// callees'.
 fn own_and_passed(fs: &FnSnapshots, calls: &Calls, found: &BTreeMap<usize, Effects>) -> Effects {
-    fs.body_effects
-        .iter()
-        .copied()
-        .chain(fs.raw_calls.iter().flat_map(|(&site, regs)| {
-            at_call(calls, found, site)
-                .into_iter()
-                .filter_map(move |e| e.through_call(regs))
-        }))
-        .collect()
+    let mut effects = fs.body_effects.clone();
+    for (&site, states) in &fs.calls {
+        let callee = at_call(calls, found, site);
+        for c in states {
+            effects.extend(callee.iter().filter_map(|e| e.through_call(&c.raw)));
+        }
+    }
+    effects
 }
 
 /// The most pointer loads allowed on the way to compared memory.
@@ -272,24 +272,15 @@ pub enum Start {
     Data(ConstSet),
 }
 
-/// Where argument memory `m` starts at call `site`, where the analysis knows its offset: the
-/// register's stack address or addresses (`regs`, resolved there). With one pointer load, the
-/// register is a stack address whose slot holds such an address.
-pub fn start_at(
-    fs: &FnSnapshots,
-    site: usize,
-    regs: &Regs<Option<ConstSet>>,
-    m: ArgMemory,
-) -> Option<Start> {
+/// Where argument memory `m` starts given what call `c` is given, where the analysis knows its
+/// offset: the register's stack address or addresses. With one pointer load, the register is a
+/// stack address whose slot holds such an address.
+pub fn start_at(c: &AtCall, m: ArgMemory) -> Option<Start> {
     let offset = m.offset.exact()?;
-    let stack = fs
-        .raw_calls
-        .get(&site)
-        .and_then(|args| args[m.reg].stack_at());
-    let base = match (m.derefs, stack) {
+    let base = match (m.derefs, c.raw[m.reg].stack_at()) {
         (0, Some(k)) => Start::Frame(k),
-        (0, None) => Start::Data(regs[m.reg].clone()?),
-        (1, Some(k)) => match fs.slot_at_call(site, Place::Frame(Offset::at(k)))? {
+        (0, None) => Start::Data(c.regs[m.reg].clone()?),
+        (1, Some(k)) => match c.slot(Place::Frame(Offset::at(k)))? {
             Val::Consts(s) => Start::Data(s),
             v => Start::Frame(v.stack_at()?),
         },
@@ -301,18 +292,12 @@ pub fn start_at(
     })
 }
 
-/// The 32-byte keys argument memory `m` can hold at call `site`, where the analysis knows where it
-/// starts (`start_at`) and its bytes: four known 8-byte stack slots, or 32 bytes of the program's
-/// data.
-pub fn keys_at(
-    fs: &FnSnapshots,
-    site: usize,
-    regs: &Regs<Option<ConstSet>>,
-    m: ArgMemory,
-    regions: &[DataRegion],
-) -> BTreeSet<[u8; 32]> {
-    match start_at(fs, site, regs, m) {
-        Some(Start::Frame(k)) => fs.key_on_stack(site, k).into_iter().collect(),
+/// The 32-byte keys argument memory `m` can hold given what call `c` is given, where the analysis
+/// knows where it starts (`start_at`) and its bytes: four known 8-byte stack slots, or 32 bytes of
+/// the program's data.
+pub fn keys_at(c: &AtCall, m: ArgMemory, regions: &[DataRegion]) -> BTreeSet<[u8; 32]> {
+    match start_at(c, m) {
+        Some(Start::Frame(k)) => c.key_on_stack(k).into_iter().collect(),
         Some(Start::Data(addresses)) => addresses
             .into_iter()
             .filter_map(|a| regions::entry_at(regions, u64::try_from(a).ok()?))
@@ -352,7 +337,7 @@ fn loop_compared_args(
             .jumps
             .iter()
             .filter(|(idx, _)| body.contains(idx))
-            .map(|(_, operands)| operands)
+            .flat_map(|(_, states)| states)
             .collect();
         let pairs: BTreeSet<(Reg, Reg)> = jumps
             .iter()
@@ -386,7 +371,7 @@ fn loop_compared_args(
 /// Argument pairs compared in unrolled 8-byte steps from offset 0.
 fn unrolled_compared_args(raw: &RawSnapshots) -> ComparedArgs {
     let mut offsets: BTreeMap<(Reg, Reg), BTreeSet<i64>> = BTreeMap::new();
-    for [a, b] in raw.jumps.values().chain(raw.xors.values()) {
+    for [a, b] in raw.jumps.values().chain(raw.xors.values()).flatten() {
         if let (Val::Loaded(Place::Arg(i, x)), Val::Loaded(Place::Arg(j, y))) = (a, b)
             && let (Some(x), Some(y)) = (x.exact(), y.exact())
             && i != j
@@ -447,7 +432,11 @@ mod tests {
         for (entry, sites) in fns {
             let mut f = FnSnapshots::default();
             for (site, callee, regs) in sites.iter().cloned() {
-                f.raw_calls.insert(site, regs);
+                let call = AtCall {
+                    raw: regs,
+                    ..AtCall::default()
+                };
+                f.calls.insert(site, [call].into());
                 calls.insert(site, callee);
             }
             snapshots.insert(*entry, f);
@@ -704,7 +693,7 @@ mod tests {
     fn raw_jumps(pairs: &[(Val, Val)]) -> RawSnapshots {
         let mut r = RawSnapshots::default();
         for (k, (a, b)) in pairs.iter().cloned().enumerate() {
-            r.jumps.insert(k, [a, b]);
+            r.jumps.insert(k, [[a, b]].into());
         }
         r
     }

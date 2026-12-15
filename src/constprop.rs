@@ -30,7 +30,8 @@ use crate::{
 use imbl::{OrdMap, ordmap::DiffItem};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use smallvec::SmallVec;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Larger constant sets collapse to unknown.
 pub const MAX_SET: usize = 16;
@@ -272,6 +273,45 @@ impl Join for State {
         changed |= merge_slots(&mut self.slots, &new.slots, how);
         changed |= merge_slots(&mut self.args, &new.args, how);
         changed
+    }
+}
+
+/// How many states a block keeps on entry, each from a different set of paths, before joining
+/// them. With 1, one state is joined from every path.
+const MAX_STATES: usize = 4;
+
+/// The states on entry to a block, each from a different set of paths; none covers another. Where
+/// a backward edge enters, one: widening it ends the cycle.
+#[derive(Clone, Debug, Default)]
+struct States(SmallVec<[State; 1]>);
+
+impl States {
+    /// Add `new`, the state on one more path, merged as `how` says; whether the states changed.
+    /// Widened into the one state there; otherwise kept apart unless a state already covers it,
+    /// dropping those it covers. Past `MAX_STATES`, joined into the state it differs from in the
+    /// fewest registers.
+    fn add(&mut self, new: &State, how: Merge) -> bool {
+        if self.0.is_empty() {
+            self.0.push(new.clone());
+            return true;
+        }
+        if how == Merge::Widen || MAX_STATES == 1 {
+            return self.0[0].merge_into(new, how);
+        }
+        if self.0.iter().any(|s| s.covers(new)) {
+            return false;
+        }
+        self.0.retain(|s| !new.covers(s));
+        if self.0.len() < MAX_STATES {
+            self.0.push(new.clone());
+        } else {
+            let differing = |s: &State| Reg::all().filter(|&r| s.regs[r] != new.regs[r]).count();
+            let nearest = self.0.iter_mut().min_by_key(|s| differing(s));
+            nearest
+                .expect("past MAX_STATES")
+                .merge_into(new, Merge::Join);
+        }
+        true
     }
 }
 
@@ -523,11 +563,8 @@ pub struct FnInfo {
     pub reached: BTreeSet<usize>,
     /// Natural loops: header and body.
     pub loops: BTreeMap<usize, BTreeSet<usize>>,
-    /// (call instruction, callee entry, registers at the call)
+    /// (call instruction, callee entry, registers at the call), once per state reaching the call
     pub call_args: Vec<(usize, usize, Regs<Val>)>,
-    /// (syscall instruction, r1 at the call)
-    // FIXME: now duplicates calls[..][0] for syscalls and needs code cleanup
-    pub syscall_r1: HashMap<usize, Val>,
     /// Register values just before selected instructions, still in terms of this function's
     /// parameters (resolved across callers in `analyze_range`).
     pub raw: RawSnapshots,
@@ -535,24 +572,50 @@ pub struct FnInfo {
     pub exit_values: Values,
 }
 
-/// Values recorded within one function, before resolving parameters.
+/// What an instruction shows on each set of paths reaching it, one per state there (see
+/// `MAX_STATES`), equal ones once. Inline for the usual single state.
+pub type PerState<T> = SmallVec<[T; 1]>;
+
+/// What an instruction shows where one state reaches it, for tests.
+#[cfg(test)]
+pub fn one<T: std::fmt::Debug>(states: &PerState<T>) -> &T {
+    assert_eq!(states.len(), 1, "one state expected: {states:?}");
+    &states[0]
+}
+
+/// Add `x` to `seen` unless it is there already.
+fn push_new<T: PartialEq>(seen: &mut PerState<T>, x: T) {
+    if !seen.contains(&x) {
+        seen.push(x);
+    }
+}
+
+/// What a call is given on one set of paths, before resolving parameters.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RawCall {
+    /// The registers.
+    pub regs: Regs<Val>,
+    /// The known 8-byte stack slots from each stack address passed (see `record`): frame offset
+    /// and value.
+    pub slots: BTreeMap<i64, Val>,
+}
+
+/// Values recorded within one function, before resolving parameters: per instruction, one per
+/// state reaching it (see `PerState`).
 #[derive(Debug, Default)]
 pub struct RawSnapshots {
-    /// Every call: registers it is given.
-    pub calls: BTreeMap<usize, Regs<Val>>,
+    /// Every call: what it is given.
+    pub calls: BTreeMap<usize, PerState<RawCall>>,
     /// Every conditional jump: its two operands (dst; src register or immediate).
-    pub jumps: BTreeMap<usize, [Val; 2]>,
+    pub jumps: BTreeMap<usize, PerState<[Val; 2]>>,
     /// 64-bit xor (register or immediate): its two operands.
-    pub xors: BTreeMap<usize, [Val; 2]>,
+    pub xors: BTreeMap<usize, PerState<[Val; 2]>>,
     /// Every store: address (base + offset), stored value, size in bytes.
-    pub stores: BTreeMap<usize, (Val, Val, u8)>,
+    pub stores: BTreeMap<usize, PerState<(Val, Val, u8)>>,
     /// Value of every `lddw`: relocations already applied by the caller.
     pub lddws: BTreeMap<usize, i64>,
     /// Address of every load from memory: base + offset.
-    pub mem_loads: BTreeMap<usize, Val>,
-    /// At each call whose r1 is a stack address: the known 8-byte slots from there up, within
-    /// `CALL_MEMORY` bytes (frame offset and value).
-    pub call_slots: BTreeMap<usize, BTreeMap<i64, Val>>,
+    pub mem_loads: BTreeMap<usize, PerState<Val>>,
 }
 
 /// How much of the stack above a call's r1 is recorded: enough for 32 slices of a hash call.
@@ -560,28 +623,52 @@ const CALL_MEMORY: i64 = 32 * 16;
 /// How much of the stack above any other register is recorded: one 32-byte key.
 const KEY_MEMORY: i64 = 32;
 
-/// Values recorded within one reachable function, parameters resolved: a set
-/// of constants, or None where some path gives a non-constant value.
+/// What a call is given on one set of paths, in a reachable function.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AtCall {
+    /// The registers before parameters are resolved, so that `Val::Entry(r)` ("this function's
+    /// own r on entry") stays visible. Argument-forwarding wrappers are recognised from these.
+    pub raw: Regs<Val>,
+    /// The registers, parameters resolved: a set of constants, or None.
+    pub regs: Regs<Option<ConstSet>>,
+    /// The known 8-byte stack slots from each stack address passed: frame offset and value.
+    pub slots: BTreeMap<i64, Val>,
+}
+
+impl AtCall {
+    /// What the 8-byte stack slot at `place` holds, if known.
+    pub fn slot(&self, place: Place) -> Option<Val> {
+        self.slots.get(&place.frame_at()?).cloned()
+    }
+
+    /// The 32-byte key in the stack slots from frame offset `k`: four 8-byte slots, each holding
+    /// one known constant.
+    pub fn key_on_stack(&self, k: i64) -> Option<[u8; 32]> {
+        let mut key = [0u8; 32];
+        for (i, word) in key.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            let slot = self.slot(Place::Frame(Offset::at(k + 8 * i as i64)))?;
+            word.copy_from_slice(&slot.single()?.to_le_bytes());
+        }
+        Some(key)
+    }
+}
+
+/// Values recorded within one reachable function, parameters resolved: per instruction, one per
+/// state reaching it (see `PerState`); a set of constants, or None where that state gives a
+/// non-constant value.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct FnSnapshots {
-    pub calls: BTreeMap<usize, Regs<Option<ConstSet>>>,
-    pub jumps: BTreeMap<usize, [Option<ConstSet>; 2]>,
-    pub xors: BTreeMap<usize, [Option<ConstSet>; 2]>,
-    pub stores: BTreeMap<usize, Store>,
+    /// Every call: what it is given.
+    pub calls: BTreeMap<usize, PerState<AtCall>>,
+    pub jumps: BTreeMap<usize, PerState<[Option<ConstSet>; 2]>>,
+    pub xors: BTreeMap<usize, PerState<[Option<ConstSet>; 2]>>,
+    pub stores: BTreeMap<usize, PerState<Store>>,
     /// Value of every `lddw` in the function.
     pub lddws: BTreeMap<usize, i64>,
     /// Address of every load from memory: base + offset.
-    pub mem_loads: BTreeMap<usize, Option<ConstSet>>,
-    /// Registers at every call before parameters are resolved, so that `Val::Entry(r)` ("this
-    /// function's own r on entry") stays visible.  Argument-forwarding wrappers are recognised
-    /// from these.
-    pub raw_calls: BTreeMap<usize, Regs<Val>>,
-    /// Stores to places this function can name: place, stored value, size in bytes.
-    pub place_stores: BTreeMap<usize, (Place, Val, u8)>,
+    pub mem_loads: BTreeMap<usize, PerState<Option<ConstSet>>>,
     /// Natural loops: header and body.
     pub loops: BTreeMap<usize, BTreeSet<usize>>,
-    /// At each call whose r1 is a stack address: the known 8-byte slots from there up.
-    pub call_slots: BTreeMap<usize, BTreeMap<i64, Val>>,
     /// The effects this function's own body shows (see `effects::body_effects`): for now, the
     /// argument pairs it compares. Those of the calls it makes are added by `effects::summaries`.
     pub body_effects: Effects,
@@ -595,22 +682,6 @@ impl FnSnapshots {
             .filter(|body| body.contains(&idx))
             .count()
     }
-
-    /// What the 8-byte stack slot at `place` holds just before call `site`, if known there.
-    pub fn slot_at_call(&self, site: usize, place: Place) -> Option<Val> {
-        self.call_slots.get(&site)?.get(&place.frame_at()?).cloned()
-    }
-
-    /// The 32-byte key in the stack slots from frame offset `k` just before call `site`: four
-    /// 8-byte slots, each holding one known constant.
-    pub fn key_on_stack(&self, site: usize, k: i64) -> Option<[u8; 32]> {
-        let mut key = [0u8; 32];
-        for (i, word) in key.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-            let slot = self.slot_at_call(site, Place::Frame(Offset::at(k + 8 * i as i64)))?;
-            word.copy_from_slice(&slot.single()?.to_le_bytes());
-        }
-        Some(key)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -618,6 +689,7 @@ pub struct Store {
     pub addr: Option<ConstSet>,
     pub value: Option<ConstSet>,
     pub size: u8,
+    pub place: Option<(Place, Val)>,
 }
 
 const OP_XOR64_IMM: u8 = 0xa7;
@@ -682,20 +754,27 @@ fn record(code: &Code, calls: &Calls, idx: usize, st: &State, raw: &mut RawSnaps
                     .map(|(&k, v)| (k, v.clone())),
             );
         }
-        if !known.is_empty() {
-            raw.call_slots.insert(idx, known);
-        }
-        raw.calls.insert(idx, args);
+        let call = RawCall {
+            regs: args,
+            slots: known,
+        };
+        push_new(raw.calls.entry(idx).or_default(), call);
     } else if i.opc == sbpf::OP_LDDW && i.len == 2 {
         raw.lddws.insert(idx, i.imm64);
     } else if sbpf::is_cond_jump(i.opc) {
-        raw.jumps.insert(idx, [reg(i.dst), src_operand()]);
+        push_new(
+            raw.jumps.entry(idx).or_default(),
+            [reg(i.dst), src_operand()],
+        );
     } else if code.is_cond_jump(i.opc) {
         // 32-bit compares: not recorded, as the rules compare 64-bit values.
     } else if !code.model_alu {
         // Store and xor encodings differ in V2; record nothing rather than guess.
     } else if matches!(i.opc, OP_XOR64_IMM | OP_XOR64_REG) {
-        raw.xors.insert(idx, [reg(i.dst), src_operand()]);
+        push_new(
+            raw.xors.entry(idx).or_default(),
+            [reg(i.dst), src_operand()],
+        );
     } else if let Some(size) = store_size(i.opc) {
         let addr = offset(&reg(i.dst), i64::from(i.off));
         let value = if sbpf::stores_register(i.opc) {
@@ -703,10 +782,10 @@ fn record(code: &Code, calls: &Calls, idx: usize, st: &State, raw: &mut RawSnaps
         } else {
             consts(i64::from(i.imm))
         };
-        raw.stores.insert(idx, (addr, value, size));
+        push_new(raw.stores.entry(idx).or_default(), (addr, value, size));
     } else if load_size(i.opc).is_some() {
-        raw.mem_loads
-            .insert(idx, offset(&reg(i.src), i64::from(i.off)));
+        let address = offset(&reg(i.src), i64::from(i.off));
+        push_new(raw.mem_loads.entry(idx).or_default(), address);
     }
 }
 
@@ -738,33 +817,25 @@ pub fn analyze_function<'a>(
             writes::writes_at(call, internal),
         )
     };
-    // The state on entry to each block, to a fixpoint: a block's state on exit merged into its
-    // successors', blocks taken in reverse postorder. Merged by widening where a backward edge
-    // enters, so that every cycle ends; joined elsewhere, whatever order the paths arrive in.
+    // The states on entry to each block, to a fixpoint: each of a block's states on exit added to
+    // its successors' (see `States::add`), blocks taken in reverse postorder. Merged by widening
+    // where a backward edge enters, so that every cycle ends; joined elsewhere, whatever order the
+    // paths arrive in.
     let cfg = blocks::blocks(code, entry);
-    let mut state: Vec<Option<State>> = vec![None; cfg.blocks.len()];
-    state[0] = Some(init);
+    let mut state: Vec<States> = vec![States::default(); cfg.blocks.len()];
+    state[0].add(&init, Merge::Join);
     let mut work = BTreeSet::from([0]);
     while let Some(b) = work.pop_first() {
-        let start = state[b]
-            .clone()
-            .expect("a block in the work list has a state");
         let block = &cfg.blocks[b];
-        let out = block.instrs.iter().fold(start, |st, &idx| step(idx, &st));
-        for &n in &block.succs {
-            match &mut state[n] {
-                Some(cur) => {
-                    let how = if cfg.blocks[n].entered_backward {
-                        Merge::Widen
-                    } else {
-                        Merge::Join
-                    };
-                    if cur.merge_into(&out, how) {
-                        work.insert(n);
-                    }
-                }
-                none => {
-                    *none = Some(out.clone());
+        for start in state[b].0.clone() {
+            let out = block.instrs.iter().fold(start, |st, &idx| step(idx, &st));
+            for &n in &block.succs {
+                let how = if cfg.blocks[n].entered_backward {
+                    Merge::Widen
+                } else {
+                    Merge::Join
+                };
+                if state[n].add(&out, how) {
                     work.insert(n);
                 }
             }
@@ -775,33 +846,30 @@ pub fn analyze_function<'a>(
         reached: BTreeSet::new(),
         loops: BTreeMap::new(),
         call_args: Vec::new(),
-        syscall_r1: HashMap::new(),
         raw: Default::default(),
         exit_values: Values::new(),
     };
-    // Each block once more from its entry state, recording the state before each instruction.
+    // Each block once more from each of its entry states, recording the state before each
+    // instruction.
     let mut exits = Vec::new();
     for (b, block) in cfg.blocks.iter().enumerate() {
         let instrs = &block.instrs;
-        let mut st = state[b].clone().expect("every block is reached");
-        for (n, &idx) in instrs.iter().enumerate() {
-            record(code, calls, idx, &st, &mut info.raw);
-            match calls.get(&idx) {
-                Some(Call::Syscall { .. }) => {
-                    info.syscall_r1.insert(idx, st.regs[R1].clone());
+        for mut st in state[b].0.iter().cloned() {
+            for (n, &idx) in instrs.iter().enumerate() {
+                record(code, calls, idx, &st, &mut info.raw);
+                if let Some(Call::Internal(t)) = calls.get(&idx) {
+                    info.call_args.push((idx, *t, st.regs.clone()));
                 }
-                Some(Call::Internal(t)) => info.call_args.push((idx, *t, st.regs.clone())),
-                _ => {}
-            }
-            if matches!(code.instrs[idx].opc, sbpf::OP_EXIT | sbpf::OP_RETURN) {
-                exits.push(constant_args(&st));
-            }
-            if n + 1 < instrs.len() {
-                st = step(idx, &st);
+                if matches!(code.instrs[idx].opc, sbpf::OP_EXIT | sbpf::OP_RETURN) {
+                    exits.push(constant_args(&st));
+                }
+                if n + 1 < instrs.len() {
+                    st = step(idx, &st);
+                }
             }
         }
     }
-    // Kept only where every exit has the same constant.
+    // Kept only where every exit, on every set of paths, has the same constant.
     let mut exits = exits.into_iter();
     if let Some(first) = exits.next() {
         info.exit_values = exits.fold(first, |kept, here| {
@@ -846,6 +914,24 @@ pub struct RangeResult {
     /// What each function writes through its arguments (keyed by its entry instruction).
     #[cfg(test)]
     pub summaries: Summaries,
+}
+
+/// `f` of what each state shows at each instruction, equal results once; an instruction where `f`
+/// gives None for every state is left out.
+fn each_state<T, U: PartialEq>(
+    recorded: &BTreeMap<usize, PerState<T>>,
+    f: impl Fn(&T) -> Option<U>,
+) -> BTreeMap<usize, PerState<U>> {
+    recorded
+        .iter()
+        .filter_map(|(&k, states)| {
+            let mut out = PerState::new();
+            for u in states.iter().filter_map(&f) {
+                push_new(&mut out, u);
+            }
+            (!out.is_empty()).then_some((k, out))
+        })
+        .collect()
 }
 
 /// Unknown entry values are None; Some(set) is the union so far.
@@ -944,48 +1030,28 @@ pub fn analyze_range(code: &Code, calls: &Calls, roots: &BTreeSet<usize>) -> Ran
     let res = |v: &Val, e: &EntryVals| resolve(v, e).filter(|s| !s.is_empty());
     for f in &reachable_fns {
         let (raw, e) = (&fns[f].raw, &ev[f]);
+        let operands = |[a, b]: &[Val; 2]| Some([res(a, e), res(b, e)]);
         let snap = FnSnapshots {
-            calls: raw
-                .calls
-                .iter()
-                .map(|(&k, regs)| (k, regs.map(|v| res(v, e))))
-                .collect(),
-            jumps: raw
-                .jumps
-                .iter()
-                .map(|(&k, [a, b])| (k, [res(a, e), res(b, e)]))
-                .collect(),
-            xors: raw
-                .xors
-                .iter()
-                .map(|(&k, [a, b])| (k, [res(a, e), res(b, e)]))
-                .collect(),
-            stores: raw
-                .stores
-                .iter()
-                .map(|(&k, (a, v, size))| {
-                    (
-                        k,
-                        Store {
-                            addr: res(a, e),
-                            value: res(v, e),
-                            size: *size,
-                        },
-                    )
+            calls: each_state(&raw.calls, |c| {
+                Some(AtCall {
+                    raw: c.regs.clone(),
+                    regs: c.regs.map(|v| res(v, e)),
+                    slots: c.slots.clone(),
                 })
-                .collect(),
+            }),
+            jumps: each_state(&raw.jumps, operands),
+            xors: each_state(&raw.xors, operands),
+            stores: each_state(&raw.stores, |(a, v, size)| {
+                Some(Store {
+                    addr: res(a, e),
+                    value: res(v, e),
+                    size: *size,
+                    place: a.place().map(|p| (p, v.clone())),
+                })
+            }),
             lddws: raw.lddws.clone(),
-            mem_loads: raw.mem_loads.iter().map(|(&k, a)| (k, res(a, e))).collect(),
-            raw_calls: raw.calls.clone(),
-            place_stores: raw
-                .stores
-                .iter()
-                .filter_map(|(&k, (addr, value, size))| {
-                    addr.place().map(|p| (k, (p, value.clone(), *size)))
-                })
-                .collect(),
+            mem_loads: each_state(&raw.mem_loads, |a| Some(res(a, e))),
             loops: fns[f].loops.clone(),
-            call_slots: raw.call_slots.clone(),
             body_effects: effects::body_effects(raw, &fns[f].loops),
         };
         out.snapshots.insert(*f, snap);
@@ -996,10 +1062,12 @@ pub fn analyze_range(code: &Code, calls: &Calls, roots: &BTreeSet<usize>) -> Ran
                 let mut selectors: Option<ConstSet> = Some(ConstSet::new());
                 let (mut attributed, mut reachable) = (false, false);
                 for (f, info) in &fns {
-                    if let Some(v) = info.syscall_r1.get(&idx) {
+                    if let Some(states) = info.raw.calls.get(&idx) {
                         attributed = true;
                         reachable |= reachable_fns.contains(f);
-                        selectors = merge(&selectors, &resolve(v, &ev[f]));
+                        for c in states {
+                            selectors = merge(&selectors, &resolve(&c.regs[R1], &ev[f]));
+                        }
                     }
                 }
                 // Unattributed code, or a parameter with no constant from any
@@ -1488,7 +1556,7 @@ mod tests {
         code.jmp32 = jmp32;
         let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
         let info = analyze_function(&code, &calls, 0, &|_| None);
-        info.raw.calls.get(&3).map(|regs| regs[R1].clone())
+        info.raw.calls.get(&3).map(|c| one(c).regs[R1].clone())
     }
 
     #[test]
@@ -1530,7 +1598,7 @@ mod tests {
         let calls = &r.snapshots[&0].calls;
         // r1 is a parameter of the exported root, so unknown.
         assert_eq!(
-            calls[&at_slot(&code, 3)],
+            one(&calls[&at_slot(&code, 3)]).regs,
             regs![R2 => set(&[X]), R3 => set(&[32])]
         );
     }
@@ -1550,7 +1618,7 @@ mod tests {
         ];
         let (code, r) = snaps(&prog, &[0], true);
         let w = &r.snapshots[&at_slot(&code, 4)];
-        assert_eq!(w.calls[&at_slot(&code, 5)][R1], set(&[X]));
+        assert_eq!(one(&w.calls[&at_slot(&code, 5)]).regs[R1], set(&[X]));
     }
 
     #[test]
@@ -1566,8 +1634,8 @@ mod tests {
         ];
         let (code, r) = snaps(&prog, &[0], true);
         let jumps = &r.snapshots[&0].jumps;
-        assert_eq!(jumps[&at_slot(&code, 0)], [None, set(&[7])]);
-        assert_eq!(jumps[&at_slot(&code, 3)], [None, set(&[X])]);
+        assert_eq!(*one(&jumps[&at_slot(&code, 0)]), [None, set(&[7])]);
+        assert_eq!(*one(&jumps[&at_slot(&code, 3)]), [None, set(&[X])]);
     }
 
     #[test]
@@ -1576,7 +1644,10 @@ mod tests {
         // 0-1: lddw r2, X; 2: r1 ^= r2; 3: exit
         let prog = [a, b, instr(OP_XOR64_REG, 1, 2, 0, 0), exit()];
         let (code, r) = snaps(&prog, &[0], true);
-        assert_eq!(r.snapshots[&0].xors[&at_slot(&code, 2)], [None, set(&[X])]);
+        assert_eq!(
+            *one(&r.snapshots[&0].xors[&at_slot(&code, 2)]),
+            [None, set(&[X])]
+        );
     }
 
     #[test]
@@ -1594,19 +1665,21 @@ mod tests {
         let (code, r) = snaps(&prog, &[0], true);
         let stores = &r.snapshots[&0].stores;
         assert_eq!(
-            stores[&at_slot(&code, 3)],
+            *one(&stores[&at_slot(&code, 3)]),
             Store {
                 addr: set(&[X + 8]),
                 value: set(&[5]),
-                size: 8
+                size: 8,
+                place: None,
             }
         );
         assert_eq!(
-            stores[&at_slot(&code, 4)],
+            *one(&stores[&at_slot(&code, 4)]),
             Store {
                 addr: set(&[X]),
                 value: set(&[9]),
-                size: 4
+                size: 4,
+                place: None,
             }
         );
     }
@@ -1653,7 +1726,7 @@ mod tests {
         let (code, r) = snaps(&prog, &[0], true);
         let s = &r.snapshots[&0];
         assert_eq!(s.lddws, BTreeMap::from([(at_slot(&code, 0), X)]));
-        assert_eq!(s.mem_loads[&at_slot(&code, 3)], set(&[X + 0x28]));
+        assert_eq!(*one(&s.mem_loads[&at_slot(&code, 3)]), set(&[X + 0x28]));
     }
 
     #[test]
@@ -1677,14 +1750,14 @@ mod tests {
         let (code, r) = snaps(&prog, &[0], true);
         let w = &r.snapshots[&at_slot(&code, 5)];
         assert_eq!(
-            w.raw_calls[&at_slot(&code, 8)],
+            one(&w.calls[&at_slot(&code, 8)]).raw,
             on_entry().with(R8, Val::Entry(R2, Offset::at(0)))
         );
         // Resolved through the caller, r2 and r3 are the constants it passed.
-        let site = &w.calls[&at_slot(&code, 8)];
+        let site = &one(&w.calls[&at_slot(&code, 8)]).regs;
         assert_eq!([&site[R2], &site[R3]], [&set(&[X]), &set(&[32])]);
         // The caller's own call to W carries the values the rules read.
-        let site = &r.snapshots[&0].calls[&at_slot(&code, 3)];
+        let site = &one(&r.snapshots[&0].calls[&at_slot(&code, 3)]).regs;
         assert_eq!([&site[R2], &site[R3]], [&set(&[X]), &set(&[32])]);
     }
 
@@ -1701,7 +1774,7 @@ mod tests {
         let (code, r) = snaps(&prog, &[0], true);
         let w = &r.snapshots[&at_slot(&code, 2)];
         assert_eq!(
-            w.raw_calls[&at_slot(&code, 3)],
+            one(&w.calls[&at_slot(&code, 3)]).raw,
             on_entry().with(R2, Val::Entry(R2, Offset::at(8)))
         );
     }
@@ -1715,15 +1788,27 @@ mod tests {
         regs
     }
 
-    /// The raw value of `reg` at the call that ends `prog`, analysed as one function.
-    fn raw_before_last(prog: &[[u8; 8]], reg: Reg) -> Val {
+    /// The raw values of `reg` at the call that ends `prog`, analysed as one function: one per
+    /// state reaching the call.
+    fn raw_states_before_last(prog: &[[u8; 8]], reg: Reg) -> Vec<Val> {
         let text: Vec<u8> = prog.concat();
         let mut code = Code::decode(&text, 0, 0);
         code.model_alu = true;
         let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
         let info = analyze_function(&code, &calls, 0, &|_| None);
         let last = code.instrs.len() - 1;
-        info.raw.calls[&last][reg].clone()
+        info.raw.calls[&last]
+            .iter()
+            .map(|c| c.regs[reg].clone())
+            .collect()
+    }
+
+    /// The raw value of `reg` at the call that ends `prog`, where one state reaches it.
+    fn raw_before_last(prog: &[[u8; 8]], reg: Reg) -> Val {
+        match &raw_states_before_last(prog, reg)[..] {
+            [v] => v.clone(),
+            vs => panic!("one state expected: {vs:?}"),
+        }
     }
 
     #[test]
@@ -1762,21 +1847,20 @@ mod tests {
         code.model_alu = false;
         let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
         let info = analyze_function(&code, &calls, 0, &|_| None);
-        assert_eq!(info.raw.calls[&2][R1], Val::Unknown);
+        assert_eq!(one(&info.raw.calls[&2]).regs[R1], Val::Unknown);
     }
 
     #[test]
-    fn different_stack_addresses_join_to_their_bounds() {
+    fn different_stack_addresses_stay_apart_on_their_paths() {
         let prog = [
             instr(sbpf::OP_MOV64_REG, 1, 10, 0, 0), // 0
             instr(0x15, 2, 0, 1, 0),                // 1: if r2 == 0 goto 3
             instr(sbpf::OP_ADD64_IMM, 1, 0, 0, -8), // 2
             syscall(CURVE),                         // 3
         ];
-        assert_eq!(
-            raw_before_last(&prog, R1),
-            Val::Stack(range(Some(-8), Some(0)))
-        );
+        let mut r1 = raw_states_before_last(&prog, R1);
+        r1.sort_by_key(|v| v.stack_at());
+        assert_eq!(r1, [Val::Stack(Offset::at(-8)), Val::Stack(Offset::ZERO)]);
     }
 
     #[test]
@@ -1793,7 +1877,7 @@ mod tests {
         let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
         let info = analyze_function(&code, &calls, 0, &|_| None);
         assert_eq!(
-            info.raw.stores[&2],
+            *one(&info.raw.stores[&2]),
             (Val::Stack(Offset::at(-48)), Val::Stack(Offset::at(-32)), 8)
         );
     }
@@ -1825,7 +1909,7 @@ mod tests {
         let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
         let stores = analyze_function(&code, &calls, 0, &|_| None).raw.stores;
         assert_eq!(
-            stores[&1],
+            *one(&stores[&1]),
             (
                 Val::Stack(Offset::at(-15)),
                 Val::Loaded(Place::Frame(Offset::at(-72))),
@@ -1833,14 +1917,17 @@ mod tests {
             )
         );
         assert_eq!(
-            stores[&3],
+            *one(&stores[&3]),
             (
                 Val::Stack(Offset::at(-14)),
                 Val::Loaded(Place::Arg(R3, Offset::at(4))),
                 1
             )
         );
-        assert_eq!(stores[&6], (Val::Stack(Offset::at(-13)), Val::Unknown, 1));
+        assert_eq!(
+            *one(&stores[&6]),
+            (Val::Stack(Offset::at(-13)), Val::Unknown, 1)
+        );
     }
 
     #[test]
@@ -1857,7 +1944,7 @@ mod tests {
         code.model_alu = true;
         let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
         let stores = analyze_function(&code, &calls, 0, &|_| None).raw.stores;
-        let values: Vec<Val> = (1..=4).map(|i| stores[&i].1.clone()).collect();
+        let values: Vec<Val> = (1..=4).map(|i| one(&stores[&i]).1.clone()).collect();
         assert_eq!(values, [consts(7), consts(7), consts(5), consts(6)]);
     }
 
@@ -1868,8 +1955,8 @@ mod tests {
         let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
         let raw = analyze_function(&code, &calls, 0, &|_| None).raw;
         let last = code.instrs.len() - 1;
-        let slots = raw.call_slots.get(&last).cloned().unwrap_or_default();
-        (raw.calls[&last].clone(), slots)
+        let call = one(&raw.calls[&last]).clone();
+        (call.regs, call.slots)
     }
 
     const STXDW: u8 = 0x7b;
@@ -1972,7 +2059,7 @@ mod tests {
         code.model_alu = true;
         let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
         let raw = analyze_function(&code, &calls, 0, &|_| None).raw;
-        let site = &raw.calls[&8];
+        let site = &one(&raw.calls[&8]).regs;
         assert_eq!(
             [&site[R1], &site[R2]],
             [&consts(7), &Val::Loaded(Place::Frame(Offset::at(-16)))]
@@ -1998,7 +2085,7 @@ mod tests {
         ];
         prog.extend_from_slice(callee);
         let (_, r) = snaps(&prog, &[0], true);
-        (r.snapshots[&0].raw_calls[&10][R2].clone(), r)
+        (one(&r.snapshots[&0].calls[&10]).raw[R2].clone(), r)
     }
 
     fn memcpy_wrapper() -> [[u8; 8]; 2] {
@@ -2134,7 +2221,7 @@ mod tests {
             panic!("the getter's writes are known");
         };
         assert_eq!(*values, left);
-        assert_eq!(r.snapshots[&0].raw_calls[&5][R2], consts(KEY_FIRST));
+        assert_eq!(one(&r.snapshots[&0].calls[&5]).raw[R2], consts(KEY_FIRST));
     }
 
     #[test]
@@ -2148,7 +2235,7 @@ mod tests {
         assert_eq!(writes.len(), 1);
         assert!(values.is_empty());
         assert_eq!(
-            r.snapshots[&0].raw_calls[&5][R2],
+            one(&r.snapshots[&0].calls[&5]).raw[R2],
             Val::Loaded(Place::Frame(Offset::at(-32)))
         );
     }
@@ -2162,7 +2249,7 @@ mod tests {
             panic!("the wrapper's writes are known");
         };
         assert_eq!(*values, [((R1, 0), 5)].into());
-        assert_eq!(r.snapshots[&0].raw_calls[&5][R2], consts(5));
+        assert_eq!(one(&r.snapshots[&0].calls[&5]).raw[R2], consts(5));
     }
 
     #[test]
@@ -2249,13 +2336,36 @@ mod tests {
         assert_eq!(cur.slots.len(), 2);
     }
 
+    /// `paths` paths from one function's entry, each setting r1 to r10 minus one of `minus` before
+    /// they meet at a call: r1 at the call, one per state.
+    fn r1_where_paths_meet(minus: &[i32]) -> Vec<Val> {
+        // Each path: if r2 == k goto its block; then the blocks, each r1 = r10 - n and a jump to
+        // the call (the last falls through).
+        let n = minus.len();
+        let block = |i: usize| n + 3 * i;
+        let call = block(n) - 1;
+        let mut prog: Vec<[u8; 8]> = (0..n)
+            .map(|i| instr(0x15, 2, 0, (block(i) - i - 1) as i16, i as i32))
+            .collect();
+        for (i, &k) in minus.iter().enumerate() {
+            prog.push(instr(sbpf::OP_MOV64_REG, 1, 10, 0, 0));
+            prog.push(instr(sbpf::OP_ADD64_IMM, 1, 0, 0, -k));
+            if i + 1 < n {
+                prog.push(instr(sbpf::OP_JA, 0, 0, (call - block(i) - 3) as i16, 0));
+            }
+        }
+        prog.extend([syscall(MEMCMP), exit()]);
+        let (_, r) = snaps(&prog, &[0], true);
+        r.snapshots[&0].calls[&call]
+            .iter()
+            .map(|c| c.raw[R1].clone())
+            .collect()
+    }
+
     #[test]
-    fn three_paths_meeting_outside_a_loop_keep_both_bounds() {
-        // r1 is r10 minus 8, 16 or 24 on three paths meeting at the call: joined, not widened,
-        // so the bounds hold whatever order the paths arrive in.
-        let mov_r10 = instr(sbpf::OP_MOV64_REG, 1, 10, 0, 0);
-        let sub = |k: i32| instr(sbpf::OP_ADD64_IMM, 1, 0, 0, -k);
-        for [a, b, c] in [
+    fn paths_meeting_outside_a_loop_stay_apart() {
+        // In every arrival order: three paths, three states, each with its own address.
+        for order in [
             [8, 16, 24],
             [8, 24, 16],
             [16, 8, 24],
@@ -2263,23 +2373,28 @@ mod tests {
             [24, 8, 16],
             [24, 16, 8],
         ] {
-            let prog = [
-                instr(0x15, 2, 0, 4, 0), // slot 0: if r2 == 0 goto 5
-                instr(0x15, 3, 0, 6, 0), // slot 1: if r3 == 0 goto 8
-                mov_r10,
-                sub(a),
-                instr(sbpf::OP_JA, 0, 0, 5, 0), // slot 4: goto 10
-                mov_r10,
-                sub(b),
-                instr(sbpf::OP_JA, 0, 0, 2, 0), // slot 7: goto 10
-                mov_r10,
-                sub(c),
-                syscall(MEMCMP),
-                exit(),
-            ];
-            let (_, r) = snaps(&prog, &[0], true);
-            let r1 = &r.snapshots[&0].raw_calls[&10][R1];
-            assert_eq!(*r1, Val::Stack(range(Some(-24), Some(-8))), "{a} {b} {c}");
+            let mut r1 = r1_where_paths_meet(&order);
+            r1.sort_by_key(|v| v.stack_at());
+            let each = [-24, -16, -8].map(|k| Val::Stack(Offset::at(k)));
+            assert_eq!(r1, each, "{order:?}");
+        }
+    }
+
+    #[test]
+    fn paths_past_the_most_states_are_joined() {
+        // Six paths, at most MAX_STATES states: some joined, each address in one of them.
+        let minus = [8, 16, 24, 32, 40, 48];
+        let r1 = r1_where_paths_meet(&minus);
+        assert!(r1.len() <= MAX_STATES, "{r1:?}");
+        for k in minus {
+            let at = -i64::from(k);
+            let held = |v: &Val| match v {
+                Val::Stack(o) => {
+                    o.lo().is_none_or(|lo| lo <= at) && o.hi().is_none_or(|hi| at <= hi)
+                }
+                _ => false,
+            };
+            assert!(r1.iter().any(held), "{k}: {r1:?}");
         }
     }
 

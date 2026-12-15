@@ -4,9 +4,9 @@
 //! security: a PDA has no private key to recover.
 
 use crate::{
-    constprop::{FnSnapshots, Place, Val},
+    constprop::{AtCall, FnSnapshots, Place},
     regions::{self, DataRegion},
-    registers::{R1, R2, R3, Regs},
+    registers::{R1, R2, R3},
     sbpf::{Call, Calls},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,23 +26,29 @@ pub fn off_curve_checks(
     let calls_syscall = |site: &usize, syscall: &str| matches!(calls.get(site), Some(Call::Syscall { name, .. }) if name == syscall);
     let mut checks = BTreeSet::new();
     for fs in snapshots.values() {
+        // Where a derivation leaves its hash, on any path.
         let derived: Vec<Place> = fs
-            .raw_calls
+            .calls
             .iter()
-            .filter(|(site, regs)| {
-                calls_syscall(site, "sol_sha256") && hashes_marker(fs, **site, regs, data)
-            })
-            .filter_map(|(_, regs)| regs[R3].place().filter(|p| p.has_known_offset()))
+            .filter(|(site, _)| calls_syscall(site, "sol_sha256"))
+            .flat_map(|(_, states)| states)
+            .filter(|c| hashes_marker(c, data))
+            .filter_map(|c| c.raw[R3].place().filter(|p| p.has_known_offset()))
             .collect();
+        // A check removes the call from the evidence, so it must check a derived hash on every
+        // path.
+        let checks_derived = |c: &AtCall| {
+            c.raw[R1].single() == Some(EDWARDS)
+                && c.raw[R2]
+                    .place()
+                    .is_some_and(|p| p.has_known_offset() && derived.contains(&p))
+        };
         checks.extend(
-            fs.raw_calls
+            fs.calls
                 .iter()
-                .filter(|(site, regs)| {
+                .filter(|(site, states)| {
                     calls_syscall(site, "sol_curve_validate_point")
-                        && regs[R1].single() == Some(EDWARDS)
-                        && regs[R2]
-                            .place()
-                            .is_some_and(|p| p.has_known_offset() && derived.contains(&p))
+                        && states.iter().all(checks_derived)
                 })
                 .map(|(site, _)| *site),
         );
@@ -50,18 +56,15 @@ pub fn off_curve_checks(
     checks
 }
 
-/// Whether a hash call's slices (r1 = array, r2 = count) include the PDA marker in loaded data.
-fn hashes_marker(fs: &FnSnapshots, site: usize, regs: &Regs<Val>, data: &[DataRegion]) -> bool {
-    let (Some(array), Some(n)) = (regs[R1].place(), regs[R2].single()) else {
+/// Whether a hash call given `c` hashes the PDA marker in loaded data among its slices (r1 = array,
+/// r2 = count).
+fn hashes_marker(c: &AtCall, data: &[DataRegion]) -> bool {
+    let (Some(array), Some(n)) = (c.raw[R1].place(), c.raw[R2].single()) else {
         return false;
     };
     (0..n.min(MAX_SLICES)).any(|i| {
-        let address = fs
-            .slot_at_call(site, array.offset(16 * i))
-            .and_then(|v| v.single());
-        let len = fs
-            .slot_at_call(site, array.offset(16 * i + 8))
-            .and_then(|v| v.single());
+        let address = c.slot(array.offset(16 * i)).and_then(|v| v.single());
+        let len = c.slot(array.offset(16 * i + 8)).and_then(|v| v.single());
         matches!((address, len), (Some(a), Some(l))
             if l == PDA_MARKER.len() as i64
                 && regions::bytes_at(data, a as u64, PDA_MARKER.len()) == Some(PDA_MARKER))

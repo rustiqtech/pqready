@@ -1,7 +1,7 @@
 //! Locator of programs that verify signatures through precompiles
 
 use crate::{
-    constprop::{ConstSet, FnSnapshots, Offset, Place, Val},
+    constprop::{AtCall, ConstSet, FnSnapshots, Offset, Place, Val},
     effects::{self, ArgMemory, Effects, Len},
     keys,
     regions::DataRegion,
@@ -254,15 +254,13 @@ pub fn region_facts(
         effects::compared(&effects::at_call(calls, summaries, *site)).collect()
     };
 
-    // The ID assembled on the stack, in the 8-byte slots from frame offset `k` at the call.
-    let id_on_stack_at =
-        |fs: &FnSnapshots, site: usize, k: i64| fs.key_on_stack(site, k) == Some(id_bytes);
-    // The 32-byte entry at frame offset `k` at the call: Some(Some(words)) when all four 8-byte
-    // slots hold one known constant, Some(None) when only some do, None when none does.
-    let entry_at = |fs: &FnSnapshots, site: usize, k: i64| {
+    // The 32-byte entry at frame offset `k` given what a call is given: Some(Some(words)) when
+    // all four 8-byte slots hold one known constant, Some(None) when only some do, None when none
+    // does.
+    let entry_at = |c: &AtCall, k: i64| {
         let words: Vec<Option<i64>> = (0..4)
             .map(|i| {
-                fs.slot_at_call(site, Place::Frame(Offset::at(k + 8 * i)))
+                c.slot(Place::Frame(Offset::at(k + 8 * i)))
                     .and_then(|v| v.single())
             })
             .collect();
@@ -278,16 +276,13 @@ pub fn region_facts(
     // the address in one of its registers, each the ID or a built-in key, with at least
     // MIN_STACK_KEY_LIST_OTHERS built-in keys besides the ID. An entry only partly known (copied
     // from data, say) is passed over; any other entry ends the list.
-    let lists_id = |fs: &FnSnapshots, site: usize| {
-        let Some(args) = fs.raw_calls.get(&site) else {
-            return false;
-        };
-        let mut starts = Reg::inputs().filter_map(|r| args[r].stack_at());
+    let lists_id = |c: &AtCall| {
+        let mut starts = Reg::inputs().filter_map(|r| c.raw[r].stack_at());
         starts.any(|start| {
             let (mut has_id, mut others) = (false, 0);
             let mut k = start;
             while k + 32 <= 0 {
-                match entry_at(fs, site, k) {
+                match entry_at(c, k) {
                     Some(Some(words)) if words == id.chunks => has_id = true,
                     Some(Some(words)) => {
                         let mut key = [0u8; 32];
@@ -311,23 +306,25 @@ pub fn region_facts(
         Len::Fixed(n) => n == 32,
         Len::Reg(r) => regs[r].as_ref() == Some(&length_32),
     };
-    let is_compared =
-        |fs: &FnSnapshots, site: usize, regs: &Regs<Option<ConstSet>>, c: ArgMemory| {
-            compares_32(c, regs) && effects::keys_at(fs, site, regs, c, regions).contains(&id_bytes)
-        };
+    let is_compared = |at: &AtCall, c: ArgMemory| {
+        compares_32(c, &at.regs) && effects::keys_at(at, c, regions).contains(&id_bytes)
+    };
 
+    // Each kind of evidence holds where some path shows it: facts about a call hold where some
+    // state at the call does.
     let step = |mut facts: IdFacts, fs: &FnSnapshots| {
         let compared_sites = fs
             .calls
             .iter()
-            .filter(|(site, regs)| {
-                compared_at(site)
-                    .into_iter()
-                    .any(|c| is_compared(fs, **site, regs, c))
+            .filter(|(site, states)| {
+                let compared = compared_at(site);
+                states
+                    .iter()
+                    .any(|at| compared.iter().any(|&c| is_compared(at, c)))
             })
             .count();
 
-        let operands = fs.jumps.values().chain(fs.xors.values());
+        let operands = fs.jumps.values().chain(fs.xors.values()).flatten();
         let seen_chunks: BTreeSet<i64> = operands
             .filter_map(|[a, b]| match (a, b) {
                 (Some(c), None) | (None, Some(c)) => Some(c),
@@ -339,16 +336,18 @@ pub fn region_facts(
         let passed_sites = fs
             .calls
             .iter()
-            .filter(|(site, regs)| {
+            .filter(|(site, states)| {
                 // The ID with 32 beside it, in a register the callee does not compare.
                 let compared = compared_at(site);
                 matches!(calls.get(site), Some(Call::Internal(_)))
-                    && REGISTER_PAIRS.into_iter().any(|(r1, r2)| {
-                        holds_address(&regs[r1])
-                            && regs[r2].as_ref() == Some(&length_32)
-                            && !compared
-                                .iter()
-                                .any(|c| c.reg == r1 && c.offset.exact() == Some(0))
+                    && states.iter().any(|at| {
+                        REGISTER_PAIRS.into_iter().any(|(r1, r2)| {
+                            holds_address(&at.regs[r1])
+                                && at.regs[r2].as_ref() == Some(&length_32)
+                                && !compared
+                                    .iter()
+                                    .any(|c| c.reg == r1 && c.offset.exact() == Some(0))
+                        })
                     })
             })
             .count();
@@ -363,19 +362,22 @@ pub fn region_facts(
         referencing.extend(
             fs.mem_loads
                 .iter()
-                .filter(|(_, c)| c.as_ref().is_some_and(in_an_entry))
+                .filter(|(_, states)| states.iter().any(|c| c.as_ref().is_some_and(in_an_entry)))
                 .map(|(i, _)| *i),
         );
         referencing.extend(
             fs.calls
                 .iter()
-                .filter(|(_, regs)| Reg::arguments().any(|r| holds_address(&regs[r])))
+                .filter(|(_, states)| {
+                    let passes = |at: &AtCall| Reg::arguments().any(|r| holds_address(&at.regs[r]));
+                    states.iter().any(passes)
+                })
                 .map(|(i, _)| *i),
         );
         referencing.extend(
             fs.stores
                 .iter()
-                .filter(|(_, s)| holds_address(&s.value))
+                .filter(|(_, states)| states.iter().any(|s| holds_address(&s.value)))
                 .map(|(i, _)| *i),
         );
 
@@ -386,13 +388,15 @@ pub fn region_facts(
                 || fs
                     .mem_loads
                     .values()
+                    .flatten()
                     .any(|c| c.as_ref().is_some_and(in_an_entry))
-                || fs.calls.values().any(|regs| {
-                    Reg::arguments().any(|r| regs[r].as_ref().is_some_and(in_an_entry))
+                || fs.calls.values().flatten().any(|at| {
+                    Reg::arguments().any(|r| at.regs[r].as_ref().is_some_and(in_an_entry))
                 })
                 || fs
                     .stores
                     .values()
+                    .flatten()
                     .any(|s| s.value.as_ref().is_some_and(in_an_entry));
 
         let constants: ConstSet = fs
@@ -402,47 +406,47 @@ pub fn region_facts(
             .flatten()
             .flatten()
             .flatten()
+            .flatten()
             .copied()
             .chain(fs.lddws.values().copied())
             .collect();
 
-        // Register `r` holds a value not known here: not a constant, and not a stack address (whose
-        // contents `holds_id` checks).
-        let unknown = |fs: &FnSnapshots, site: usize, regs: &Regs<Option<ConstSet>>, r: Reg| {
-            regs[r].is_none()
-                && !matches!(
-                    fs.raw_calls.get(&site).map(|args| &args[r]),
-                    Some(Val::Stack(_))
-                )
-        };
+        // Register `r` holds a value not known at a call: not a constant, and not a stack address
+        // (whose contents `holds_id` checks).
+        let unknown =
+            |at: &AtCall, r: Reg| at.regs[r].is_none() && !matches!(at.raw[r], Val::Stack(_));
+        // A site is open where some path leaves the compared memory open and none compares the ID.
         let unknown_argument_sites = fs
             .calls
             .iter()
-            .filter(|(site, regs)| {
+            .filter(|(site, states)| {
                 let args = compared_at(site);
-                let open = |c: &ArgMemory| {
+                let open = |at: &AtCall, c: &ArgMemory| {
                     let length_open = match c.len {
                         Len::Fixed(n) => n == 32,
-                        Len::Reg(r) => regs[r].as_ref().is_none_or(|l| *l == length_32),
+                        Len::Reg(r) => at.regs[r].as_ref().is_none_or(|l| *l == length_32),
                     };
                     // Holding the ID's address opens it only where the memory compared starts
                     // there.
-                    let at_id = c.offset.exact() == Some(0) && holds_address(&regs[c.reg]);
-                    length_open && (unknown(fs, **site, regs, c.reg) || at_id)
+                    let at_id = c.offset.exact() == Some(0) && holds_address(&at.regs[c.reg]);
+                    length_open && (unknown(at, c.reg) || at_id)
                 };
-                args.iter().any(open) && !args.iter().any(|&c| is_compared(fs, **site, regs, c))
+                states.iter().any(|at| args.iter().any(|c| open(at, c)))
+                    && !states
+                        .iter()
+                        .any(|at| args.iter().any(|&c| is_compared(at, c)))
             })
             .count();
-        let in_stack_key_list = fs.calls.keys().any(|&site| lists_id(fs, site));
+        let in_stack_key_list = fs.calls.values().flatten().any(lists_id);
         let chunks_seen = !in_stack_key_list && !chunk_set.is_disjoint(&constants);
         // The ID on this function's stack at a call, from its own stores or from a callee returning
         // it through a pointer.
         let id_on_stack = !in_stack_key_list
-            && fs.raw_calls.iter().any(|(&site, regs)| {
+            && fs.calls.values().flatten().any(|at| {
                 Reg::inputs().any(|r| {
-                    regs[r]
+                    at.raw[r]
                         .stack_at()
-                        .is_some_and(|k| id_on_stack_at(fs, site, k))
+                        .is_some_and(|k| at.key_on_stack(k) == Some(id_bytes))
                 })
             });
         let mentions_id = !referencing.is_empty() || chunks_seen || id_on_stack;
@@ -554,9 +558,12 @@ mod tests {
         slots: &[(i64, Val)],
     ) -> (BTreeMap<usize, FnSnapshots>, Calls) {
         let mut fs = FnSnapshots::default();
-        fs.raw_calls.insert(5, raw);
-        fs.calls.insert(5, resolved);
-        fs.call_slots.insert(5, slots.iter().cloned().collect());
+        let call = AtCall {
+            raw,
+            regs: resolved,
+            slots: slots.iter().cloned().collect(),
+        };
+        fs.calls.insert(5, [call].into());
         ([(0, fs)].into(), [(5, callee)].into_iter().collect())
     }
 
@@ -708,8 +715,11 @@ mod tests {
         let (raw, resolved) = stack_call(None);
         let mut region = one_call(Call::Internal(200), raw, resolved, &id_on_stack(-96, None));
         let fs = region.0.get_mut(&0).unwrap();
-        fs.raw_calls.insert(9, Regs::default());
-        fs.calls.insert(9, regs![R3 => Some([32].into())]);
+        let memcmp_call = AtCall {
+            regs: regs![R3 => Some([32].into())],
+            ..AtCall::default()
+        };
+        fs.calls.insert(9, [memcmp_call].into());
         region.1.insert(9, memcmp());
         let f = facts_for(ED25519, &region, Effects::new());
         assert!(!f.chunks_seen);
@@ -734,14 +744,14 @@ mod tests {
             resolved.clone(),
             &id_on_stack(-96, None),
         );
-        let fs = &snaps[&0];
+        let call = &snaps[&0].calls[&5][0];
         let at = |reg, offset| ArgMemory {
             reg,
             derefs: 0,
             offset: Offset::at(offset),
             len: Len::Fixed(32),
         };
-        let keys = |m| effects::keys_at(fs, 5, &resolved, m, &regions);
+        let keys = |m| effects::keys_at(call, m, &regions);
         assert_eq!(keys(at(R1, 0)), [key].into());
         assert_eq!(keys(at(R2, 0)), [key].into());
         // 8 bytes on, neither is the key; in data, 8 bytes before it is not.

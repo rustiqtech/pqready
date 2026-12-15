@@ -9,7 +9,7 @@
 //! an indirect call.
 
 use crate::{
-    constprop::{FnSnapshots, Offset, Place, Val},
+    constprop::{AtCall, FnSnapshots, Offset, Place, Val},
     effects::{self, ArgMemory, Effects, Start},
     regions::DataRegion,
     sbpf::{Call, Calls, Code},
@@ -54,7 +54,7 @@ pub fn invokes(
     let address = |idx: usize| code.vaddr_base + 8 * code.instrs[idx].slot as u64;
     let called: BTreeSet<usize> = snapshots
         .values()
-        .flat_map(|fs| fs.raw_calls.keys())
+        .flat_map(|fs| fs.calls.keys())
         .filter_map(|site| match calls.get(site) {
             Some(Call::Internal(t)) => Some(*t),
             _ => None,
@@ -62,23 +62,28 @@ pub fn invokes(
         .collect();
     let mut out = Vec::new();
     for (&entry, fs) in snapshots {
-        for (&site, raw) in &fs.raw_calls {
-            let resolved = &fs.calls[&site];
-            for m in effects::invoked(&effects::at_call(calls, summaries, site)) {
-                if m.through_call(raw).is_some() {
-                    continue;
+        for (&site, states) in &fs.calls {
+            let invoked: Vec<ArgMemory> =
+                effects::invoked(&effects::at_call(calls, summaries, site)).collect();
+            // Each set of paths on which the memory is the calling function's own.
+            let mut targets = Vec::new();
+            for c in states {
+                for &m in invoked.iter().filter(|m| m.through_call(&c.raw).is_none()) {
+                    let keys = effects::keys_at(c, m, regions);
+                    let target = if keys.is_empty() {
+                        unknown(c, m)
+                    } else {
+                        Target::Keys(keys)
+                    };
+                    if !targets.contains(&target) {
+                        targets.push(target);
+                    }
                 }
-                let keys = effects::keys_at(fs, site, resolved, m, regions);
-                let target = if keys.is_empty() {
-                    unknown(fs, site, raw[m.reg].clone(), m)
-                } else {
-                    Target::Keys(keys)
-                };
-                out.push(Invoke {
-                    address: address(site),
-                    target,
-                });
             }
+            out.extend(targets.into_iter().map(|target| Invoke {
+                address: address(site),
+                target,
+            }));
         }
         if roots.contains(&entry) || !called.contains(&entry) {
             let own = summaries.get(&entry).into_iter().flat_map(effects::invoked);
@@ -91,21 +96,19 @@ pub fn invokes(
     out
 }
 
-/// `Target::Unknown` for memory `m` at call `site`, where the register holds `held`.
-fn unknown(fs: &FnSnapshots, site: usize, held: Val, m: ArgMemory) -> Target {
-    let mut via = vec![held];
+/// `Target::Unknown` for memory `m`, given what call `c` is given.
+fn unknown(c: &AtCall, m: ArgMemory) -> Target {
+    let mut via = vec![c.raw[m.reg].clone()];
     if m.derefs == 1
         && let Some(k) = via[0].stack_at()
     {
-        let pointer = fs.slot_at_call(site, Place::Frame(Offset::at(k)));
+        let pointer = c.slot(Place::Frame(Offset::at(k)));
         via.push(pointer.unwrap_or_default());
     }
-    let start = effects::start_at(fs, site, &fs.calls[&site], m);
-    let slots = match start {
-        Some(Start::Frame(k)) => Some([0, 8, 16, 24].map(|d| {
-            fs.slot_at_call(site, Place::Frame(Offset::at(k + d)))
-                .unwrap_or_default()
-        })),
+    let slots = match effects::start_at(c, m) {
+        Some(Start::Frame(k)) => Some(
+            [0, 8, 16, 24].map(|d| c.slot(Place::Frame(Offset::at(k + d))).unwrap_or_default()),
+        ),
         _ => None,
     };
     Target::Unknown { via, slots }
@@ -155,9 +158,12 @@ mod tests {
                     Val::Consts(s) => Some(s.clone()),
                     _ => None,
                 });
-                fs.calls.insert(site, resolved);
-                fs.raw_calls.insert(site, raw);
-                fs.call_slots.insert(site, slots.into_iter().collect());
+                let call = AtCall {
+                    raw,
+                    regs: resolved,
+                    slots: slots.into_iter().collect(),
+                };
+                fs.calls.insert(site, [call].into());
                 calls.insert(site, callee);
             }
             snapshots.insert(*entry, fs);

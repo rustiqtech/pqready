@@ -940,12 +940,7 @@ mod tests {
             .snapshots
             .iter()
             .flat_map(|m| m.values())
-            .map(|fs| {
-                fs.raw_calls
-                    .keys()
-                    .map(|&site| fs.loops_around(site))
-                    .collect()
-            })
+            .map(|fs| fs.calls.keys().map(|&site| fs.loops_around(site)).collect())
             .collect();
         assert_eq!(depths, [[2].into(), [1].into()]);
     }
@@ -1037,10 +1032,10 @@ mod tests {
             .snapshots
             .iter()
             .flat_map(|m| m.values())
-            .flat_map(|f| f.calls.values())
-            .any(|regs| {
-                regs[R2] == Some(BTreeSet::from([4i64 << 32]))
-                    && regs[R3] == Some(BTreeSet::from([32]))
+            .flat_map(|f| f.calls.values().flatten())
+            .any(|c| {
+                c.regs[R2] == Some(BTreeSet::from([4i64 << 32]))
+                    && c.regs[R3] == Some(BTreeSet::from([32]))
             });
         assert!(found, "{:#?}", r.snapshots);
     }
@@ -1060,6 +1055,7 @@ mod tests {
                 .jumps
                 .values()
                 .chain(f.xors.values())
+                .flatten()
                 .flatten()
                 .flatten()
                 .flatten()
@@ -1182,16 +1178,16 @@ mod rule_fixture_tests {
     }
     /// Some reachable call has r2 = {addr} and r3 = {32}.
     fn passes(fs: &[FnSnapshots], addr: i64) -> bool {
-        fs.iter()
-            .flat_map(|f| f.calls.values())
-            .any(|c| c[R2] == Some(BTreeSet::from([addr])) && c[R3] == Some(BTreeSet::from([32])))
+        fs.iter().flat_map(|f| f.calls.values().flatten()).any(|c| {
+            c.regs[R2] == Some(BTreeSet::from([addr])) && c.regs[R3] == Some(BTreeSet::from([32]))
+        })
     }
     /// Some function calls a syscall with its own r1, r2, r3 unchanged.
     fn forwards(fs: &[FnSnapshots]) -> bool {
-        fs.iter().flat_map(|f| f.raw_calls.values()).any(|c| {
+        fs.iter().flat_map(|f| f.calls.values().flatten()).any(|c| {
             [R1, R2, R3]
                 .into_iter()
-                .all(|r| c[r] == Val::Entry(r, Offset::ZERO))
+                .all(|r| c.raw[r] == Val::Entry(r, Offset::ZERO))
         })
     }
 
@@ -1244,7 +1240,8 @@ mod rule_fixture_tests {
             f.lddws.values().any(|&v| (a..a + 32).contains(&v))
                 || f.calls
                     .values()
-                    .flat_map(|regs| regs.set())
+                    .flatten()
+                    .flat_map(|c| c.regs.set())
                     .flat_map(|(_, v)| v.iter().flatten())
                     .any(|&v| (a..a + 32).contains(&v))
         });

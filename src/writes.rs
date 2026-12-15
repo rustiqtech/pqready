@@ -143,7 +143,7 @@ pub fn summarize<'a>(
         return Writes::Unknown;
     }
     let mut found = BTreeSet::new();
-    for (addr, _, size) in raw.stores.values() {
+    for (addr, _, size) in raw.stores.values().flatten() {
         let len = WriteLen::Fixed(i64::from(*size));
         match through_argument(addr, 0, len) {
             Through::Argument(w) => {
@@ -153,27 +153,30 @@ pub fn summarize<'a>(
             Through::Elsewhere => return Writes::Unknown,
         }
     }
-    for (site, regs) in &raw.calls {
+    for (site, states) in &raw.calls {
         let Writes::Known(ws, _) = writes_at(calls.get(site), internal) else {
             return Writes::Unknown;
         };
-        for w in ws {
-            let len = match w.len {
-                WriteLen::Reg(r) => match &regs[r] {
-                    Val::Entry(i, Offset::ZERO) => WriteLen::Reg(*i),
-                    v => v
-                        .single()
-                        .filter(|&n| n >= 0)
-                        .map_or(WriteLen::Unbounded, WriteLen::Fixed),
-                },
-                len => len,
-            };
-            match through_argument(&regs[w.reg], w.offset, len) {
-                Through::Argument(w) => {
-                    found.insert(w);
+        // Every write the callee makes, on every set of paths reaching the call.
+        for regs in states.iter().map(|c| &c.regs) {
+            for w in ws {
+                let len = match w.len {
+                    WriteLen::Reg(r) => match &regs[r] {
+                        Val::Entry(i, Offset::ZERO) => WriteLen::Reg(*i),
+                        v => v
+                            .single()
+                            .filter(|&n| n >= 0)
+                            .map_or(WriteLen::Unbounded, WriteLen::Fixed),
+                    },
+                    len => len,
+                };
+                match through_argument(&regs[w.reg], w.offset, len) {
+                    Through::Argument(w) => {
+                        found.insert(w);
+                    }
+                    Through::Own => {}
+                    Through::Elsewhere => return Writes::Unknown,
                 }
-                Through::Own => {}
-                Through::Elsewhere => return Writes::Unknown,
             }
         }
     }

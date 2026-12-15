@@ -3,9 +3,9 @@
 //! verified. A Merkle proof also feeds a hash back, but together with a sibling of the same length.
 
 use crate::{
-    constprop::{FnSnapshots, Place, Val},
+    constprop::{AtCall, FnSnapshots, Place, Val},
     forwarding,
-    registers::{R1, R2, R3, Regs},
+    registers::{R1, R2, R3},
     sbpf::{Call, Calls, Code},
 };
 use pqready_schema::Confidence;
@@ -34,7 +34,7 @@ pub fn chain_steps(
 ) -> Vec<ChainStep> {
     let mut steps = Vec::new();
     for fs in snapshots.values() {
-        for (&site, regs) in &fs.raw_calls {
+        for (&site, states) in &fs.calls {
             let syscall = match calls.get(&site) {
                 Some(Call::Syscall { name, .. })
                     if forwarding::HASH.syscalls.contains(&name.as_str()) =>
@@ -56,7 +56,7 @@ pub fn chain_steps(
             else {
                 continue;
             };
-            if feeds_back_alone(fs, site, body, regs) {
+            if states.iter().any(|c| feeds_back_alone(fs, c, body)) {
                 steps.push(ChainStep {
                     address: code.vaddr_base + 8 * code.instrs[site].slot as u64,
                     syscall: syscall.clone(),
@@ -68,16 +68,12 @@ pub fn chain_steps(
     steps
 }
 
-/// Whether a hash call with r1 = slice array, r2 = slice count and r3 = output has exactly one
-/// slice that receives its output, directly or copied within `body`, and no other slice of that
-/// slice's length. Every slice's length must be known, or a Merkle sibling could not be ruled out.
-fn feeds_back_alone(
-    fs: &FnSnapshots,
-    site: usize,
-    body: &BTreeSet<usize>,
-    regs: &Regs<Val>,
-) -> bool {
-    let (slices, count, output) = (&regs[R1], &regs[R2], &regs[R3]);
+/// Whether a hash call given `c`, r1 = slice array, r2 = slice count and r3 = output, has exactly
+/// one slice that receives its output, directly or copied within `body`, and no other slice of
+/// that slice's length. Every slice's length must be known, or a Merkle sibling could not be ruled
+/// out.
+fn feeds_back_alone(fs: &FnSnapshots, c: &AtCall, body: &BTreeSet<usize>) -> bool {
+    let (slices, count, output) = (&c.raw[R1], &c.raw[R2], &c.raw[R3]);
     let (Some(array), Some(n), Some(out)) = (slices.place(), count.single(), output.place()) else {
         return false;
     };
@@ -87,15 +83,10 @@ fn feeds_back_alone(
     let mut lens = Vec::new();
     let mut feedback = Vec::new();
     for i in 0..n {
-        let Some(len) = fs
-            .slot_at_call(site, array.offset(16 * i + 8))
-            .and_then(|v| v.single())
-        else {
+        let Some(len) = c.slot(array.offset(16 * i + 8)).and_then(|v| v.single()) else {
             return false;
         };
-        let start = fs
-            .slot_at_call(site, array.offset(16 * i))
-            .and_then(|v| v.place());
+        let start = c.slot(array.offset(16 * i)).and_then(|v| v.place());
         let receives = start.is_some_and(|a| {
             a.within(out, HASH_LEN) || out.within(a, len) || copied_into(fs, body, out, a, len)
         });
@@ -115,11 +106,15 @@ fn copied_into(
     slice: Place,
     len: i64,
 ) -> bool {
-    fs.place_stores.iter().any(|(idx, (to, value, _))| {
-        body.contains(idx)
-            && to.within(slice, len)
-            && matches!(value, Val::Loaded(from) if from.within(out, HASH_LEN))
-    })
+    fs.stores
+        .iter()
+        .filter(|(idx, _)| body.contains(idx))
+        .flat_map(|(_, states)| states)
+        .filter_map(|s| s.place.as_ref())
+        .any(|(to, value)| {
+            to.within(slice, len)
+                && matches!(value, Val::Loaded(from) if from.within(out, HASH_LEN))
+        })
 }
 
 /// Confirmed for chains walked inside another loop, or at two or more places (an outer loop
@@ -135,8 +130,8 @@ pub fn confidence(steps: &[ChainStep]) -> Option<Confidence> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::constprop::Offset;
     use crate::constprop::{ConstSet, Val::Entry};
+    use crate::constprop::{Offset, PerState, Store};
     use crate::registers::*;
     use Val::{Loaded, Stack, Unknown};
     use std::collections::BTreeSet;
@@ -161,8 +156,12 @@ mod tests {
         loop_bodies: &[&[usize]],
     ) -> (Code, BTreeMap<usize, FnSnapshots>, Calls) {
         let mut fs = FnSnapshots::default();
-        fs.raw_calls.insert(5, regs);
-        fs.call_slots.insert(5, slots.iter().cloned().collect());
+        let call = AtCall {
+            raw: regs,
+            slots: slots.iter().cloned().collect(),
+            ..AtCall::default()
+        };
+        fs.calls.insert(5, [call].into());
         for body in loop_bodies {
             fs.loops
                 .insert(body[0], body.iter().copied().collect::<BTreeSet<_>>());
@@ -312,6 +311,18 @@ mod tests {
         assert_eq!(confidence(&[step(1), step(1)]), Some(Confidence::Confirmed));
     }
 
+    /// A store, `size` bytes, of `value` to a place the function names, as the analysis records it:
+    /// the address and the value resolve to no constant (a stack or argument address, a loaded value).
+    fn store_to(to: Place, value: Val, size: u8) -> PerState<Store> {
+        let store = Store {
+            addr: None,
+            value: None,
+            size,
+            place: Some((to, value)),
+        };
+        [store].into()
+    }
+
     /// r1 = slices at -96 holding one 48-byte slice at -48 (`[-48, 0)`), r3 = output at -80
     /// (`[-80, -48)`): disjoint, so feedback can only be copied.
     fn copy_case(copy_at: usize, from: i64) -> Vec<ChainStep> {
@@ -322,9 +333,9 @@ mod tests {
             IN_A_LOOP,
         );
         // A byte of the output, loaded and stored into the slice.
-        s.get_mut(&0).unwrap().place_stores.insert(
+        s.get_mut(&0).unwrap().stores.insert(
             copy_at,
-            (
+            store_to(
                 Place::Frame(Offset::at(-15)),
                 Loaded(Place::Frame(Offset::at(from))),
                 1,
@@ -359,9 +370,9 @@ mod tests {
             IN_A_LOOP,
         );
         let fs = s.get_mut(&0).unwrap();
-        fs.place_stores.insert(
+        fs.stores.insert(
             4,
-            (
+            store_to(
                 Place::Arg(R2, Offset::at(40)),
                 Loaded(Place::Frame(Offset::at(-65))),
                 8,
@@ -371,9 +382,9 @@ mod tests {
 
         // The same copy into another argument's memory is not feedback.
         let fs = s.get_mut(&0).unwrap();
-        fs.place_stores.insert(
+        fs.stores.insert(
             4,
-            (
+            store_to(
                 Place::Arg(R3, Offset::at(40)),
                 Loaded(Place::Frame(Offset::at(-65))),
                 8,

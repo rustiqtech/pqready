@@ -49,28 +49,32 @@ pub fn wrappers(
 }
 
 /// The syscall reached by the first call in `fs` that goes to one of `target`'s syscalls, directly
-/// or through one of `wrappers`, with this function's own arguments as `target` requires.
+/// or through one of `wrappers`, with this function's own arguments as `target` requires on every
+/// path.
 fn forwarded_syscall(
     fs: &FnSnapshots,
     calls: &Calls,
     wrappers: &BTreeMap<usize, String>,
     target: &Target,
 ) -> Option<String> {
-    fs.raw_calls.iter().find_map(|(site, regs)| {
+    fs.calls.iter().find_map(|(site, states)| {
         let reached = match calls.get(site) {
             Some(Call::Syscall { name, .. }) if target.syscalls.contains(&name.as_str()) => name,
             Some(Call::Internal(i)) => wrappers.get(i)?,
             _ => return None,
         };
-        (target.forwards)(regs).then(|| reached.clone())
+        states
+            .iter()
+            .all(|c| (target.forwards)(&c.raw))
+            .then(|| reached.clone())
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::constprop::ConstSet;
     use crate::constprop::Offset;
+    use crate::constprop::{AtCall, ConstSet};
     use crate::registers::*;
     use Val::Entry;
     use std::collections::BTreeSet;
@@ -112,7 +116,11 @@ mod tests {
         for (entry, sites) in fns {
             let mut f = FnSnapshots::default();
             for (site, callee, regs) in sites.iter().cloned() {
-                f.raw_calls.insert(site, regs);
+                let call = AtCall {
+                    raw: regs,
+                    ..AtCall::default()
+                };
+                f.calls.insert(site, [call].into());
                 calls.insert(site, callee);
             }
             snapshots.insert(*entry, f);
