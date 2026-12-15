@@ -17,6 +17,7 @@ mod fetch;
 mod forwarding;
 mod hashchain;
 mod identity;
+mod join;
 mod keys;
 mod loops;
 mod offset;

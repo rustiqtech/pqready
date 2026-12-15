@@ -5,6 +5,7 @@
 //! set of offsets has exactly one form, equality of offsets is equality of the sets, and a known
 //! offset is the one whose bounds are equal.
 
+use crate::join::{Join, Merge};
 use std::{fmt, ops::Add};
 
 /// Bytes past where a base address points: every offset from `lo` to `hi`, both included;
@@ -111,26 +112,6 @@ impl Offset {
         (self.lo(), end)
     }
 
-    /// The offset so far (`self`) joined with one on another path: the bounds of both. From a
-    /// range, a bound that would move outward is dropped instead: a loop moving an address would
-    /// otherwise move it on every pass, and the analysis would not end. Joining two known offsets
-    /// keeps both bounds.
-    pub fn join(self, other: Offset) -> Offset {
-        if self == other {
-            return self;
-        }
-        let known = self.exact().is_some();
-        let lo = match (self.lo(), other.lo()) {
-            (Some(a), Some(b)) if b >= a || known => Some(a.min(b)),
-            _ => None,
-        };
-        let hi = match (self.hi(), other.hi()) {
-            (Some(a), Some(b)) if b <= a || known => Some(a.max(b)),
-            _ => None,
-        };
-        Offset::from_bounds(lo, hi)
-    }
-
     /// The offset with these bounds, for callers that keep `lo` not above `hi` and both
     /// `is_bound` (see `between` for one that checks).
     fn from_bounds(lo: Option<i64>, hi: Option<i64>) -> Offset {
@@ -140,6 +121,27 @@ impl Offset {
             lo: lo.unwrap_or(i64::MIN),
             hi: hi.unwrap_or(i64::MAX),
         }
+    }
+}
+
+impl Join for Offset {
+    /// Joined, the bounds of both: the lower lower bound and the higher upper one. Widened, from a
+    /// range (`self`), a bound that would move outward is dropped instead. Widening a known offset
+    /// keeps both bounds, so that a loop's first pass gives a range rather than no bound.
+    fn merge_into(&mut self, other: &Offset, how: Merge) -> bool {
+        let widen = how == Merge::Widen && self.exact().is_none();
+        let lo = match (self.lo(), other.lo()) {
+            (Some(a), Some(b)) if !widen || b >= a => Some(a.min(b)),
+            _ => None,
+        };
+        let hi = match (self.hi(), other.hi()) {
+            (Some(a), Some(b)) if !widen || b <= a => Some(a.max(b)),
+            _ => None,
+        };
+        let merged = Offset::from_bounds(lo, hi);
+        let changed = merged != *self;
+        *self = merged;
+        changed
     }
 }
 
@@ -201,18 +203,56 @@ mod tests {
     }
 
     #[test]
-    fn offsets_join_to_both_bounds_then_widen() {
+    fn offsets_join_to_the_bounds_of_both_in_any_order() {
+        let at = Offset::at;
+        let join = |a: Offset, b: Offset| a.merged(&b, Merge::Join);
+        assert_eq!(join(at(0), at(0)), at(0));
+        assert_eq!(join(at(0), at(8)), range(Some(0), Some(8)));
+        assert_eq!(
+            join(range(Some(0), Some(8)), at(16)),
+            range(Some(0), Some(16))
+        );
+        assert_eq!(
+            join(range(Some(0), Some(8)), at(-8)),
+            range(Some(-8), Some(8))
+        );
+        assert_eq!(join(range(Some(0), None), at(-8)), range(Some(-8), None));
+        assert_eq!(join(at(0), Offset::ANY), Offset::ANY);
+        // 0, 8 and 16 arriving in either order.
+        assert_eq!(
+            join(join(at(0), at(8)), at(16)),
+            join(join(at(16), at(0)), at(8))
+        );
+    }
+
+    #[test]
+    fn offsets_widen_by_dropping_a_bound_that_moves_out() {
         let at = Offset::at;
         // From a known offset, both bounds: where two paths meet.
-        assert_eq!(at(0).join(at(0)), at(0));
-        assert_eq!(at(0).join(at(8)), range(Some(0), Some(8)));
-        assert_eq!(at(0).join(at(-8)), range(Some(-8), Some(0)));
+        assert_eq!(at(0).merged(&at(0), Merge::Widen), at(0));
+        assert_eq!(at(0).merged(&at(8), Merge::Widen), range(Some(0), Some(8)));
+        assert_eq!(
+            at(0).merged(&at(-8), Merge::Widen),
+            range(Some(-8), Some(0))
+        );
         // From a range, a bound moving outward is dropped: as in a loop.
-        assert_eq!(range(Some(0), Some(8)).join(at(4)), range(Some(0), Some(8)));
-        assert_eq!(range(Some(0), Some(8)).join(at(16)), range(Some(0), None));
-        assert_eq!(range(Some(0), Some(8)).join(at(-8)), range(None, Some(8)));
-        assert_eq!(range(Some(0), None).join(at(-8)), Offset::ANY);
-        assert_eq!(at(0).join(Offset::ANY), Offset::ANY);
+        assert_eq!(
+            range(Some(0), Some(8)).merged(&at(4), Merge::Widen),
+            range(Some(0), Some(8))
+        );
+        assert_eq!(
+            range(Some(0), Some(8)).merged(&at(16), Merge::Widen),
+            range(Some(0), None)
+        );
+        assert_eq!(
+            range(Some(0), Some(8)).merged(&at(-8), Merge::Widen),
+            range(None, Some(8))
+        );
+        assert_eq!(
+            range(Some(0), None).merged(&at(-8), Merge::Widen),
+            Offset::ANY
+        );
+        assert_eq!(at(0).merged(&Offset::ANY, Merge::Widen), Offset::ANY);
     }
 
     #[test]

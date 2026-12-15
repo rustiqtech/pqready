@@ -13,6 +13,9 @@ pub struct Blocks {
     pub instrs: Vec<Vec<usize>>,
     /// Each block's successors, by position.
     pub succs: Vec<Vec<usize>>,
+    /// Whether a backward edge enters each block: one from the block itself or a block after it.
+    /// Every cycle has one, the edge that closes it.
+    pub entered_backward: Vec<bool>,
     /// The instructions reached from the entry.
     pub reached: BTreeSet<usize>,
 }
@@ -62,11 +65,19 @@ pub fn blocks(code: &Code, entry: usize) -> Blocks {
     let order = loops::reverse_postorder(entry, &by_leader);
     let position: FxHashMap<usize, usize> =
         order.iter().enumerate().map(|(p, &l)| (l, p)).collect();
+    let block_succs: Vec<Vec<usize>> = order
+        .iter()
+        .map(|l| by_leader[l].iter().map(|n| position[n]).collect())
+        .collect();
+    let mut entered_backward = vec![false; order.len()];
+    for (b, s) in block_succs.iter().enumerate() {
+        for &n in s.iter().filter(|&&n| n <= b) {
+            entered_backward[n] = true;
+        }
+    }
     Blocks {
-        succs: order
-            .iter()
-            .map(|l| by_leader[l].iter().map(|n| position[n]).collect())
-            .collect(),
+        succs: block_succs,
+        entered_backward,
         instrs: order.iter().map(|l| runs.remove(l).unwrap()).collect(),
         reached: succs.into_keys().collect(),
     }
@@ -114,6 +125,16 @@ mod tests {
         );
         assert_eq!(b.succs[at(2)], [0]);
         assert!(b.succs[at(4)].is_empty());
+        // Only the loop header is entered by a backward edge.
+        assert_eq!(b.entered_backward, [true, false, false]);
+    }
+
+    #[test]
+    fn a_block_jumping_to_itself_is_entered_backward() {
+        // 0 mov; 1 jeq -1 → 1; 2 exit.
+        let b = blocks(&code(&[(MOV, 0), (JEQ, -1), (EXIT, 0)]), 0);
+        assert_eq!(b.instrs, [vec![0], vec![1], vec![2]]);
+        assert_eq!(b.entered_backward, [false, true, false]);
     }
 
     #[test]

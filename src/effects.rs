@@ -11,6 +11,7 @@
 
 use crate::{
     constprop::{ConstSet, FnSnapshots, Offset, Place, RawSnapshots, Val},
+    join::{Join, Merge},
     regions::{self, DataRegion},
     registers::{R1, R2, R3, Reg, Regs},
     sbpf::{Call, Calls},
@@ -54,12 +55,12 @@ pub enum Effect {
 pub type Effects = BTreeSet<Effect>;
 
 impl Effect {
-    /// This effect and `other` as one, where they differ only in offsets: `self`'s joined with
-    /// `other`'s (see `Offset::join`).
-    fn join(self, other: Effect) -> Option<Effect> {
+    /// This effect and `other` as one, where they differ only in offsets: `self`'s widened by
+    /// `other`'s (see `Merge::Widen`).
+    fn widened(self, other: Effect) -> Option<Effect> {
         match (self, other) {
-            (Effect::Compares(a), Effect::Compares(b)) => a.join(b).map(Effect::Compares),
-            (Effect::Invokes(a), Effect::Invokes(b)) => a.join(b).map(Effect::Invokes),
+            (Effect::Compares(a), Effect::Compares(b)) => a.widened(b).map(Effect::Compares),
+            (Effect::Invokes(a), Effect::Invokes(b)) => a.widened(b).map(Effect::Invokes),
             _ => None,
         }
     }
@@ -132,8 +133,8 @@ pub fn syscall_effects(name: &str) -> Effects {
 /// translated through the registers at each call. Computed callee first, along the call graph's
 /// strongly connected components; the functions of a cycle again until none changes. A cycle can
 /// move a pointer on every pass, so there each function keeps one effect per kind, memory and
-/// length, joining offsets (`join_into`), whose widening ends the passes: the registers,
-/// `MAX_DEREFS` and the lengths seen are finite. Functions with no effects are left out.
+/// length, widening offsets (`widen_into`), which ends the passes: the registers, `MAX_DEREFS`
+/// and the lengths seen are finite. Functions with no effects are left out.
 pub fn summaries(
     snapshots: &BTreeMap<usize, FnSnapshots>,
     calls: &Calls,
@@ -160,9 +161,9 @@ pub fn summaries(
             for e in &members {
                 let mut effects = own_and_passed(&snapshots[e], calls, &found);
                 if cyclic {
-                    let mut joined = found.get(e).cloned().unwrap_or_default();
-                    join_into(&mut joined, effects);
-                    effects = joined;
+                    let mut widened = found.get(e).cloned().unwrap_or_default();
+                    widen_into(&mut widened, effects);
+                    effects = widened;
                 }
                 if !effects.is_empty() && found.get(e) != Some(&effects) {
                     found.insert(*e, effects);
@@ -177,12 +178,12 @@ pub fn summaries(
     found
 }
 
-/// `effects` added to `summary`, each joined with the one there it differs from only in offsets,
-/// if any: the one already there first, so that an offset moving on every pass widens.
-fn join_into(summary: &mut Effects, effects: Effects) {
+/// `effects` added to `summary`, each widening the one there it differs from only in offsets, if
+/// any: the one already there first, so that an offset moving on every pass loses that bound.
+fn widen_into(summary: &mut Effects, effects: Effects) {
     for e in effects {
-        let joined = summary.iter().find_map(|&s| Some((s, s.join(e)?)));
-        if let Some((s, j)) = joined {
+        let widened = summary.iter().find_map(|&s| Some((s, s.widened(e)?)));
+        if let Some((s, j)) = widened {
             summary.remove(&s);
             summary.insert(j);
         } else {
@@ -218,12 +219,12 @@ fn own_and_passed(fs: &FnSnapshots, calls: &Calls, found: &BTreeMap<usize, Effec
 pub const MAX_DEREFS: u8 = 1;
 
 impl ArgMemory {
-    /// This memory and `other` as one, where they differ only in offsets: `self`'s joined with
+    /// This memory and `other` as one, where they differ only in offsets: `self`'s widened by
     /// `other`'s.
-    fn join(self, other: ArgMemory) -> Option<ArgMemory> {
+    fn widened(self, other: ArgMemory) -> Option<ArgMemory> {
         let same = (self.reg, self.derefs, self.len) == (other.reg, other.derefs, other.len);
         same.then(|| ArgMemory {
-            offset: self.offset.join(other.offset),
+            offset: self.offset.merged(&other.offset, Merge::Widen),
             ..self
         })
     }
@@ -525,7 +526,7 @@ mod tests {
     #[test]
     fn a_pointer_moved_by_a_range_moves_the_memory_by_it() {
         // 20 passes its r1 plus 0 to 8 bytes to 10's r2.
-        let moved = Offset::at(0).join(Offset::at(8));
+        let moved = Offset::between(Some(0), Some(8)).unwrap();
         let regs = regs![R2 => Entry(R1, moved), R3 => Entry(R3, Offset::at(0))];
         let found = comparators_with_body(&[(20, &[(24, Call::Internal(10), regs)])], 10);
         assert_eq!(

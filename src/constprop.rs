@@ -21,6 +21,7 @@
 use crate::{
     blocks,
     effects::{self, Effects},
+    join::{Join, Merge},
     loops,
     registers::{R0, R1, R10, Reg, Regs},
     sbpf::{self, Call, Calls, Code, Instr},
@@ -56,11 +57,13 @@ impl Place {
         }
     }
 
-    /// The place on either of two paths: the same base, the offset joined.
-    fn join(self, other: Place) -> Option<Place> {
+    /// The place on either of two paths: the same base, the offsets merged as `how` says.
+    fn merged(self, other: Place, how: Merge) -> Option<Place> {
         match (self, other) {
-            (Place::Frame(a), Place::Frame(b)) => Some(Place::Frame(a.join(b))),
-            (Place::Arg(r, a), Place::Arg(s, b)) if r == s => Some(Place::Arg(r, a.join(b))),
+            (Place::Frame(a), Place::Frame(b)) => Some(Place::Frame(a.merged(&b, how))),
+            (Place::Arg(r, a), Place::Arg(s, b)) if r == s => {
+                Some(Place::Arg(r, a.merged(&b, how)))
+            }
             _ => None,
         }
     }
@@ -208,7 +211,8 @@ fn consts(c: i64) -> Val {
     Val::Consts(ConstSet::from([c]))
 }
 
-fn join(a: &Val, b: &Val) -> Val {
+/// The value on either of two paths, offsets merged as `how` says.
+fn merged_val(a: &Val, b: &Val, how: Merge) -> Val {
     match (a, b) {
         (Val::Consts(x), Val::Consts(y)) => {
             let u: ConstSet = x | y;
@@ -219,10 +223,10 @@ fn join(a: &Val, b: &Val) -> Val {
             }
         }
         _ if a == b => a.clone(),
-        (Val::Stack(x), Val::Stack(y)) => Val::Stack(x.join(*y)),
-        (Val::Entry(r, x), Val::Entry(s, y)) if r == s => Val::Entry(*r, x.join(*y)),
+        (Val::Stack(x), Val::Stack(y)) => Val::Stack(x.merged(y, how)),
+        (Val::Entry(r, x), Val::Entry(s, y)) if r == s => Val::Entry(*r, x.merged(y, how)),
         // Read from the same memory, as a load in a loop reads a little further each time.
-        (Val::Loaded(p), Val::Loaded(q)) => p.join(*q).map_or(Val::Unknown, Val::Loaded),
+        (Val::Loaded(p), Val::Loaded(q)) => p.merged(*q, how).map_or(Val::Unknown, Val::Loaded),
         // A number computed from r on one path, r itself or another such number on the other.
         (Val::Entry(r, _) | Val::From(r), Val::Entry(s, _) | Val::From(s)) if r == s => {
             Val::From(*r)
@@ -246,29 +250,34 @@ struct State {
     args: ArgSlots,
 }
 
-impl State {
-    /// Join `new` into `cur`: registers joined, and only the slots known, with a known value, on
-    /// both paths kept. Returns whether `cur` changed.
-    fn join_into(&mut self, new: &State) -> bool {
-        let mut changed = false;
-        for r in Reg::all() {
-            let (a, b) = (&mut self.regs[r], &new.regs[r]);
-            if a != b {
-                let j = join(a, b);
-                if j != *a {
-                    *a = j;
-                    changed = true;
-                }
-            }
+impl Join for Val {
+    fn merge_into(&mut self, other: &Val, how: Merge) -> bool {
+        if self == other {
+            return false;
         }
-        changed |= join_slots(&mut self.slots, &new.slots);
-        changed |= join_slots(&mut self.args, &new.args);
+        let merged = merged_val(self, other, how);
+        let changed = merged != *self;
+        *self = merged;
         changed
     }
 }
 
-/// Keep in `cur` only the slots known, with a known value, in both. Returns whether `cur` changed.
-fn join_slots<K: Ord + Clone>(cur: &mut OrdMap<K, Val>, new: &OrdMap<K, Val>) -> bool {
+impl Join for State {
+    /// Registers merged, and only the slots known, with a known value, on both paths kept.
+    fn merge_into(&mut self, new: &State, how: Merge) -> bool {
+        let mut changed = false;
+        for r in Reg::all() {
+            changed |= self.regs[r].merge_into(&new.regs[r], how);
+        }
+        changed |= merge_slots(&mut self.slots, &new.slots, how);
+        changed |= merge_slots(&mut self.args, &new.args, how);
+        changed
+    }
+}
+
+/// Keep in `cur` only the slots known, with a known value, in both, merged as `how` says. Returns
+/// whether `cur` changed.
+fn merge_slots<K: Ord + Clone>(cur: &mut OrdMap<K, Val>, new: &OrdMap<K, Val>, how: Merge) -> bool {
     // Only the entries that differ; subtrees both maps share are skipped.
     let mut drop = Vec::new();
     let mut widen = Vec::new();
@@ -280,7 +289,7 @@ fn join_slots<K: Ord + Clone>(cur: &mut OrdMap<K, Val>, new: &OrdMap<K, Val>) ->
             DiffItem::Update {
                 old: (k, a),
                 new: (_, b),
-            } => match join(a, b) {
+            } => match merged_val(a, b, how) {
                 Val::Unknown => drop.push(k.clone()),
                 j if j != *a => widen.push((k.clone(), j)),
                 _ => {}
@@ -729,8 +738,9 @@ pub fn analyze_function<'a>(
             writes::writes_at(call, internal),
         )
     };
-    // The state on entry to each block, to a fixpoint: a block's states joined into its
-    // successors', blocks taken in reverse postorder.
+    // The state on entry to each block, to a fixpoint: a block's state on exit merged into its
+    // successors', blocks taken in reverse postorder. Merged by widening where a backward edge
+    // enters, so that every cycle ends; joined elsewhere, whatever order the paths arrive in.
     let cfg = blocks::blocks(code, entry);
     let mut state: Vec<Option<State>> = vec![None; cfg.instrs.len()];
     state[0] = Some(init);
@@ -743,7 +753,12 @@ pub fn analyze_function<'a>(
         for &n in &cfg.succs[b] {
             match &mut state[n] {
                 Some(cur) => {
-                    if cur.join_into(&out) {
+                    let how = if cfg.entered_backward[n] {
+                        Merge::Widen
+                    } else {
+                        Merge::Join
+                    };
+                    if cur.merge_into(&out, how) {
                         work.insert(n);
                     }
                 }
@@ -2221,22 +2236,56 @@ mod tests {
             slots: cur.slots.clone(),
             args: cur.args.clone(),
         };
-        assert!(!cur.join_into(&new));
+        assert!(!cur.merge_into(&new, Merge::Join));
     }
 
     #[test]
     fn equal_slots_in_separate_maps_change_nothing() {
         let mut cur = state(&[], &[(-8, consts(1)), (-16, consts(2))]);
         let new = state(&[], &[(-8, consts(1)), (-16, consts(2))]);
-        assert!(!cur.join_into(&new));
+        assert!(!cur.merge_into(&new, Merge::Join));
         assert_eq!(cur.slots.len(), 2);
+    }
+
+    #[test]
+    fn three_paths_meeting_outside_a_loop_keep_both_bounds() {
+        // r1 is r10 minus 8, 16 or 24 on three paths meeting at the call: joined, not widened,
+        // so the bounds hold whatever order the paths arrive in.
+        let mov_r10 = instr(sbpf::OP_MOV64_REG, 1, 10, 0, 0);
+        let sub = |k: i32| instr(sbpf::OP_ADD64_IMM, 1, 0, 0, -k);
+        for [a, b, c] in [
+            [8, 16, 24],
+            [8, 24, 16],
+            [16, 8, 24],
+            [16, 24, 8],
+            [24, 8, 16],
+            [24, 16, 8],
+        ] {
+            let prog = [
+                instr(0x15, 2, 0, 4, 0), // slot 0: if r2 == 0 goto 5
+                instr(0x15, 3, 0, 6, 0), // slot 1: if r3 == 0 goto 8
+                mov_r10,
+                sub(a),
+                instr(sbpf::OP_JA, 0, 0, 5, 0), // slot 4: goto 10
+                mov_r10,
+                sub(b),
+                instr(sbpf::OP_JA, 0, 0, 2, 0), // slot 7: goto 10
+                mov_r10,
+                sub(c),
+                syscall(MEMCMP),
+                exit(),
+            ];
+            let (_, r) = snaps(&prog, &[0], true);
+            let r1 = &r.snapshots[&0].raw_calls[&10][R1];
+            assert_eq!(*r1, Val::Stack(range(Some(-24), Some(-8))), "{a} {b} {c}");
+        }
     }
 
     #[test]
     fn registers_are_joined() {
         let mut cur = state(&[(R1, consts(1)), (R2, Val::Stack(Offset::at(-8)))], &[]);
         let new = state(&[(R1, consts(2)), (R2, Val::Stack(Offset::at(-16)))], &[]);
-        assert!(cur.join_into(&new));
+        assert!(cur.merge_into(&new, Merge::Join));
         assert_eq!(cur.regs[R1], consts_of(&[1, 2]));
         assert_eq!(cur.regs[R2], Val::Stack(range(Some(-16), Some(-8))));
     }
@@ -2245,7 +2294,7 @@ mod tests {
     fn a_slot_known_on_this_path_only_is_dropped() {
         let mut cur = state(&[], &[(-8, consts(1)), (-16, consts(2))]);
         let new = state(&[], &[(-8, consts(1))]);
-        assert!(cur.join_into(&new));
+        assert!(cur.merge_into(&new, Merge::Join));
         assert_eq!(cur.slots, state(&[], &[(-8, consts(1))]).slots);
     }
 
@@ -2253,7 +2302,7 @@ mod tests {
     fn a_slot_known_on_the_other_path_only_is_not_added() {
         let mut cur = state(&[], &[(-8, consts(1))]);
         let new = state(&[], &[(-8, consts(1)), (-16, consts(2))]);
-        assert!(!cur.join_into(&new));
+        assert!(!cur.merge_into(&new, Merge::Join));
         assert_eq!(cur.slots, state(&[], &[(-8, consts(1))]).slots);
     }
 
@@ -2261,7 +2310,7 @@ mod tests {
     fn differing_slots_are_joined_or_dropped() {
         let mut cur = state(&[], &[(-8, consts(1)), (-16, Val::Stack(Offset::at(-64)))]);
         let new = state(&[], &[(-8, consts(2)), (-16, Val::Stack(Offset::at(-72)))]);
-        assert!(cur.join_into(&new));
+        assert!(cur.merge_into(&new, Merge::Join));
         // Constants join into a set; two different stack addresses into one between them.
         assert_eq!(
             cur.slots,
@@ -2282,8 +2331,8 @@ mod tests {
         // incoming state again leaves both as they are, so the fixpoint loop can stop.
         let mut cur = state(&[(R1, consts(3))], &[(-8, consts(1))]);
         let new = state(&[(R1, consts(4))], &[(-8, consts(2))]);
-        assert!(cur.join_into(&new));
-        assert!(!cur.join_into(&new));
+        assert!(cur.merge_into(&new, Merge::Join));
+        assert!(!cur.merge_into(&new, Merge::Join));
         assert_eq!(cur.regs[R1], consts_of(&[3, 4]));
         assert_eq!(cur.slots, state(&[], &[(-8, consts_of(&[1, 2]))]).slots);
     }
