@@ -647,6 +647,8 @@ pub struct FnInfo {
     pub raw: RawSnapshots,
     /// The 8-byte constants in argument memory at every exit (see `writes::Values`).
     pub exit_values: Values,
+    /// The effects its own body shows (see `effects::body_effects`).
+    pub body_effects: Effects,
 }
 
 /// What an instruction shows on each set of paths reaching it, one per state there (see
@@ -667,13 +669,30 @@ fn push_new<T: PartialEq>(seen: &mut PerState<T>, x: T) {
     }
 }
 
-/// What a call is given on one set of paths, before resolving parameters.
+/// What a call is given on one set of paths, before resolving parameters, so that `Val::Entry(r)`
+/// ("this function's own r on entry") stays visible: what effects are translated through.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RawCall {
     /// The registers.
     pub regs: Regs<Val>,
     /// The known 8-byte slots of the calling function's frame, wherever the callee reads them.
     pub slots: Slots,
+}
+
+impl RawCall {
+    /// What the 8-byte stack slot at `place` holds, if known.
+    pub fn slot(&self, place: Place) -> Option<Val> {
+        self.slots.get(&place.frame_at()?).cloned()
+    }
+}
+
+/// The value register `r` is given.
+impl std::ops::Index<Reg> for RawCall {
+    type Output = Val;
+
+    fn index(&self, r: Reg) -> &Val {
+        &self.regs[r]
+    }
 }
 
 /// Values recorded within one function, before resolving parameters: per instruction, one per
@@ -697,19 +716,16 @@ pub struct RawSnapshots {
 /// What a call is given on one set of paths, in a reachable function.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AtCall {
-    /// The registers before parameters are resolved, so that `Val::Entry(r)` ("this function's
-    /// own r on entry") stays visible. Argument-forwarding wrappers are recognised from these.
-    pub raw: Regs<Val>,
+    /// What the call is given before parameters are resolved.
+    pub raw: RawCall,
     /// The registers, parameters resolved: a set of constants, or None.
     pub regs: Regs<Option<ConstSet>>,
-    /// The known 8-byte slots of the calling function's frame, wherever the callee reads them.
-    pub slots: Slots,
 }
 
 impl AtCall {
     /// What the 8-byte stack slot at `place` holds, if known.
     pub fn slot(&self, place: Place) -> Option<Val> {
-        self.slots.get(&place.frame_at()?).cloned()
+        self.raw.slot(place)
     }
 
     /// The 32-byte key in the stack slots from frame offset `k`: four 8-byte slots, each holding
@@ -741,7 +757,7 @@ pub struct FnSnapshots {
     /// Natural loops: header and body.
     pub loops: BTreeMap<usize, BTreeSet<usize>>,
     /// The effects this function's own body shows (see `effects::body_effects`): for now, the
-    /// argument pairs it compares. Those of the calls it makes are added by `effects::summaries`.
+    /// argument pairs it compares. Those of the calls it makes are added in `RangeResult::effects`.
     pub body_effects: Effects,
 }
 
@@ -902,6 +918,7 @@ pub fn analyze_function<'a>(
         call_args: Vec::new(),
         raw: Default::default(),
         exit_values: Values::new(),
+        body_effects: Effects::new(),
     };
     // Each block once more from each of its entry states, recording the state before each
     // instruction.
@@ -934,6 +951,7 @@ pub fn analyze_function<'a>(
     }
     info.reached = cfg.reached;
     info.loops = loops::natural_loops(code, stops, entry, &info.reached);
+    info.body_effects = effects::body_effects(&info.raw, &info.loops);
     info
 }
 
@@ -968,6 +986,9 @@ pub struct RangeResult {
     /// What each function writes through its arguments (keyed by its entry instruction).
     #[cfg(test)]
     pub summaries: Summaries,
+    /// What each reachable function does with the memory its registers point to, where it does
+    /// anything (keyed by its entry instruction; see `effects`).
+    pub effects: BTreeMap<usize, Effects>,
 }
 
 /// `f` of what each state shows at each instruction, equal results once; an instruction where `f`
@@ -1021,7 +1042,7 @@ pub fn analyze_range(code: &Code, calls: &Calls, roots: &BTreeSet<usize>) -> Ran
         _ => None,
     }));
     let stops = returns::stops(code, calls, &entries);
-    let (fns, _summaries) = analyze_callees_first(code, calls, &stops, &entries);
+    let (fns, _summaries, mut effects) = analyze_callees_first(code, calls, &stops, &entries);
 
     // Functions reachable from the roots through direct calls.
     let mut reachable_fns = BTreeSet::new();
@@ -1072,8 +1093,10 @@ pub fn analyze_range(code: &Code, calls: &Calls, roots: &BTreeSet<usize>) -> Ran
         }
     }
 
+    effects.retain(|f, _| reachable_fns.contains(f));
     let mut out = RangeResult {
         functions: fns.len(),
+        effects,
         ..Default::default()
     };
     #[cfg(test)]
@@ -1089,9 +1112,8 @@ pub fn analyze_range(code: &Code, calls: &Calls, roots: &BTreeSet<usize>) -> Ran
         let snap = FnSnapshots {
             calls: each_state(&raw.calls, |c| {
                 Some(AtCall {
-                    raw: c.regs.clone(),
+                    raw: c.clone(),
                     regs: c.regs.map(|v| res(v, e)),
-                    slots: c.slots.clone(),
                 })
             }),
             jumps: each_state(&raw.jumps, operands),
@@ -1107,7 +1129,7 @@ pub fn analyze_range(code: &Code, calls: &Calls, roots: &BTreeSet<usize>) -> Ran
             lddws: raw.lddws.clone(),
             mem_loads: each_state(&raw.mem_loads, |a| Some(res(a, e))),
             loops: fns[f].loops.clone(),
-            body_effects: effects::body_effects(raw, &fns[f].loops),
+            body_effects: fns[f].body_effects.clone(),
         };
         out.snapshots.insert(*f, snap);
     }
@@ -1152,14 +1174,15 @@ pub fn analyze_range(code: &Code, calls: &Calls, roots: &BTreeSet<usize>) -> Ran
 const CYCLE_ROUNDS: usize = 8;
 
 /// Analyse every function callee first, so that each call forgets only what its callee writes
-/// (see `writes`). Components of the call graph at the same level (one above the highest
-/// component they call) do not depend on each other, and are analysed in parallel.
+/// (see `writes`), and work out its effects from its callees' (see `effects`). Components of the
+/// call graph at the same level (one above the highest component they call) do not depend on each
+/// other, and are analysed in parallel.
 fn analyze_callees_first(
     code: &Code,
     calls: &Calls,
     stops: &Stops,
     entries: &BTreeSet<usize>,
-) -> (BTreeMap<usize, FnInfo>, Summaries) {
+) -> (BTreeMap<usize, FnInfo>, Summaries, BTreeMap<usize, Effects>) {
     let callees: FxHashMap<usize, Vec<usize>> = entries
         .par_iter()
         .map(|&e| (e, internal_callees(code, calls, stops, e)))
@@ -1186,25 +1209,37 @@ fn analyze_callees_first(
     }
     let mut fns = BTreeMap::new();
     let mut summaries = Summaries::default();
+    let mut effects = BTreeMap::new();
     for level in levels {
-        let done: Vec<Vec<(usize, FnInfo, Writes)>> = level
+        let done: Vec<Analysed> = level
             .par_iter()
             .map(|&c| {
                 let (members, cyclic) = &components[c];
-                analyze_component(code, calls, stops, members, *cyclic, &summaries)
+                analyze_component(code, calls, stops, members, *cyclic, &summaries, &effects)
             })
             .collect();
-        for (e, info, w) in done.into_iter().flatten() {
-            fns.insert(e, info);
-            summaries.insert(e, w);
+        for component in done {
+            for (e, info, w) in component.functions {
+                fns.insert(e, info);
+                summaries.insert(e, w);
+            }
+            effects.extend(component.effects);
         }
     }
-    (fns, summaries)
+    (fns, summaries, effects)
 }
 
-/// Analyse the functions of one component of the call graph, given the summaries of those it
-/// calls. A cycle starts from writing nothing and is analysed again until its summaries stop
-/// changing, or, after `CYCLE_ROUNDS`, once more with them unknown.
+/// One component of the call graph, analysed: each function's entry, what was recorded in it, and
+/// what it writes; and the effects of those that have any.
+struct Analysed {
+    functions: Vec<(usize, FnInfo, Writes)>,
+    effects: BTreeMap<usize, Effects>,
+}
+
+/// Analyse the functions of one component of the call graph, given the summaries and effects of
+/// those it calls. A cycle starts from writing nothing and is analysed again until its summaries
+/// stop changing, or, after `CYCLE_ROUNDS`, once more with them unknown. The effects are worked
+/// out from the analysis that settles (see `effects::of_component`): no analysis reads them.
 fn analyze_component(
     code: &Code,
     calls: &Calls,
@@ -1212,7 +1247,8 @@ fn analyze_component(
     members: &[usize],
     cyclic: bool,
     done: &Summaries,
-) -> Vec<(usize, FnInfo, Writes)> {
+    done_effects: &BTreeMap<usize, Effects>,
+) -> Analysed {
     let analyze = |own: &Summaries| {
         let lookup = |t: usize| own.get(&t).or_else(|| done.get(&t));
         let infos: Vec<FnInfo> = members
@@ -1230,27 +1266,43 @@ fn analyze_component(
             .collect();
         (infos, next)
     };
-    let mut own: Summaries = members.iter().map(|&m| (m, Writes::default())).collect();
-    for _ in 0..CYCLE_ROUNDS {
-        let (infos, next) = analyze(&own);
-        if !cyclic || next == own {
-            return members
-                .iter()
-                .copied()
-                .zip(infos)
-                .map(|(m, info)| (m, info, next[&m].clone()))
-                .collect();
+    let settled = || {
+        let mut own: Summaries = members.iter().map(|&m| (m, Writes::default())).collect();
+        for _ in 0..CYCLE_ROUNDS {
+            let (infos, next) = analyze(&own);
+            if !cyclic || next == own {
+                return (infos, next);
+            }
+            own = next;
         }
-        own = next;
-    }
-    let unknown: Summaries = members.iter().map(|&m| (m, Writes::Unknown)).collect();
-    let (infos, _) = analyze(&unknown);
-    members
+        let unknown: Summaries = members.iter().map(|&m| (m, Writes::Unknown)).collect();
+        (analyze(&unknown).0, unknown)
+    };
+    let (infos, writes) = settled();
+    let functions: Vec<effects::Function> = members
         .iter()
-        .copied()
-        .zip(infos)
-        .map(|(m, info)| (m, info, Writes::Unknown))
-        .collect()
+        .zip(&infos)
+        .map(|(&entry, info)| effects::Function {
+            entry,
+            body: &info.body_effects,
+            calls: info
+                .raw
+                .calls
+                .iter()
+                .flat_map(|(&site, states)| states.iter().map(move |c| (site, c)))
+                .collect(),
+        })
+        .collect();
+    let effects = effects::of_component(&functions, cyclic, calls, done_effects);
+    Analysed {
+        functions: members
+            .iter()
+            .copied()
+            .zip(infos)
+            .map(|(m, info)| (m, info, writes[&m].clone()))
+            .collect(),
+        effects,
+    }
 }
 
 /// The internal functions the body entered at `entry` calls. What a function reaches does not
@@ -1807,7 +1859,7 @@ mod tests {
         let (code, r) = snaps(&prog, &[0], true);
         let w = &r.snapshots[&at_slot(&code, 5)];
         assert_eq!(
-            one(&w.calls[&at_slot(&code, 8)]).raw,
+            one(&w.calls[&at_slot(&code, 8)]).raw.regs,
             on_entry().with(R8, Val::Entry(R2, Offset::at(0)))
         );
         // Resolved through the caller, r2 and r3 are the constants it passed.
@@ -1831,7 +1883,7 @@ mod tests {
         let (code, r) = snaps(&prog, &[0], true);
         let w = &r.snapshots[&at_slot(&code, 2)];
         assert_eq!(
-            one(&w.calls[&at_slot(&code, 3)]).raw,
+            one(&w.calls[&at_slot(&code, 3)]).raw.regs,
             on_entry().with(R2, Val::Entry(R2, Offset::at(8)))
         );
     }
@@ -2689,8 +2741,7 @@ mod tests {
         code.model_alu = true;
         let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
         let r = analyze_range(&code, &calls, &[0].into());
-        let found = effects::summaries(&r.snapshots, &calls);
-        assert_eq!(found[&0], compared([R1, R3], Len::Reg(R2)));
+        assert_eq!(r.effects[&0], compared([R1, R3], Len::Reg(R2)));
     }
 
     #[test]
@@ -2745,7 +2796,6 @@ mod tests {
         code.model_alu = true;
         let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
         let r = analyze_range(&code, &calls, &[0].into());
-        let comparators = effects::summaries(&r.snapshots, &calls);
         let id = precompile::LocatedId {
             r: &precompile::REFS[1],
             addresses: BTreeSet::new(),
@@ -2753,7 +2803,7 @@ mod tests {
             in_file: false,
         };
         assert_eq!(id.r.name, precompile::RefName::Secp256k1Precompile);
-        let facts = precompile::region_facts(&id, &r.snapshots, &calls, &comparators, &[]);
+        let facts = precompile::region_facts(&id, &r.snapshots, &calls, &r.effects, &[]);
         assert_eq!(facts.compared_sites, 1);
         assert_eq!(precompile::rule_for(&facts, 0), Rule::IdCompared);
     }

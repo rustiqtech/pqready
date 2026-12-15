@@ -75,7 +75,7 @@ pub fn invokes(
             // Each set of paths on which the memory is the calling function's own.
             let mut targets = Vec::new();
             for c in states {
-                for &m in invoked.iter().filter(|m| m.through_call(c).is_none()) {
+                for &m in invoked.iter().filter(|m| m.through_call(&c.raw).is_none()) {
                     let keys = effects::keys_at(c, m, regions);
                     let target = if keys.is_empty() {
                         unknown(c, m)
@@ -127,7 +127,7 @@ fn unknown(c: &AtCall, m: ArgMemory) -> Target {
 mod tests {
     use super::*;
     use crate::constprop;
-    use crate::constprop::{ConstSet, Pointers};
+    use crate::constprop::{ConstSet, Pointers, RawCall};
     use crate::effects::Len;
     use crate::registers::*;
     use crate::sbpf::{self, RelocCalls, classify_calls};
@@ -171,9 +171,11 @@ mod tests {
                     _ => None,
                 });
                 let call = AtCall {
-                    raw,
+                    raw: RawCall {
+                        regs: raw,
+                        slots: slots.into_iter().collect(),
+                    },
                     regs: resolved,
-                    slots: slots.into_iter().collect(),
                 };
                 fs.calls.insert(site, [call].into());
                 calls.insert(site, callee);
@@ -433,12 +435,11 @@ mod tests {
         let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
         let roots = [0].into();
         let r = constprop::analyze_range(&code, &calls, &roots);
-        let summaries = effects::summaries(&r.snapshots, &calls);
         let found = invokes(
             &code,
             &r.snapshots,
             &calls,
-            &summaries,
+            &r.effects,
             &roots,
             Some(0),
             &[],

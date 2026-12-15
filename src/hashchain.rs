@@ -76,9 +76,9 @@ pub fn chain_steps(
 /// be ruled out.
 fn feeds_back_alone(fs: &FnSnapshots, c: &AtCall, body: &BTreeSet<usize>, d: Digest) -> bool {
     let (Some(array), Some(n), Some(out)) = (
-        effects::place_at(c, d.slices),
-        d.slices.len.at(c),
-        effects::place_at(c, d.output),
+        effects::place_at(&c.raw, d.slices),
+        d.slices.len.at(&c.raw),
+        effects::place_at(&c.raw, d.output),
     ) else {
         return false;
     };
@@ -168,7 +168,7 @@ pub fn confidence(steps: &[ChainStep]) -> Option<Confidence> {
 mod tests {
     use super::*;
     use crate::constprop::{ConstSet, Val::Entry};
-    use crate::constprop::{Offset, PerState, Store};
+    use crate::constprop::{Offset, PerState, RawCall, Store};
     use crate::registers::*;
     use crate::sbpf::Call;
     use Val::{Loaded, Stack, Unknown};
@@ -195,8 +195,10 @@ mod tests {
     ) -> (Code, BTreeMap<usize, FnSnapshots>, Calls) {
         let mut fs = FnSnapshots::default();
         let call = AtCall {
-            raw: regs,
-            slots: slots.iter().cloned().collect(),
+            raw: RawCall {
+                regs,
+                slots: slots.iter().cloned().collect(),
+            },
             ..AtCall::default()
         };
         fs.calls.insert(5, [call].into());

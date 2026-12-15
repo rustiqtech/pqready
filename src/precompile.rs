@@ -226,8 +226,8 @@ impl IdFacts {
     }
 }
 
-/// Facts for `id` in one code region. Called in scan_elf's region loop, after `analyze_range` and
-/// `effects::summaries`.
+/// Facts for `id` in one code region. Called in scan_elf's region loop, after `analyze_range`;
+/// `summaries` are its effects (`RangeResult::effects`).
 pub fn region_facts(
     id: &LocatedId,
     snapshots: &BTreeMap<usize, FnSnapshots>,
@@ -526,7 +526,7 @@ pub fn confidence(v: &IdVerdict, sysvar_compared: bool) -> Option<Confidence> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::constprop::{Offset, Pointers};
+    use crate::constprop::{Offset, Pointers, RawCall};
     use crate::effects::Effect;
     use crate::registers::*;
 
@@ -559,9 +559,11 @@ mod tests {
     ) -> (BTreeMap<usize, FnSnapshots>, Calls) {
         let mut fs = FnSnapshots::default();
         let call = AtCall {
-            raw,
+            raw: RawCall {
+                regs: raw,
+                slots: slots.iter().cloned().collect(),
+            },
             regs: resolved,
-            slots: slots.iter().cloned().collect(),
         };
         fs.calls.insert(5, [call].into());
         ([(0, fs)].into(), [(5, callee)].into_iter().collect())

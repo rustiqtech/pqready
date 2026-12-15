@@ -3,21 +3,20 @@
 //!
 //! A syscall's effects are known (`syscall_effects`). A function's own body adds those it shows
 //! (`body_effects`), and each call passes its callee's effects up, translated through the
-//! registers at the call (`ArgMemory::through_call`). `summaries` puts these together for every
-//! function, callee first. `keys_at` reads the keys argument memory holds at a call.
+//! registers at the call (`ArgMemory::through_call`). `of_component` puts these together for the
+//! functions of one component of the call graph, as `constprop` analyses them callee first.
+//! `keys_at` reads the keys argument memory holds at a call.
 //!
 //! The effects are comparisons, which precompile ID checks are made of; invocations, whose
 //! memory holds the invoked program's ID; and hashing, of which hash chains are made.
 
 use crate::{
-    constprop::{AtCall, ConstSet, FnSnapshots, Offset, Place, Pointers, RawSnapshots, Val},
+    constprop::{AtCall, ConstSet, Offset, Place, Pointers, RawCall, RawSnapshots, Val},
     join::{Join, Merge},
     regions::{self, DataRegion},
     registers::{R1, R2, R3, Reg},
     sbpf::{Call, Calls},
-    writes,
 };
-use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -112,7 +111,7 @@ impl Digest {
 
     /// This digest, a callee's, in terms of the calling function's own registers: both the
     /// descriptors and the output reached from them (`ArgMemory::located_through`).
-    fn through_call(self, c: &AtCall) -> Option<Digest> {
+    fn through_call(self, c: &RawCall) -> Option<Digest> {
         Some(Digest {
             slices: self.slices.located_through(c)?,
             output: self.output.located_through(c)?,
@@ -149,7 +148,7 @@ impl Effect {
 
     /// This effect, a callee's, in terms of the calling function's own registers (`regs` at the
     /// call); None where those do not reach it.
-    fn through_call(self, c: &AtCall) -> Option<Effect> {
+    fn through_call(self, c: &RawCall) -> Option<Effect> {
         match self {
             Effect::Compares(m) => m.through_call(c).map(Effect::Compares),
             Effect::Invokes(m) => m.through_call(c).map(Effect::Invokes),
@@ -235,16 +234,58 @@ pub fn syscall_effects(name: &str) -> Effects {
     }
 }
 
-/// Every function's effects in this code region: its own body's, and those of the calls it makes,
-/// translated through the registers at each call. Computed callee first, along the call graph's
-/// strongly connected components; the functions of a cycle again until none changes. A cycle can
-/// move a pointer on every pass, so there each function keeps one effect per kind, memory and
-/// length, widening offsets (`widen_into`), which ends the passes: the registers, `MAX_POINTERS`
-/// and the lengths seen are finite. Functions with no effects are left out.
+/// A function, as its effects are worked out: what its own body shows (`body_effects`), and each
+/// call it makes, once per state reaching it: the call instruction and what the callee is given.
+pub struct Function<'a> {
+    pub entry: usize,
+    pub body: &'a Effects,
+    pub calls: Vec<(usize, &'a RawCall)>,
+}
+
+/// The effects of the functions of one component of the call graph (see `writes::components`),
+/// given those of the functions it calls (`done`): each one's own body's, and its calls' on any
+/// path, translated through what each call is given (`Effect::through_call`). The functions of a
+/// cycle are worked out again until none changes. A cycle can move a pointer on every pass, so
+/// there each function keeps one effect per kind, memory and length, widening offsets
+/// (`widen_into`), which ends the passes: the registers, `MAX_POINTERS` and the lengths seen are
+/// finite. Functions with no effects are left out.
+pub fn of_component(
+    functions: &[Function],
+    cyclic: bool,
+    calls: &Calls,
+    done: &BTreeMap<usize, Effects>,
+) -> BTreeMap<usize, Effects> {
+    let mut found: BTreeMap<usize, Effects> = BTreeMap::new();
+    loop {
+        let mut changed = false;
+        for f in functions {
+            let callee = |t: usize| found.get(&t).or_else(|| done.get(&t));
+            let mut effects = own_and_passed(f, calls, &callee);
+            if cyclic {
+                let mut widened = found.get(&f.entry).cloned().unwrap_or_default();
+                widen_into(&mut widened, effects);
+                effects = widened;
+            }
+            if !effects.is_empty() && found.get(&f.entry) != Some(&effects) {
+                found.insert(f.entry, effects);
+                changed = true;
+            }
+        }
+        if !cyclic || !changed {
+            return found;
+        }
+    }
+}
+
+/// Every function's effects, worked out callee first as `constprop` does, from snapshots: for
+/// tests that make up their functions.
+#[cfg(test)]
 pub fn summaries(
-    snapshots: &BTreeMap<usize, FnSnapshots>,
+    snapshots: &BTreeMap<usize, crate::constprop::FnSnapshots>,
     calls: &Calls,
 ) -> BTreeMap<usize, Effects> {
+    use crate::writes;
+    use rustc_hash::FxHashMap;
     let entries: BTreeSet<usize> = snapshots.keys().copied().collect();
     let callees: FxHashMap<usize, Vec<usize>> = snapshots
         .iter()
@@ -262,24 +303,23 @@ pub fn summaries(
         .collect();
     let mut found: BTreeMap<usize, Effects> = BTreeMap::new();
     for (members, cyclic) in writes::components(&entries, &callees) {
-        loop {
-            let mut changed = false;
-            for e in &members {
-                let mut effects = own_and_passed(&snapshots[e], calls, &found);
-                if cyclic {
-                    let mut widened = found.get(e).cloned().unwrap_or_default();
-                    widen_into(&mut widened, effects);
-                    effects = widened;
+        let functions: Vec<Function> = members
+            .iter()
+            .map(|&entry| {
+                let fs = &snapshots[&entry];
+                Function {
+                    entry,
+                    body: &fs.body_effects,
+                    calls: fs
+                        .calls
+                        .iter()
+                        .flat_map(|(&site, states)| states.iter().map(move |c| (site, &c.raw)))
+                        .collect(),
                 }
-                if !effects.is_empty() && found.get(e) != Some(&effects) {
-                    found.insert(*e, effects);
-                    changed = true;
-                }
-            }
-            if !cyclic || !changed {
-                break;
-            }
-        }
+            })
+            .collect();
+        let component = of_component(&functions, cyclic, calls, &found);
+        found.extend(component);
     }
     found
 }
@@ -301,22 +341,34 @@ fn widen_into(summary: &mut Effects, effects: Effects) {
 /// The effects of the call at `site`, in the callee's terms: a syscall's, or an internal
 /// function's from `summaries`.
 pub fn at_call(calls: &Calls, summaries: &BTreeMap<usize, Effects>, site: usize) -> Effects {
+    callee_effects(calls, site, &|t| summaries.get(&t))
+}
+
+/// The effects of the call at `site`, in the callee's terms: a syscall's, or an internal
+/// function's from `callee`.
+fn callee_effects<'a>(
+    calls: &Calls,
+    site: usize,
+    callee: &dyn Fn(usize) -> Option<&'a Effects>,
+) -> Effects {
     match calls.get(&site) {
         Some(Call::Syscall { name, .. }) => syscall_effects(name),
-        Some(Call::Internal(i)) => summaries.get(i).cloned().unwrap_or_default(),
+        Some(Call::Internal(i)) => callee(*i).cloned().unwrap_or_default(),
         _ => Effects::new(),
     }
 }
 
-/// A function's effects: its body's, and its calls' on any path, in its own terms; `found` gives
+/// A function's effects: its body's, and its calls' on any path, in its own terms; `callee` gives
 /// callees'.
-fn own_and_passed(fs: &FnSnapshots, calls: &Calls, found: &BTreeMap<usize, Effects>) -> Effects {
-    let mut effects = fs.body_effects.clone();
-    for (&site, states) in &fs.calls {
-        let callee = at_call(calls, found, site);
-        for c in states {
-            effects.extend(callee.iter().filter_map(|e| e.through_call(c)));
-        }
+fn own_and_passed<'a>(
+    f: &Function,
+    calls: &Calls,
+    callee: &dyn Fn(usize) -> Option<&'a Effects>,
+) -> Effects {
+    let mut effects = f.body.clone();
+    for &(site, c) in &f.calls {
+        let passed = callee_effects(calls, site, callee);
+        effects.extend(passed.iter().filter_map(|e| e.through_call(c)));
     }
     effects
 }
@@ -338,8 +390,8 @@ impl ArgMemory {
     /// of such memory (`through_stack`). The length is fixed, a constant at the call, or another
     /// of the caller's registers. None where the caller's registers do not reach it, or the path
     /// would follow more pointers than `Pointers` holds.
-    pub fn through_call(self, c: &AtCall) -> Option<ArgMemory> {
-        let (reg, pointers, offset) = match &c.raw[self.reg] {
+    pub fn through_call(self, c: &RawCall) -> Option<ArgMemory> {
+        let (reg, pointers, offset) = match &c[self.reg] {
             Val::Stack(k) => self.through_stack(c, k.exact()?)?,
             held => behind(held, self.pointers, self.offset)?,
         };
@@ -355,8 +407,8 @@ impl ArgMemory {
     /// address matters, not what the memory holds when the call is made: memory the callee writes,
     /// or descriptors of memory it reads. Only `behind`: a copy on the caller's stack is not the
     /// memory copied.
-    fn located_through(self, c: &AtCall) -> Option<ArgMemory> {
-        let (reg, pointers, offset) = behind(&c.raw[self.reg], self.pointers, self.offset)?;
+    fn located_through(self, c: &RawCall) -> Option<ArgMemory> {
+        let (reg, pointers, offset) = behind(&c[self.reg], self.pointers, self.offset)?;
         Some(ArgMemory {
             reg,
             pointers,
@@ -372,7 +424,7 @@ impl ArgMemory {
     /// - without, a copy: 8-byte slots each holding 8 bytes the caller loaded from consecutive
     ///   offsets of memory it reaches from one register, over the whole fixed length. The memory is
     ///   then that one, as it was when loaded.
-    fn through_stack(self, c: &AtCall, k: i64) -> Option<(Reg, Pointers, Offset)> {
+    fn through_stack(self, c: &RawCall, k: i64) -> Option<(Reg, Pointers, Offset)> {
         if let Some((first, rest)) = self.pointers.split_first() {
             let pointer = c.slot(Place::Frame(Offset::at(k.checked_add(first)?)))?;
             return behind(&pointer, rest, self.offset);
@@ -427,10 +479,10 @@ fn behind(held: &Val, pointers: Pointers, offset: Offset) -> Option<(Reg, Pointe
 impl Len {
     /// This length, a callee's, in terms of the calling function's own registers: fixed, a
     /// constant at call `c`, or another of the caller's registers.
-    fn through_call(self, c: &AtCall) -> Option<Len> {
+    fn through_call(self, c: &RawCall) -> Option<Len> {
         Some(match self {
             Len::Fixed(n) => Len::Fixed(n),
-            Len::Reg(r) => match &c.raw[r] {
+            Len::Reg(r) => match &c[r] {
                 Val::Entry(i, Offset::ZERO) => Len::Reg(*i),
                 v => Len::Fixed(v.single()?),
             },
@@ -438,18 +490,18 @@ impl Len {
     }
 
     /// This length, a callee's, at call `c`: fixed, or the one constant its register holds.
-    pub fn at(self, c: &AtCall) -> Option<i64> {
+    pub fn at(self, c: &RawCall) -> Option<i64> {
         match self {
             Len::Fixed(n) => Some(n),
-            Len::Reg(r) => c.raw[r].single(),
+            Len::Reg(r) => c[r].single(),
         }
     }
 }
 
 /// Where argument memory `m`, a callee's, starts at call `c`, as a place the calling function
 /// names: the register's place, then each pointer read from the stack slot it is in.
-pub fn place_at(c: &AtCall, m: ArgMemory) -> Option<Place> {
-    let mut place = c.raw[m.reg].place()?;
+pub fn place_at(c: &RawCall, m: ArgMemory) -> Option<Place> {
+    let mut place = c[m.reg].place()?;
     for &at in m.pointers.as_slice() {
         place = c.slot(place.offset(i64::from(at)))?.place()?;
     }
@@ -613,8 +665,8 @@ fn unrolled_compared_args(raw: &RawSnapshots) -> ComparedArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::constprop::ConstSet;
     use crate::constprop::Offset;
+    use crate::constprop::{ConstSet, FnSnapshots};
     use crate::registers::*;
     use Val::Entry;
 
@@ -643,7 +695,10 @@ mod tests {
             let mut f = FnSnapshots::default();
             for (site, callee, regs) in sites.iter().cloned() {
                 let call = AtCall {
-                    raw: regs,
+                    raw: RawCall {
+                        regs,
+                        ..RawCall::default()
+                    },
                     ..AtCall::default()
                 };
                 f.calls.insert(site, [call].into());
