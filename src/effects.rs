@@ -13,7 +13,7 @@ use crate::{
     constprop::{AtCall, ConstSet, FnSnapshots, Offset, Place, RawSnapshots, Val},
     join::{Join, Merge},
     regions::{self, DataRegion},
-    registers::{R1, R2, R3, Reg, Regs},
+    registers::{R1, R2, R3, Reg},
     sbpf::{Call, Calls},
     writes,
 };
@@ -67,10 +67,10 @@ impl Effect {
 
     /// This effect, a callee's, in terms of the calling function's own registers (`regs` at the
     /// call); None where those do not reach it.
-    fn through_call(self, regs: &Regs<Val>) -> Option<Effect> {
+    fn through_call(self, c: &AtCall) -> Option<Effect> {
         match self {
-            Effect::Compares(m) => m.through_call(regs).map(Effect::Compares),
-            Effect::Invokes(m) => m.through_call(regs).map(Effect::Invokes),
+            Effect::Compares(m) => m.through_call(c).map(Effect::Compares),
+            Effect::Invokes(m) => m.through_call(c).map(Effect::Invokes),
         }
     }
 }
@@ -209,7 +209,7 @@ fn own_and_passed(fs: &FnSnapshots, calls: &Calls, found: &BTreeMap<usize, Effec
     for (&site, states) in &fs.calls {
         let callee = at_call(calls, found, site);
         for c in states {
-            effects.extend(callee.iter().filter_map(|e| e.through_call(&c.raw)));
+            effects.extend(callee.iter().filter_map(|e| e.through_call(c)));
         }
     }
     effects
@@ -229,27 +229,33 @@ impl ArgMemory {
         })
     }
 
-    /// This memory, a callee's, in terms of the calling function's own registers (`regs` at the
-    /// call): register `reg` holds one of the caller's, or what it points to, and the length is
-    /// fixed, a constant at the call, or another of the caller's registers. None where the caller's
-    /// registers do not reach it.
-    pub fn through_call(self, regs: &Regs<Val>) -> Option<ArgMemory> {
-        // The caller's register and pointer loads reaching the callee's, and the offset to add: a
-        // pointer moved before the call moves the memory, unless the callee loads through it first.
-        let (reg, load, moved) = match regs[self.reg] {
-            Val::Entry(i, o) if self.derefs == 0 => (i, 0, o),
-            Val::Entry(i, Offset::ZERO) => (i, 0, Offset::ZERO),
-            Val::Loaded(Place::Arg(i, Offset::ZERO), 8) => (i, 1, Offset::ZERO),
-            _ => return None,
+    /// This memory, a callee's, in terms of the calling function's own registers, given what call
+    /// `c` is given: register `reg` holds one of the caller's, or what it points to; or it holds
+    /// the caller's stack address, where the caller keeps a pointer into its own argument memory or
+    /// a copy of it (`through_stack`). The length is fixed, a constant at the call, or another of
+    /// the caller's registers. None where the caller's registers do not reach it.
+    pub fn through_call(self, c: &AtCall) -> Option<ArgMemory> {
+        let (reg, derefs, offset) = match c.raw[self.reg] {
+            Val::Stack(k) => self.through_stack(c, k.exact()?)?,
+            ref v => {
+                // The caller's register and pointer loads reaching the callee's, and the offset to
+                // add: a pointer moved before the call moves the memory, unless the callee loads
+                // through it first.
+                let (reg, load, moved) = match *v {
+                    Val::Entry(i, o) if self.derefs == 0 => (i, 0, o),
+                    Val::Entry(i, Offset::ZERO) => (i, 0, Offset::ZERO),
+                    Val::Loaded(Place::Arg(i, Offset::ZERO), 8) => (i, 1, Offset::ZERO),
+                    _ => return None,
+                };
+                (reg, self.derefs + load, self.offset + moved)
+            }
         };
-        let derefs = self.derefs + load;
         if derefs > MAX_DEREFS {
             return None;
         }
-        let offset = self.offset + moved;
         let len = match self.len {
             Len::Fixed(n) => Len::Fixed(n),
-            Len::Reg(r) => match &regs[r] {
+            Len::Reg(r) => match &c.raw[r] {
                 Val::Entry(i, Offset::ZERO) => Len::Reg(*i),
                 v => Len::Fixed(v.single()?),
             },
@@ -260,6 +266,40 @@ impl ArgMemory {
             offset,
             len,
         })
+    }
+
+    /// This memory, where the callee's register holds the caller's stack address `k`, as the
+    /// caller's register, pointer loads and offset, read from the stack slots known at call `c`:
+    /// - with a pointer load, the pointer the slot at `k` holds: the caller's own register plus an
+    ///   offset, or a pointer it loaded through one;
+    /// - without, a copy: 8-byte slots each holding 8 bytes the caller loaded from consecutive
+    ///   offsets of one register's memory, over the whole fixed length. The memory is then that
+    ///   register's, as it was when loaded.
+    fn through_stack(self, c: &AtCall, k: i64) -> Option<(Reg, u8, Offset)> {
+        if self.derefs > 0 {
+            // The callee's first load reads the slot at `k`; its other loads go on from there.
+            return match c.slot(Place::Frame(Offset::at(k)))? {
+                Val::Entry(i, o) if self.derefs == 1 => Some((i, 0, self.offset + o)),
+                Val::Entry(i, Offset::ZERO) => Some((i, self.derefs - 1, self.offset)),
+                Val::Loaded(Place::Arg(i, Offset::ZERO), 8) => Some((i, self.derefs, self.offset)),
+                _ => None,
+            };
+        }
+        let Len::Fixed(n) = self.len else {
+            return None;
+        };
+        if n <= 0 || n % 8 != 0 {
+            return None;
+        }
+        let start = k.checked_add(self.offset.exact()?)?;
+        let copied = |j: i64| match c.slot(Place::Frame(Offset::at(start + 8 * j)))? {
+            Val::Loaded(Place::Arg(i, o), 8) => Some((i, o.exact()? - 8 * j)),
+            _ => None,
+        };
+        let (reg, from) = copied(0)?;
+        (1..n / 8)
+            .all(|j| copied(j) == Some((reg, from)))
+            .then_some((reg, 0, Offset::at(from)))
     }
 }
 

@@ -75,7 +75,7 @@ pub fn invokes(
             // Each set of paths on which the memory is the calling function's own.
             let mut targets = Vec::new();
             for c in states {
-                for &m in invoked.iter().filter(|m| m.through_call(&c.raw).is_none()) {
+                for &m in invoked.iter().filter(|m| m.through_call(c).is_none()) {
                     let keys = effects::keys_at(c, m, regions);
                     let target = if keys.is_empty() {
                         unknown(c, m)
@@ -234,6 +234,65 @@ mod tests {
         let regs = regs![R1 => Val::Stack(Offset::at(-96))];
         let site = (5, syscall("sol_invoke_signed_rust"), regs, slots.collect());
         assert_eq!(found(&[(0, vec![site])], &[0], Some(0)), [keys(0x1028)]);
+    }
+
+    /// The invocation of a program whose ID is the entrypoint's input at `offset`.
+    fn input_at(offset: i64) -> Invoke {
+        let id = ArgMemory {
+            reg: R1,
+            derefs: 0,
+            offset: Offset::at(offset),
+            len: Len::Fixed(32),
+        };
+        Invoke {
+            address: 0x1000,
+            target: Target::Input(id),
+        }
+    }
+
+    #[test]
+    fn a_pointer_into_the_input_on_the_stack_is_the_input() {
+        // The C instruction at -40 points to r1 + 8: the entrypoint's input, 8 bytes on.
+        let (regs, slots) = c_instruction(Val::Entry(R1, Offset::at(8)));
+        let site = (5, syscall("sol_invoke_signed_c"), regs, slots);
+        assert_eq!(found(&[(0, vec![site])], &[0], Some(0)), [input_at(8)]);
+    }
+
+    #[test]
+    fn an_id_copied_from_the_input_to_the_stack_is_the_input() {
+        // The Rust instruction at -96: its ID, in the slots from -48, copied 8 bytes at a time
+        // from r1 + 16 onwards.
+        let copy = |shift: i64, size: u8| {
+            let loaded = |j: i64| Val::Loaded(Place::Arg(R1, Offset::at(16 + 8 * j + shift)), size);
+            (0..4)
+                .map(move |j| (-48 + 8 * j, loaded(j)))
+                .collect::<Vec<_>>()
+        };
+        let regs = regs![R1 => Val::Stack(Offset::at(-96))];
+        let site = |slots| vec![(5, syscall("sol_invoke_signed_rust"), regs.clone(), slots)];
+        assert_eq!(
+            found(&[(0, site(copy(0, 8)))], &[0], Some(0)),
+            [input_at(16)]
+        );
+        // Single bytes loaded, or the last slot from elsewhere, are no copy of 32 bytes.
+        let bytes = found(&[(0, site(copy(0, 1)))], &[0], Some(0));
+        assert!(matches!(
+            bytes[..],
+            [Invoke {
+                target: Target::Unknown { .. },
+                ..
+            }]
+        ));
+        let mut gap = copy(0, 8);
+        gap[3].1 = Val::Loaded(Place::Arg(R1, Offset::at(0)), 8);
+        let gap = found(&[(0, site(gap))], &[0], Some(0));
+        assert!(matches!(
+            gap[..],
+            [Invoke {
+                target: Target::Unknown { .. },
+                ..
+            }]
+        ));
     }
 
     #[test]
