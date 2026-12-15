@@ -1178,10 +1178,6 @@ pub fn analyze_range(code: &Code, calls: &Calls, roots: &BTreeSet<usize>) -> Ran
 /// What each function's callers see of it, keyed by its entry instruction (see `effects::Summary`).
 pub type Summaries = FxHashMap<usize, Summary>;
 
-/// Rounds the functions of a call cycle get for their summaries to settle, before they are taken to
-/// write memory not told apart.
-const CYCLE_ROUNDS: usize = 8;
-
 /// Analyse every function callee first, so that each call forgets only what its callee writes and
 /// takes up its other effects (see `effects`). Components of the call graph at the same level (one
 /// above the highest component they call) do not depend on each other, and are analysed in
@@ -1235,9 +1231,9 @@ fn analyze_callees_first(
 }
 
 /// Analyse the functions of one component of the call graph, given the summaries of those it
-/// calls, and summarise them (`summarize`). A cycle starts from doing nothing and is analysed
-/// again until its summaries stop changing, or, after `CYCLE_ROUNDS`, once more with them writing
-/// memory not told apart.
+/// calls, and summarise them (`summarize`). A cycle starts from doing nothing, and is analysed again
+/// with what the last round found until its summaries stop changing, each round's joined with the
+/// last's (`Summary::joined`).
 fn analyze_component(
     code: &Code,
     calls: &Calls,
@@ -1253,27 +1249,32 @@ fn analyze_component(
             .map(|&m| analyze_function(code, calls, stops, m, &lookup))
             .collect()
     };
-    let summarize = |infos: &[FnInfo]| summarize(members, infos, cyclic, calls, done);
     let mut own: Summaries = members.iter().map(|&m| (m, Summary::default())).collect();
-    for _ in 0..CYCLE_ROUNDS {
+    let mut round = 0;
+    loop {
+        round += 1;
         let infos = analyze(&own);
-        let next = summarize(&infos);
-        if !cyclic || next == own {
+        let mut found = summarize(members, &infos, cyclic, calls, done);
+        if !cyclic {
+            return with_summaries(members, infos, &found);
+        }
+        let next: Summaries = if round == 1 {
+            found
+        } else {
+            let widen = round > members.len();
+            members
+                .iter()
+                .map(|m| {
+                    let found = found.remove(m).unwrap_or_default();
+                    (*m, own[m].joined(found, widen))
+                })
+                .collect()
+        };
+        if next == own {
             return with_summaries(members, infos, &next);
         }
         own = next;
     }
-    let unknown: Summaries = members
-        .iter()
-        .map(|&m| (m, Summary::unknown().clone()))
-        .collect();
-    let infos = analyze(&unknown);
-    let mut found = summarize(&infos);
-    for summary in found.values_mut() {
-        summary.effects.insert(effects::WRITES_UNKNOWN);
-        *summary = Summary::new(std::mem::take(&mut summary.effects), &Values::new());
-    }
-    with_summaries(members, infos, &found)
 }
 
 /// The summaries of the functions `members` of one component of the call graph, from what was

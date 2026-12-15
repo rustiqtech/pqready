@@ -239,6 +239,20 @@ impl Summary {
         Summary { effects, values }
     }
 
+    /// This summary, from a cycle's last round, and `found`, from this one, as one: the effects
+    /// any path shows added to, widened past the first rounds (`widen`, see `grown`); the values
+    /// every path leaves, only those both leave. The effects only grow, to their widened bounds,
+    /// and the values only shrink, so the rounds end.
+    pub fn joined(&self, found: Summary, widen: bool) -> Summary {
+        let values: Values = self
+            .values
+            .iter()
+            .filter(|(key, v)| found.values.get(key) == Some(v))
+            .map(|(&key, &v)| (key, v))
+            .collect();
+        Summary::new(grown(&self.effects, found.effects, widen), &values)
+    }
+
     /// The summary of a call to anything not known: it may write memory not told apart.
     pub fn unknown() -> &'static Summary {
         &UNKNOWN
@@ -386,14 +400,8 @@ pub struct Function<'a> {
 /// The effects of the functions of one component of the call graph (see `callgraph::components`),
 /// given those of the functions it calls (`done`): each one's own body's, and its calls' on any
 /// path, translated through what each call is given (`Effect::through_call`), the memory written
-/// settled (`settle_writes`).
-///
-/// The functions of a cycle are worked out again until none changes, each pass adding to what the
-/// last found. As many passes as the cycle has functions take every effect around it once; past
-/// those, a cycle can move a pointer or write further on every pass, so each function keeps one
-/// effect per kind, memory and length, widening offsets (`widen_into`), and the hull of what it
-/// writes through each base, widened (`widen_writes`). That ends the passes: the registers,
-/// `MAX_POINTERS` and the lengths seen are finite.
+/// settled (`settle_writes`). The functions of a cycle are worked out again until none changes,
+/// each pass adding to what the last found (`grown`).
 pub fn of_component<'a>(
     functions: &[Function],
     cyclic: bool,
@@ -407,16 +415,7 @@ pub fn of_component<'a>(
             let callee = |t: usize| found.get(&t).or_else(|| done(t));
             let mut effects = own_and_passed(f, calls, &callee);
             if cyclic && let Some(last) = found.get(&f.entry) {
-                let mut next = last.clone();
-                if pass > functions.len() {
-                    widen_into(&mut next, effects);
-                    settle_writes(&mut next);
-                    widen_writes(last, &mut next);
-                } else {
-                    next.extend(effects);
-                    settle_writes(&mut next);
-                }
-                effects = next;
+                effects = grown(last, effects, pass > functions.len());
             }
             if found.get(&f.entry) != Some(&effects) {
                 found.insert(f.entry, effects);
@@ -474,6 +473,25 @@ pub fn summaries(
         found.extend(component);
     }
     found
+}
+
+/// `last`, the effects found on the last pass or round, with `found`'s added: as many passes as a
+/// cycle has functions take every effect around it once, and past those (`widen`) a cycle can
+/// move a pointer or write further every time, so each function keeps one effect per kind, memory
+/// and length, widening offsets (`widen_into`), and the hull of what it writes through each base,
+/// widened (`widen_writes`). That ends the passes: the registers, `MAX_POINTERS` and the lengths
+/// seen are finite.
+fn grown(last: &Effects, found: Effects, widen: bool) -> Effects {
+    let mut next = last.clone();
+    if widen {
+        widen_into(&mut next, found);
+        settle_writes(&mut next);
+        widen_writes(last, &mut next);
+    } else {
+        next.extend(found);
+        settle_writes(&mut next);
+    }
+    next
 }
 
 /// `effects` added to `summary`, each widening the one there it differs from only in offsets, if
@@ -1392,6 +1410,35 @@ mod tests {
                 (40, Len::Reg(R3)),
             ]),
             r1_writes(&[(0, Len::Fixed(8)), (16, Len::Unbounded)])
+        );
+    }
+
+    #[test]
+    fn rounds_joined_add_effects_and_keep_only_the_values_both_leave() {
+        let last = Summary::new(
+            r1_writes(&[(0, Len::Fixed(8))]),
+            &[((R1, 0), 1), ((R1, 8), 2)].into(),
+        );
+        let found = Summary::new(
+            r1_writes(&[(8, Len::Fixed(8))]),
+            &[((R1, 0), 1), ((R1, 8), 3)].into(),
+        );
+        let joined = last.joined(found, false);
+        assert_eq!(joined.effects, r1_writes(&[(0, Len::Fixed(16))]));
+        assert_eq!(joined.values, [((R1, 0), 1)].into());
+    }
+
+    #[test]
+    fn past_the_first_rounds_writes_growing_lose_their_bound() {
+        let last = Summary::new(r1_writes(&[(0, Len::Fixed(8))]), &Values::new());
+        let found = Summary::new(r1_writes(&[(0, Len::Fixed(16))]), &Values::new());
+        assert_eq!(
+            last.joined(found.clone(), false).effects,
+            r1_writes(&[(0, Len::Fixed(16))])
+        );
+        assert_eq!(
+            last.joined(found, true).effects,
+            r1_writes(&[(0, Len::Unbounded)])
         );
     }
 
