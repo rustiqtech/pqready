@@ -19,6 +19,7 @@
 //!   syscall yields a constant; otherwise the site counts as unknown.
 
 use crate::{
+    blocks,
     effects::{self, Effects},
     loops,
     registers::{R0, R1, R10, Reg, Regs},
@@ -718,28 +719,42 @@ pub fn analyze_function<'a>(
         slots: OrdMap::new(),
         args: OrdMap::new(),
     };
-    let mut state: FxHashMap<usize, State> = [(entry, init)].into_iter().collect();
-    let mut succ = Vec::new();
-    let mut work = BTreeSet::from([entry]);
-    while let Some(idx) = work.pop_first() {
+    let step = |idx: usize, st: &State| {
         let call = calls.get(&idx);
-        let writes = writes::writes_at(call, internal);
-        let out = transfer(&code.instrs[idx], &state[&idx], code, call, writes);
-        sbpf::successors(code, idx, &mut succ);
-        for &n in &succ {
-            match state.get_mut(&n) {
-                None => {
-                    state.insert(n, out.clone());
-                    work.insert(n);
-                }
+        transfer(
+            &code.instrs[idx],
+            st,
+            code,
+            call,
+            writes::writes_at(call, internal),
+        )
+    };
+    // The state on entry to each block, to a fixpoint: a block's states joined into its
+    // successors', blocks taken in reverse postorder.
+    let cfg = blocks::blocks(code, entry);
+    let mut state: Vec<Option<State>> = vec![None; cfg.instrs.len()];
+    state[0] = Some(init);
+    let mut work = BTreeSet::from([0]);
+    while let Some(b) = work.pop_first() {
+        let start = state[b]
+            .clone()
+            .expect("a block in the work list has a state");
+        let out = cfg.instrs[b].iter().fold(start, |st, &idx| step(idx, &st));
+        for &n in &cfg.succs[b] {
+            match &mut state[n] {
                 Some(cur) => {
                     if cur.join_into(&out) {
                         work.insert(n);
                     }
                 }
+                none => {
+                    *none = Some(out.clone());
+                    work.insert(n);
+                }
             }
         }
     }
+
     let mut info = FnInfo {
         reached: BTreeSet::new(),
         loops: BTreeMap::new(),
@@ -748,16 +763,29 @@ pub fn analyze_function<'a>(
         raw: Default::default(),
         exit_values: Values::new(),
     };
+    // Each block once more from its entry state, recording the state before each instruction.
+    let mut exits = Vec::new();
+    for (b, instrs) in cfg.instrs.iter().enumerate() {
+        let mut st = state[b].clone().expect("every block is reached");
+        for (n, &idx) in instrs.iter().enumerate() {
+            record(code, calls, idx, &st, &mut info.raw);
+            match calls.get(&idx) {
+                Some(Call::Syscall { .. }) => {
+                    info.syscall_r1.insert(idx, st.regs[R1].clone());
+                }
+                Some(Call::Internal(t)) => info.call_args.push((idx, *t, st.regs.clone())),
+                _ => {}
+            }
+            if matches!(code.instrs[idx].opc, sbpf::OP_EXIT | sbpf::OP_RETURN) {
+                exits.push(constant_args(&st));
+            }
+            if n + 1 < instrs.len() {
+                st = step(idx, &st);
+            }
+        }
+    }
     // Kept only where every exit has the same constant.
-    let mut exits = state
-        .iter()
-        .filter(|&(&idx, _)| matches!(code.instrs[idx].opc, sbpf::OP_EXIT | sbpf::OP_RETURN))
-        .map(|(_, s)| -> Values {
-            s.args
-                .iter()
-                .filter_map(|(&key, v)| Some((key, v.single()?)))
-                .collect()
-        });
+    let mut exits = exits.into_iter();
     if let Some(first) = exits.next() {
         info.exit_values = exits.fold(first, |kept, here| {
             kept.into_iter()
@@ -765,20 +793,17 @@ pub fn analyze_function<'a>(
                 .collect()
         });
     }
-
-    for (&idx, s) in &state {
-        info.reached.insert(idx);
-        record(code, calls, idx, s, &mut info.raw);
-        match calls.get(&idx) {
-            Some(Call::Syscall { .. }) => {
-                info.syscall_r1.insert(idx, s.regs[R1].clone());
-            }
-            Some(Call::Internal(t)) => info.call_args.push((idx, *t, s.regs.clone())),
-            _ => {}
-        }
-    }
+    info.reached = cfg.reached;
     info.loops = loops::natural_loops(code, entry, &info.reached);
     info
+}
+
+/// The 8-byte constants state `st` holds in argument memory.
+fn constant_args(st: &State) -> Values {
+    st.args
+        .iter()
+        .filter_map(|(&key, v)| Some((key, v.single()?)))
+        .collect()
 }
 
 #[derive(Debug)]

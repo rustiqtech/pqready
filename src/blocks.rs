@@ -1,0 +1,134 @@
+//! The basic blocks of one function: runs of instructions entered only at the first and left only
+//! after the last, in reverse postorder, so that a block comes after all its predecessors except
+//! along backward edges.
+
+use crate::loops;
+use crate::sbpf::{self, Code};
+use rustc_hash::FxHashMap;
+use std::collections::BTreeSet;
+
+/// One function's basic blocks, by position: the entry's first.
+pub struct Blocks {
+    /// Each block's instructions, in execution order.
+    pub instrs: Vec<Vec<usize>>,
+    /// Each block's successors, by position.
+    pub succs: Vec<Vec<usize>>,
+    /// The instructions reached from the entry.
+    pub reached: BTreeSet<usize>,
+}
+
+/// The basic blocks of the function entered at `entry`. An instruction starts a block if it is the
+/// entry, if it has more or fewer than one predecessor, or if its one predecessor has more than
+/// one successor.
+pub fn blocks(code: &Code, entry: usize) -> Blocks {
+    let mut succs: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+    let mut preds: FxHashMap<usize, u32> = FxHashMap::default();
+    let mut work = vec![entry];
+    let mut out = Vec::new();
+    while let Some(i) = work.pop() {
+        if succs.contains_key(&i) {
+            continue;
+        }
+        sbpf::successors(code, i, &mut out);
+        for &n in &out {
+            *preds.entry(n).or_default() += 1;
+            work.push(n);
+        }
+        succs.insert(i, out.clone());
+    }
+    let starts = |n: usize| n == entry || preds.get(&n) != Some(&1);
+    let mut leaders: BTreeSet<usize> = succs.keys().copied().filter(|&n| starts(n)).collect();
+    for s in succs.values().filter(|s| s.len() > 1) {
+        leaders.extend(s);
+    }
+
+    // Each block runs from its leader along single successors until the next leader.
+    let mut runs: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+    for &l in &leaders {
+        let mut run = vec![l];
+        while let [n] = succs[run.last().unwrap()][..]
+            && !leaders.contains(&n)
+        {
+            run.push(n);
+        }
+        runs.insert(l, run);
+    }
+    let next = |l: usize| -> Vec<usize> {
+        let mut s = succs[runs[&l].last().unwrap()].clone();
+        s.dedup();
+        s
+    };
+    let by_leader: FxHashMap<usize, Vec<usize>> = leaders.iter().map(|&l| (l, next(l))).collect();
+    let order = loops::reverse_postorder(entry, &by_leader);
+    let position: FxHashMap<usize, usize> =
+        order.iter().enumerate().map(|(p, &l)| (l, p)).collect();
+    Blocks {
+        succs: order
+            .iter()
+            .map(|l| by_leader[l].iter().map(|n| position[n]).collect())
+            .collect(),
+        instrs: order.iter().map(|l| runs.remove(l).unwrap()).collect(),
+        reached: succs.into_keys().collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Instructions from 8-byte encodings: opcode, registers, offset.
+    fn code(instrs: &[(u8, i16)]) -> Code {
+        let text: Vec<u8> = instrs
+            .iter()
+            .flat_map(|&(opc, off)| {
+                let [a, b] = off.to_le_bytes();
+                [opc, 0, a, b, 0, 0, 0, 0]
+            })
+            .collect();
+        Code::decode(&text, 0, 0)
+    }
+
+    const MOV: u8 = 0xb7;
+    const JA: u8 = 0x05;
+    const JEQ: u8 = 0x15;
+    const EXIT: u8 = 0x95;
+
+    #[test]
+    fn a_branch_and_a_loop_split_blocks_in_reverse_postorder() {
+        // 0 mov; 1 jeq +2 → 4; 2 mov; 3 ja -4 → 0; 4 exit.
+        let b = blocks(
+            &code(&[(MOV, 0), (JEQ, 2), (MOV, 0), (JA, -4), (EXIT, 0)]),
+            0,
+        );
+        assert_eq!(b.reached, (0..5).collect());
+        // The loop header 0..=1 first, then either branch; the back edge is the only edge to an
+        // earlier block.
+        assert_eq!(b.instrs[0], [0, 1]);
+        let mut rest = b.instrs[1..].to_vec();
+        rest.sort();
+        assert_eq!(rest, [vec![2, 3], vec![4]]);
+        let at = |first: usize| b.instrs.iter().position(|i| i[0] == first).unwrap();
+        assert_eq!(
+            b.succs[0].iter().copied().collect::<BTreeSet<_>>(),
+            [at(2), at(4)].into()
+        );
+        assert_eq!(b.succs[at(2)], [0]);
+        assert!(b.succs[at(4)].is_empty());
+    }
+
+    #[test]
+    fn a_jump_to_an_instruction_with_one_predecessor_continues_the_block() {
+        // 0 ja +1 → 2; 1 exit (not reached); 2 exit.
+        let b = blocks(&code(&[(JA, 1), (EXIT, 0), (EXIT, 0)]), 0);
+        assert_eq!(b.instrs, [vec![0, 2]]);
+        assert_eq!(b.reached, [0, 2].into());
+    }
+
+    #[test]
+    fn a_jump_to_the_next_instruction_starts_a_block_there() {
+        // 0 jeq +0 → 1, twice; 1 exit: one successor block, listed once.
+        let b = blocks(&code(&[(JEQ, 0), (EXIT, 0)]), 0);
+        assert_eq!(b.instrs, [vec![0], vec![1]]);
+        assert_eq!(b.succs, [vec![1], vec![]]);
+    }
+}

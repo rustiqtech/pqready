@@ -59,9 +59,9 @@ pub fn natural_loops(
     loops
 }
 
-/// Instructions reachable from `entry`, each after all its predecessors except along backward
-/// edges.
-fn reverse_postorder(entry: usize, succs: &FxHashMap<usize, Vec<usize>>) -> Vec<usize> {
+/// Nodes (instructions, or blocks by leading instruction) reachable from `entry`, each after all
+/// its predecessors except along backward edges.
+pub fn reverse_postorder(entry: usize, succs: &FxHashMap<usize, Vec<usize>>) -> Vec<usize> {
     let mut post = Vec::new();
     let mut seen = FxHashSet::from_iter([entry]);
     let mut stack = vec![(entry, 0usize)];

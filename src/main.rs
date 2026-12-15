@@ -8,6 +8,7 @@
 //!       --rpc https://api.mainnet.solana.com --labels labels.csv --sort-by authority_flagged_programs
 
 mod address;
+mod blocks;
 mod constprop;
 mod cpi;
 mod effects;
