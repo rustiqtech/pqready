@@ -468,9 +468,10 @@ fn forget_from(slots: &mut Slots, start: Offset, len: Option<i64>) {
 /// Forget what a call may write, from its callee's `effects` (see `Effect::written`) with the
 /// call's registers `regs`: the stack slots and argument-memory slots in the memory written, as a
 /// store there does. A callee has its own frame, so it reaches the caller's only through what it is
-/// given: where it may write memory not told apart, or behind a pointer, everything from each stack
-/// address it is given, and every argument-memory slot. A write through an address neither on the
-/// stack nor in argument memory may be into any argument's memory.
+/// given, from there up: where it may write memory not told apart, or behind a pointer, everything
+/// from each stack address it is given, and every argument-memory slot; through a register at
+/// offsets with no lower bound, everything from where the register points. A write through an
+/// address neither on the stack nor in argument memory may be into any argument's memory.
 fn call_forgets(slots: &mut Slots, args: &mut ArgSlots, effects: &Effects, regs: &Regs<Val>) {
     let written = || {
         effects.iter().filter_map(|e| match e.written()? {
@@ -494,9 +495,13 @@ fn call_forgets(slots: &mut Slots, args: &mut ArgSlots, effects: &Effects, regs:
             Len::Unbounded => None,
         }
         .filter(|&n| n >= 0);
+        let offset = match m.offset.lo() {
+            Some(_) => m.offset,
+            None => Offset::between(Some(0), m.offset.hi()).unwrap_or(m.offset),
+        };
         match regs[m.reg] {
-            Val::Stack(o) => forget_from(slots, o + m.offset, len),
-            Val::Entry(r, o) => forget_args(args, Some(r), o + m.offset, len),
+            Val::Stack(o) => forget_from(slots, o + offset, len),
+            Val::Entry(r, o) => forget_args(args, Some(r), o + offset, len),
             _ => args.clear(),
         }
     }
@@ -2246,6 +2251,31 @@ mod tests {
     fn a_copy_over_a_slot_forgets_it() {
         let (r2, _) = spill_across(64, &memcpy_wrapper());
         assert_eq!(r2, Val::Loaded(Place::Frame(Offset::at(-16)), 8));
+    }
+
+    #[test]
+    fn a_callee_writing_at_an_index_not_known_forgets_only_from_where_it_is_given() {
+        // 7 spilled at r10 - 200, below r1 = r10 - 72; the callee at 9 writes at r1 + 8 * r2.
+        let prog = [
+            mov(6, 7),
+            instr(STXDW, 10, 6, -200, 0),
+            instr(sbpf::OP_MOV64_REG, 1, 10, 0, 0),
+            instr(sbpf::OP_ADD64_IMM, 1, 0, 0, -72),
+            call_to(4, 9),
+            instr(LDXDW, 2, 10, -200, 0),
+            mov(1, 0),
+            syscall(CURVE),
+            exit(),
+            instr(0x27, 2, 0, 0, 8),
+            instr(sbpf::OP_ADD64_REG, 1, 2, 0, 0),
+            instr(0x7a, 1, 0, 0, 1),
+            exit(),
+        ];
+        let (_, r) = snaps(&prog, &[0], true);
+        let written =
+            |e: &Effect| matches!(e, Effect::Writes(Memory::Arg(m)) if m.offset.lo().is_none());
+        assert!(r.summaries[&9].effects.iter().any(written));
+        assert_eq!(one(&r.snapshots[&0].calls[&7]).raw[R2], consts(7));
     }
 
     #[test]
