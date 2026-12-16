@@ -808,8 +808,10 @@ fn scan_program(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::constprop::{Offset, Pointers, Val};
+    use crate::constprop::Val;
     use crate::effects::{ArgMemory, Len};
+    use crate::offset::Offset;
+    use crate::pointers::Pointers;
     use crate::registers::R1;
 
     #[test]

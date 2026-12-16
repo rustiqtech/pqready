@@ -173,7 +173,8 @@ pub fn confidence(steps: &[ChainStep]) -> Option<Confidence> {
 mod tests {
     use super::*;
     use crate::constprop::{ConstSet, Val::Entry};
-    use crate::constprop::{Offset, PerState, RawCall, Store};
+    use crate::constprop::{PerState, RawCall, Store};
+    use crate::offset::Offset;
     use crate::registers::*;
     use crate::sbpf::Call;
     use Val::{Loaded, Stack, Unknown};

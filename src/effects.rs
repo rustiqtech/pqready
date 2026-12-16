@@ -14,8 +14,10 @@
 //! given. A function's effects are all its callers see of it.
 
 use crate::{
-    constprop::{AtCall, ConstSet, MAX_SET, Offset, Place, Pointers, RawCall, RawSnapshots, Val},
+    constprop::{AtCall, ConstSet, MAX_SET, Place, RawCall, RawSnapshots, Val},
     join::{Join, Merge},
+    offset::Offset,
+    pointers::Pointers,
     regions::{self, DataRegion},
     registers::{R1, R2, R3, R4, Reg},
     sbpf::{Call, Calls},
@@ -1432,8 +1434,8 @@ fn unrolled_compared_args(raw: &RawSnapshots) -> ComparedArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::constprop::Offset;
     use crate::constprop::{ConstSet, FnSnapshots};
+    use crate::offset::Offset;
     use crate::registers::*;
     use Val::Entry;
 

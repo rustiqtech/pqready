@@ -1,9 +1,10 @@
 //! Locator of programs that verify signatures through precompiles
 
 use crate::{
-    constprop::{AtCall, ConstSet, FnSnapshots, Offset, Place},
+    constprop::{AtCall, ConstSet, FnSnapshots, Place},
     effects::{self, ArgMemory, Effects, Len, Memory},
     keys,
+    offset::Offset,
     regions::DataRegion,
     registers::{R1, R2, R3, Reg, Regs},
     sbpf::{Call, Calls},
@@ -527,8 +528,10 @@ pub fn confidence(v: &IdVerdict, sysvar_compared: bool) -> Option<Confidence> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::constprop::{Offset, Pointers, RawCall, Val};
+    use crate::constprop::{RawCall, Val};
     use crate::effects::{Effect, Memory};
+    use crate::offset::Offset;
+    use crate::pointers::Pointers;
     use crate::registers::*;
 
     const ED25519: usize = 0;

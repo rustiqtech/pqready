@@ -9,8 +9,9 @@
 //! the entrypoint and the memory is reached through r1, or from an indirect or external caller.
 
 use crate::{
-    constprop::{AtCall, FnSnapshots, Offset, Place, Val},
+    constprop::{AtCall, FnSnapshots, Place, Val},
     effects::{self, ArgMemory, Effects, Memory, Start},
+    offset::Offset,
     regions::DataRegion,
     registers::R1,
     sbpf::{Call, Calls, Code},
@@ -131,8 +132,9 @@ fn unknown(c: &AtCall, m: ArgMemory) -> Target {
 mod tests {
     use super::*;
     use crate::constprop;
-    use crate::constprop::{ConstSet, Pointers, RawCall};
+    use crate::constprop::{ConstSet, RawCall};
     use crate::effects::Len;
+    use crate::pointers::Pointers;
     use crate::registers::*;
     use crate::sbpf::{self, RelocCalls, classify_calls};
     use crate::syscalls::{hash_table, syscall_hash};

@@ -24,6 +24,8 @@ use crate::{
     effects::{self, ArgMemory, ArgStart, Contents, Effect, Effects, Len, Memory, PartialStore},
     join::{Join, Merge},
     loops,
+    offset::Offset,
+    pointers::Pointers,
     registers::{R0, R1, R10, Reg, Regs},
     sbpf::{self, Call, Calls, Code, Instr, Stops},
 };
@@ -38,9 +40,6 @@ use std::fmt;
 pub const MAX_SET: usize = 16;
 
 pub type ConstSet = BTreeSet<i64>;
-
-pub use crate::offset::Offset;
-pub use crate::pointers::Pointers;
 
 /// An address the function can name.
 #[derive(Copy, Clone, PartialEq, Eq)]
