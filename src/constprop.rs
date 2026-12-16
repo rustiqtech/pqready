@@ -28,11 +28,14 @@ use crate::{
     pointers::Pointers,
     registers::{R0, R1, R10, Reg, Regs},
     sbpf::{self, Call, Calls, Code, Instr, Stops},
+    symbolic::{Affine, Base, Ident, Loc, Sym, Var},
+    zone::Zone,
 };
 use imbl::{OrdMap, ordmap::DiffItem};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -304,11 +307,169 @@ pub type Slots = OrdMap<i64, Val>;
 /// and the function returns with (`FnInfo::store_on_return`). Its runs are through one register
 /// and pointers at most: a write through one forgets every run through another (`effects::forget`),
 /// so a callee's runs land in its caller as far apart as they are in the callee.
+///
+/// Beside what each register and frame slot is, the state follows which value it holds
+/// (`symbolic::Ident`), and how the numbers those name compare (`zone`): the facts a loop's
+/// stores and loads, and its bounds, are read from (see `State::merge_facts`, `refined`).
 #[derive(Clone, Debug, PartialEq)]
 struct State {
     regs: Regs<Val>,
     slots: Slots,
     store: PartialStore,
+    idents: Regs<Option<Ident>>,
+    slot_idents: SlotIdents,
+    zone: Zone,
+}
+
+/// Which value each known frame slot holds (see `symbolic`).
+type SlotIdents = OrdMap<i64, Ident>;
+
+impl State {
+    /// This state, coming into the block at position `at`: the symbols joined there are from the
+    /// visit before (`Sym::earlier`), as the block is reached again.
+    fn entering(&self, at: u32) -> Cow<'_, State> {
+        let joined_here = |s: Option<Sym>| s.is_some_and(|s| s.at == at);
+        let names_here = Reg::all().any(|r| joined_here(self.idents[r].and_then(Ident::sym)))
+            || self.slot_idents.values().any(|id| joined_here(id.sym()))
+            || self
+                .zone
+                .bounds_any(|v| matches!(v, Var::Sym(s) if s.at == at));
+        if !names_here {
+            return Cow::Borrowed(self);
+        }
+        let earlier = |v: Var| match v {
+            Var::Sym(s) if s.at == at => Var::Sym(Sym { earlier: true, ..s }),
+            v => v,
+        };
+        let mut idents = self.idents.clone();
+        for r in Reg::all() {
+            idents[r] = idents[r].map(|id| id.earlier_at(at));
+        }
+        Cow::Owned(State {
+            idents,
+            slot_idents: self
+                .slot_idents
+                .iter()
+                .map(|(&k, id)| (k, id.earlier_at(at)))
+                .collect(),
+            zone: self.zone.renamed(earlier),
+            ..self.clone()
+        })
+    }
+
+    /// This state, kept apart at a block, with nothing left of the visit before: identities naming
+    /// its symbols forgotten, and the bounds on them.
+    fn without_earlier(mut self) -> State {
+        for r in Reg::all() {
+            if self.idents[r].is_some_and(Ident::is_earlier) {
+                self.idents[r] = None;
+            }
+        }
+        let earlier: Vec<i64> = self
+            .slot_idents
+            .iter()
+            .filter(|(_, id)| id.is_earlier())
+            .map(|(&k, _)| k)
+            .collect();
+        for k in earlier {
+            self.slot_idents.remove(&k);
+        }
+        self.zone = self
+            .zone
+            .projected(|v| !matches!(v, Var::Sym(s) if s.earlier));
+        self
+    }
+
+    /// `other`'s identities and bounds joined into this state's at the block at position `at`, as
+    /// paths join there; whether they changed. A location both hold the same identity in keeps it
+    /// (a loaded value is known by where it was loaded from, as `Val::Loaded` is). One they differ
+    /// in, counted from the same base, gets the symbol of its value there (`φ`): equal, on each
+    /// path, to the identity it had there, which each path's bounds take in. The bounds then keep
+    /// only the numbers still named, and are joined, or at a loop's head widened (`how`). A frame
+    /// slot past 32-bit offsets gets no symbol.
+    fn merge_facts(&mut self, other: &State, how: Merge, at: u32) -> bool {
+        let slots_same =
+            self.slot_idents.ptr_eq(&other.slot_idents) || self.slot_idents == other.slot_idents;
+        if self.idents == other.idents && slots_same && self.zone.same(&other.zone) {
+            return false;
+        }
+        let mut equations: [Vec<(Sym, Affine)>; 2] = [Vec::new(), Vec::new()];
+        let mut phi = |loc: Loc, a: Option<Ident>, b: Option<Ident>| -> Option<Ident> {
+            match (a, b) {
+                (Some(x), Some(y)) if x == y && !x.is_earlier() => Some(x),
+                (Some(Ident::Affine(x)), Some(Ident::Affine(y))) if x.base == y.base => {
+                    let sym = Sym {
+                        at,
+                        loc,
+                        earlier: false,
+                    };
+                    equations[0].push((sym, x));
+                    equations[1].push((sym, y));
+                    Some(Ident::Affine(Affine {
+                        base: x.base,
+                        sym: Some(sym),
+                        k: 0,
+                    }))
+                }
+                _ => None,
+            }
+        };
+        let mut idents = Regs::default();
+        for r in Reg::all() {
+            idents[r] = phi(Loc::Reg(r), self.idents[r], other.idents[r]);
+        }
+        // Only the slots whose identities differ; those both share are kept as they are.
+        let mut slot_idents = self.slot_idents.clone();
+        for item in self.slot_idents.diff(&other.slot_idents) {
+            match item {
+                DiffItem::Add(..) => {}
+                DiffItem::Remove(&k, _) => {
+                    slot_idents.remove(&k);
+                }
+                DiffItem::Update {
+                    old: (&k, &a),
+                    new: (_, &b),
+                } => match i32::try_from(k)
+                    .ok()
+                    .and_then(|k| phi(Loc::Slot(k), Some(a), Some(b)))
+                {
+                    Some(merged) => {
+                        slot_idents.insert(k, merged);
+                    }
+                    None => {
+                        slot_idents.remove(&k);
+                    }
+                },
+            }
+        }
+        let named: Vec<Sym> = Reg::all()
+            .filter_map(|r| idents[r].and_then(Ident::sym))
+            .chain(slot_idents.values().filter_map(|id| id.sym()))
+            .collect();
+        let bounded = |zone: &Zone, equations: &[(Sym, Affine)]| {
+            let mut zone = zone.clone();
+            for &(sym, value) in equations {
+                // The symbol is its value's offset from the base both paths share.
+                if value.sym != Some(sym) {
+                    zone.define(Var::Sym(sym), value.sym_var(), value.k);
+                }
+            }
+            zone.projected(|v| !matches!(v, Var::Sym(s) if s.earlier || !named.contains(&s)))
+        };
+        let (mine, theirs) = (
+            bounded(&self.zone, &equations[0]),
+            bounded(&other.zone, &equations[1]),
+        );
+        let zone = match how {
+            Merge::Join => mine.join(&theirs),
+            Merge::Widen => mine.widened(&mine.join(&theirs)),
+        };
+        let changed = idents != self.idents || slot_idents != self.slot_idents || zone != self.zone;
+        self.idents = idents;
+        self.slot_idents = slot_idents;
+        self.zone = zone;
+        changed
+    }
 }
 
 impl Join for Val {
@@ -324,10 +485,35 @@ impl Join for Val {
 }
 
 impl Join for State {
+    /// Whether this state is all `new` is: joining it in changes no register, slot or run.
+    /// Identities and bounds are not compared (see `merge_into`).
+    fn covers(&self, new: &State) -> bool {
+        let regs = Reg::all().all(|r| {
+            self.regs[r] == new.regs[r]
+                || merged_val(&self.regs[r], &new.regs[r], Merge::Join) == self.regs[r]
+        });
+        let slots = || {
+            self.slots.diff(&new.slots).all(|item| match item {
+                DiffItem::Add(..) => true,
+                DiffItem::Remove(..) => false,
+                // As `merge_slots` joins them: a slot whose values join to nothing known goes.
+                DiffItem::Update {
+                    old: (_, a),
+                    new: (_, b),
+                } => match merged_val(a, b, Merge::Join) {
+                    Val::Unknown => false,
+                    merged => merged == *a,
+                },
+            })
+        };
+        regs && slots() && effects::met(&self.store, &new.store) == self.store
+    }
+
     /// Registers merged, only the slots known, with a known value, on both paths kept, and the
     /// strongest partial store both paths imply (`effects::met`), as a function's returns are
     /// joined: it only weakens, to no more than `MAX_SET` constants a word, so it needs no
-    /// widening.
+    /// widening. Identities and bounds are joined apart, where the block is known
+    /// (`State::merge_facts`): whether a state covers another is decided by what they are.
     fn merge_into(&mut self, new: &State, how: Merge) -> bool {
         let mut changed = false;
         for r in Reg::all() {
@@ -353,30 +539,45 @@ const MAX_STATES: usize = 4;
 struct States(SmallVec<[State; 1]>);
 
 impl States {
-    /// Add `new`, the state on one more path, merged as `how` says; whether the states changed.
-    /// Widened into the one state there; otherwise kept apart unless a state already covers it,
-    /// dropping those it covers. Past `MAX_STATES`, joined into the state it differs from in the
-    /// fewest registers.
-    fn add(&mut self, new: &State, how: Merge) -> bool {
+    /// Add `new`, the state on one more path into the block at position `at`, merged as `how`
+    /// says; whether the states changed. Widened into the one state there; otherwise kept apart
+    /// unless a state already covers what it is, its identities and bounds then joined into that
+    /// one's (`State::merge_facts`), and dropping those it covers, theirs joined into its own.
+    /// Past `MAX_STATES`, joined into the state it differs from in the fewest registers.
+    fn add(&mut self, new: &State, how: Merge, at: u32) -> bool {
+        let new = new.entering(at);
         if self.0.is_empty() {
-            self.0.push(new.clone());
+            self.0.push(new.into_owned().without_earlier());
             return true;
         }
         if how == Merge::Widen || MAX_STATES == 1 {
-            return self.0[0].merge_into(new, how);
+            let what = self.0[0].merge_into(&new, how);
+            return self.0[0].merge_facts(&new, how, at) | what;
         }
-        if self.0.iter().any(|s| s.covers(new)) {
-            return false;
+        if let Some(s) = self.0.iter_mut().find(|s| s.covers(&new)) {
+            return s.merge_facts(&new, Merge::Join, at);
         }
-        self.0.retain(|s| !new.covers(s));
+        let (covered, kept): (Vec<State>, Vec<State>) =
+            self.0.drain(..).partition(|s| new.covers(s));
+        self.0.extend(kept);
+        let mut new = new.into_owned();
+        if covered.is_empty() {
+            new = new.without_earlier();
+        }
+        for s in &covered {
+            new.merge_facts(s, Merge::Join, at);
+        }
         if self.0.len() < MAX_STATES {
-            self.0.push(new.clone());
+            self.0.push(new);
         } else {
             let differing = |s: &State| Reg::all().filter(|&r| s.regs[r] != new.regs[r]).count();
-            let nearest = self.0.iter_mut().min_by_key(|s| differing(s));
-            nearest
-                .expect("past MAX_STATES")
-                .merge_into(new, Merge::Join);
+            let nearest = self
+                .0
+                .iter_mut()
+                .min_by_key(|s| differing(s))
+                .expect("past MAX_STATES");
+            nearest.merge_into(&new, Merge::Join);
+            nearest.merge_facts(&new, Merge::Join, at);
         }
         true
     }
@@ -414,8 +615,8 @@ fn merge_slots<K: Ord + Clone>(cur: &mut OrdMap<K, Val>, new: &OrdMap<K, Val>, h
 }
 
 /// Forget the stack slots a write of `len` bytes (None: unbounded) from frame offset `start` may
-/// overlap (see `Offset::bytes`).
-fn forget_from(slots: &mut Slots, start: Offset, len: Option<i64>) {
+/// overlap (see `Offset::bytes`): what they are, or which value they hold.
+fn forget_from<V: Clone>(slots: &mut OrdMap<i64, V>, start: Offset, len: Option<i64>) {
     use std::ops::Bound::{Excluded, Included, Unbounded};
     let (lo, end) = start.bytes(len);
     // A slot at `k` covers `k..k + 8`, so it overlaps when it starts less than 8 bytes before
@@ -441,7 +642,13 @@ fn forget_from(slots: &mut Slots, start: Offset, len: Option<i64>) {
 /// whole partial store; through a register at offsets with no lower bound, everything from where
 /// the register points. A write through an address neither on the stack nor in argument memory may
 /// be into any argument's memory.
-fn call_forgets(slots: &mut Slots, store: &mut PartialStore, effects: &Effects, regs: &Regs<Val>) {
+fn call_forgets(
+    slots: &mut Slots,
+    slot_idents: &mut SlotIdents,
+    store: &mut PartialStore,
+    effects: &Effects,
+    regs: &Regs<Val>,
+) {
     let written = || {
         effects.iter().filter_map(|e| match e.written()? {
             Memory::Arg(m) if m.pointers.is_none() => Some(Some(m)),
@@ -452,6 +659,7 @@ fn call_forgets(slots: &mut Slots, store: &mut PartialStore, effects: &Effects, 
         for r in Reg::inputs() {
             if let Val::Stack(o) = regs[r] {
                 forget_from(slots, o, None);
+                forget_from(slot_idents, o, None);
             }
         }
         store.clear();
@@ -469,7 +677,10 @@ fn call_forgets(slots: &mut Slots, store: &mut PartialStore, effects: &Effects, 
             None => Offset::between(Some(0), m.offset.hi()).unwrap_or(m.offset),
         };
         match regs[m.reg] {
-            Val::Stack(o) => forget_from(slots, o + offset, len),
+            Val::Stack(o) => {
+                forget_from(slots, o + offset, len);
+                forget_from(slot_idents, o + offset, len);
+            }
             Val::Entry(r, o) => {
                 effects::forget(store, Some((r, Pointers::NONE)), (o + offset).bytes(len));
             }
@@ -485,8 +696,15 @@ fn transfer(i: &Instr, st: &State, code: &Code, call: Option<&Call>, callee: &Ef
     let s = &st.regs;
     let mut out = st.clone();
     let (o, slots, store) = (&mut out.regs, &mut out.slots, &mut out.store);
+    let (ids, slot_ids) = (&mut out.idents, &mut out.slot_idents);
     // Registers an instruction names but that do not exist read as unknown.
     let get = |n: u8| Reg::new(n).map_or(Val::Unknown, |r| s[r].clone());
+    let ident = |n: u8| Reg::new(n).and_then(|r| st.idents[r]);
+    let affine = |n: u8| match ident(n) {
+        Some(Ident::Affine(a)) => Some(a),
+        _ => None,
+    };
+    let number = |k: i64| Some(Ident::Affine(Affine::number(k)));
     // `d` is meaningful where `writable` (r0 to r9) or `fp` (r10, the frame pointer) holds.
     let (d, writable, fp) = match Reg::new(i.dst) {
         Some(R10) => (R10, false, true),
@@ -494,16 +712,29 @@ fn transfer(i: &Instr, st: &State, code: &Code, call: Option<&Call>, callee: &Ef
         None => (R0, false, false),
     };
     match i.opc {
-        sbpf::OP_LDDW if writable => o[d] = consts(i.imm64),
-        sbpf::OP_MOV64_IMM if writable => o[d] = consts(i64::from(i.imm)),
-        sbpf::OP_MOV32_IMM if writable => o[d] = consts(i64::from(i.imm as u32)),
-        sbpf::OP_MOV64_REG if writable => o[d] = get(i.src),
+        sbpf::OP_LDDW if writable => {
+            o[d] = consts(i.imm64);
+            ids[d] = number(i.imm64);
+        }
+        sbpf::OP_MOV64_IMM if writable => {
+            o[d] = consts(i64::from(i.imm));
+            ids[d] = number(i64::from(i.imm));
+        }
+        sbpf::OP_MOV32_IMM if writable => {
+            o[d] = consts(i64::from(i.imm as u32));
+            ids[d] = number(i64::from(i.imm as u32));
+        }
+        sbpf::OP_MOV64_REG if writable => {
+            o[d] = get(i.src);
+            ids[d] = ident(i.src);
+        }
         sbpf::OP_MOV32_REG if writable => {
             o[d] = match get(i.src) {
                 Val::Consts(set) => Val::Consts(set.iter().map(|c| i64::from(*c as u32)).collect()),
                 v if model_alu => derived(&v, &Val::Consts(ConstSet::new())),
                 _ => Val::Unknown,
-            }
+            };
+            ids[d] = None;
         }
         sbpf::OP_CALL | sbpf::OP_CALLX => {
             let returned = match effects::store_on_return(callee) {
@@ -516,9 +747,9 @@ fn transfer(i: &Instr, st: &State, code: &Code, call: Option<&Call>, callee: &Ef
                 }
                 _ => Returned::default(),
             };
-            call_forgets(slots, store, callee, s);
+            call_forgets(slots, slot_ids, store, callee, s);
             for (addr, value) in returned.words {
-                write(slots, store, &addr, 8, || value);
+                write(slots, slot_ids, store, &addr, 8, || value, None);
             }
             for (m, contents) in returned.runs {
                 effects::insert_run(store, m, contents);
@@ -527,21 +758,51 @@ fn transfer(i: &Instr, st: &State, code: &Code, call: Option<&Call>, callee: &Ef
             // r0 to r5 are what the callee left; r6 to r9 and r10 are restored (sbpf
             // interpreter: `push_frame` and `EXIT`).
             match call {
-                Some(Call::Syscall { .. }) => o[R0] = Val::Unknown,
-                _ => Reg::changed_by_internal_call().for_each(|r| o[r] = Val::Unknown),
+                Some(Call::Syscall { .. }) => {
+                    o[R0] = Val::Unknown;
+                    ids[R0] = None;
+                }
+                _ => Reg::changed_by_internal_call().for_each(|r| {
+                    o[r] = Val::Unknown;
+                    ids[r] = None;
+                }),
             }
         }
         sbpf::OP_EXIT | sbpf::OP_RETURN | sbpf::OP_JA => {}
         // 64-bit add/sub; the 32-bit immediate is sign-extended (sbpf interpreter: `i.imm as
         // u64` with a sign-extended imm).
-        sbpf::OP_ADD64_IMM if writable && model_alu => o[d] = offset(&s[d], i64::from(i.imm)),
+        sbpf::OP_ADD64_IMM if writable && model_alu => {
+            o[d] = offset(&s[d], i64::from(i.imm));
+            ids[d] = affine(i.dst)
+                .and_then(|a| a.plus(i64::from(i.imm)))
+                .map(Ident::Affine);
+        }
         // r10 too: with dynamic stack frames (SBPF V1 and V2 only, SIMD-0166), a function moves its own
         // frame pointer. Source: sbpf `program.rs`, `manual_stack_frame_bump`.
-        sbpf::OP_ADD64_IMM if fp && model_alu => o[R10] = offset(&s[R10], i64::from(i.imm)),
-        sbpf::OP_SUB64_IMM if writable && model_alu => o[d] = offset(&s[d], -i64::from(i.imm)),
+        sbpf::OP_ADD64_IMM if fp && model_alu => {
+            o[R10] = offset(&s[R10], i64::from(i.imm));
+            ids[R10] = affine(i.dst)
+                .and_then(|a| a.plus(i64::from(i.imm)))
+                .map(Ident::Affine);
+        }
+        sbpf::OP_SUB64_IMM if writable && model_alu => {
+            o[d] = offset(&s[d], -i64::from(i.imm));
+            ids[d] = affine(i.dst)
+                .and_then(|a| a.plus(-i64::from(i.imm)))
+                .map(Ident::Affine);
+        }
         // Not modelled (V2): stack offsets after this would be wrong, so drop the frame pointer.
-        sbpf::OP_ADD64_IMM if fp => o[R10] = Val::Unknown,
-        sbpf::OP_ADD64_REG if writable && model_alu => o[d] = add_sets(&s[d], &get(i.src)),
+        sbpf::OP_ADD64_IMM if fp => {
+            o[R10] = Val::Unknown;
+            ids[R10] = None;
+        }
+        sbpf::OP_ADD64_REG if writable && model_alu => {
+            o[d] = add_sets(&s[d], &get(i.src));
+            ids[d] = affine(i.dst)
+                .zip(affine(i.src))
+                .and_then(|(a, b)| Affine::added(a, b))
+                .map(Ident::Affine);
+        }
         opc if code.is_cond_jump(opc) => {}
         // Other arithmetic (ALU and ALU64 classes; V2 uses them for memory instructions, and is not
         // modelled): a number computed from a register on entry stays one.
@@ -552,6 +813,13 @@ fn transfer(i: &Instr, st: &State, code: &Code, call: Option<&Call>, callee: &Ef
                 consts(i64::from(i.imm))
             };
             o[d] = derived(&s[d], &src);
+            ids[d] = match opc {
+                OP_SUB64_REG => affine(i.dst)
+                    .zip(affine(i.src))
+                    .and_then(|(a, b)| Affine::subtracted(a, b))
+                    .map(Ident::Affine),
+                _ => None,
+            };
         }
         opc if sbpf::is_store(opc) => match store_size(opc).filter(|_| model_alu) {
             Some(size) => {
@@ -562,8 +830,13 @@ fn transfer(i: &Instr, st: &State, code: &Code, call: Option<&Call>, callee: &Ef
                         consts(i64::from(i.imm))
                     }
                 };
+                let value_ident = if sbpf::stores_register(opc) {
+                    ident(i.src)
+                } else {
+                    number(i64::from(i.imm))
+                };
                 let addr = offset(&get(i.dst), i64::from(i.off));
-                write(slots, store, &addr, size, value);
+                write(slots, slot_ids, store, &addr, size, value, value_ident);
             }
             None => store.clear(),
         },
@@ -573,29 +846,144 @@ fn transfer(i: &Instr, st: &State, code: &Code, call: Option<&Call>, callee: &Ef
         {
             let place = get(i.src).place().map(|p| p.offset(i64::from(i.off)));
             o[d] = place.map_or(Val::Unknown, |p| load(slots, store, p, size));
+            // A frame slot holding a known value gives it; anything else is known by where it was
+            // loaded from.
+            let address = affine(i.src).and_then(|a| a.plus(i64::from(i.off)));
+            ids[d] = address.map(|a| {
+                let in_slot = match a {
+                    Affine {
+                        base: Base::Frame,
+                        sym: None,
+                        k,
+                    } if size == 8 => slot_ids.get(&k).copied(),
+                    _ => None,
+                };
+                in_slot.unwrap_or(Ident::Loaded(a, size))
+            });
         }
-        _ if writable => o[d] = Val::Unknown,
+        _ if writable => {
+            o[d] = Val::Unknown;
+            ids[d] = None;
+        }
         _ => {}
     }
     out
 }
 
-/// A store of `size` bytes at `addr`, of `value`: to the stack, it sets an 8-byte slot, or forgets
-/// those a narrower store overlaps; to argument memory, it forgets what the partial store holds
+/// `sub64` with a register.
+const OP_SUB64_REG: u8 = 0x1f;
+
+/// How a conditional jump's first operand compares with its second on an edge out of it.
+#[derive(Clone, Copy)]
+enum Comparison {
+    Above,
+    AtLeast,
+    Below,
+    AtMost,
+    Equal,
+}
+
+/// `st`, on the edge out of conditional jump `i` it takes (`taken`) or falls through: with the
+/// comparison it makes, or the one its falling through means, added to the bounds, where both
+/// operands are affine (see `symbolic`) and the comparison gives one. Signed comparisons give
+/// bounds as they are; an unsigned one only under a constant no less than zero, which it bounds
+/// the other operand by from both sides. Comparisons of 32 bits are not followed. Where the bounds
+/// contradict one another, no execution takes the edge; as edges are not pruned here, nothing is
+/// known on it.
+fn refined<'a>(st: &'a State, i: &Instr, taken: bool) -> Cow<'a, State> {
+    if !sbpf::is_cond_jump(i.opc) {
+        return Cow::Borrowed(st);
+    }
+    let ident = |n: u8| Reg::new(n).and_then(|r| st.idents[r]);
+    let b = if i.opc & 0x08 != 0 {
+        ident(i.src)
+    } else {
+        Some(Ident::Affine(Affine::number(i64::from(i.imm))))
+    };
+    let (Some(Ident::Affine(a)), Some(Ident::Affine(b))) = (ident(i.dst), b) else {
+        return Cow::Borrowed(st);
+    };
+    // The comparison on this edge, and whether it is signed.
+    use Comparison::*;
+    let (comparison, signed) = match (i.opc & 0xf0, taken) {
+        (0x10, true) | (0x50, false) => (Equal, true),
+        (0x20, true) | (0xb0, false) => (Above, false),
+        (0x30, true) | (0xa0, false) => (AtLeast, false),
+        (0xa0, true) | (0x30, false) => (Below, false),
+        (0xb0, true) | (0x20, false) => (AtMost, false),
+        (0x60, true) | (0xd0, false) => (Above, true),
+        (0x70, true) | (0xc0, false) => (AtLeast, true),
+        (0xc0, true) | (0x70, false) => (Below, true),
+        (0xd0, true) | (0x60, false) => (AtMost, true),
+        _ => return Cow::Borrowed(st),
+    };
+    // As `x - y ≤ c` bounds on affine forms.
+    let mut bounds: Vec<(Affine, Affine, i64)> = Vec::new();
+    match (comparison, signed) {
+        (Equal, _) => bounds.extend([(a, b, 0), (b, a, 0)]),
+        (Above, true) => bounds.push((b, a, -1)),
+        (AtLeast, true) => bounds.push((b, a, 0)),
+        (Below, true) => bounds.push((a, b, -1)),
+        (AtMost, true) => bounds.push((a, b, 0)),
+        (comparison, false) => {
+            // Under a constant c ≥ 0, unsigned: from 0 up, below or up to c.
+            let constant = |x: Affine| x.base == Base::Zero && x.sym.is_none() && x.k >= 0;
+            let (low, high, below) = match comparison {
+                Below if constant(b) => (a, b, true),
+                AtMost if constant(b) => (a, b, false),
+                Above if constant(a) => (b, a, true),
+                AtLeast if constant(a) => (b, a, false),
+                _ => return Cow::Borrowed(st),
+            };
+            bounds.push((low, high, if below { -1 } else { 0 }));
+            bounds.push((Affine::number(0), low, 0));
+        }
+    }
+    let mut zone = st.zone.clone();
+    for (x, y, c) in bounds {
+        let Some((p, n, k)) = Affine::difference(x, y) else {
+            continue;
+        };
+        let Some(c) = c.checked_sub(k) else {
+            continue;
+        };
+        let holds = match (p, n) {
+            (Var::Zero, Var::Zero) => c >= 0,
+            (p, n) => zone.add(p, n, c),
+        };
+        if !holds {
+            zone = Zone::default();
+            break;
+        }
+    }
+    if zone.same(&st.zone) {
+        return Cow::Borrowed(st);
+    }
+    Cow::Owned(State { zone, ..st.clone() })
+}
+
+/// A store of `size` bytes at `addr`, of `value`, which holds `ident`: to the stack, it sets an
+/// 8-byte slot, and which value it holds, or forgets those a narrower store overlaps; to argument memory, it forgets what the partial store holds
 /// there (`effects::forget`) and sets an 8-byte run (`contents_of`); anywhere else, it may be into
 /// any argument's memory.
 fn write(
     slots: &mut Slots,
+    slot_idents: &mut SlotIdents,
     store: &mut PartialStore,
     addr: &Val,
     size: u8,
     value: impl FnOnce() -> Val,
+    ident: Option<Ident>,
 ) {
     match *addr {
         Val::Stack(o) => {
             forget_from(slots, o, Some(i64::from(size)));
+            forget_from(slot_idents, o, Some(i64::from(size)));
             if let (8, Some(k)) = (size, o.exact()) {
                 slots.insert(k, value());
+                if let Some(ident) = ident {
+                    slot_idents.insert(k, ident);
+                }
             }
         }
         Val::Entry(r, o) => {
@@ -994,6 +1382,70 @@ fn record(code: &Code, calls: &Calls, idx: usize, st: &State, raw: &mut RawSnaps
     }
 }
 
+/// The state on entry to the function entered at `entry`: r1 to r5 as given, r10 the frame
+/// pointer, each the value it is.
+fn entry_state() -> State {
+    let mut regs = Regs::default();
+    let mut idents = Regs::default();
+    for r in Reg::inputs() {
+        regs[r] = Val::Entry(r, Offset::ZERO);
+        idents[r] = Some(Ident::Affine(Affine::of(Base::Entry(r))));
+    }
+    regs[R10] = Val::Stack(Offset::ZERO);
+    idents[R10] = Some(Ident::Affine(Affine::of(Base::Frame)));
+    State {
+        regs,
+        slots: OrdMap::new(),
+        store: PartialStore::new(),
+        idents,
+        slot_idents: SlotIdents::new(),
+        zone: Zone::default(),
+    }
+}
+
+/// The function entered at `entry`'s blocks, and the states on entry to each, to a fixpoint: each
+/// of a block's states on exit, after `step` through its instructions, added to its successors'
+/// (see `States::add`), on a conditional jump's two edges with what each means (`refined`); blocks
+/// taken in reverse postorder. Merged by widening where a backward edge enters, so that every
+/// cycle ends; joined elsewhere, whatever order the paths arrive in.
+fn block_states(
+    code: &Code,
+    stops: &Stops,
+    entry: usize,
+    step: &dyn Fn(usize, &State) -> State,
+) -> (blocks::Blocks, Vec<States>) {
+    let cfg = blocks::blocks(code, stops, entry);
+    let mut state: Vec<States> = vec![States::default(); cfg.blocks.len()];
+    state[0].add(&entry_state(), Merge::Join, 0);
+    let mut work = BTreeSet::from([0]);
+    while let Some(b) = work.pop_first() {
+        let block = &cfg.blocks[b];
+        let last = &code.instrs[*block.instrs.last().expect("a block has an instruction")];
+        // A jump to the next instruction has one successor block, and means nothing on it.
+        let branches = code.is_cond_jump(last.opc) && block.succs.len() == 2;
+        for start in state[b].0.clone() {
+            let out = block.instrs.iter().fold(start, |st, &idx| step(idx, &st));
+            // A conditional jump's successors: the target first, then the next instruction.
+            for (e, &n) in block.succs.iter().enumerate() {
+                let how = if cfg.blocks[n].entered_backward {
+                    Merge::Widen
+                } else {
+                    Merge::Join
+                };
+                let on_edge = if branches {
+                    refined(&out, last, e == 0)
+                } else {
+                    Cow::Borrowed(&out)
+                };
+                if state[n].add(&on_edge, how, n as u32) {
+                    work.insert(n);
+                }
+            }
+        }
+    }
+    (cfg, state)
+}
+
 /// Analyse the function entered at `entry`, execution not going on after the calls in `stops`.
 /// `internal` gives what an internal callee writes through its arguments, where known.
 pub fn analyze_function<'a>(
@@ -1003,16 +1455,6 @@ pub fn analyze_function<'a>(
     entry: usize,
     internal: &dyn Fn(usize) -> Option<&'a Effects>,
 ) -> FnInfo {
-    let mut init = Regs::default();
-    for r in Reg::inputs() {
-        init[r] = Val::Entry(r, Offset::ZERO);
-    }
-    init[R10] = Val::Stack(Offset::ZERO);
-    let init = State {
-        regs: init,
-        slots: OrdMap::new(),
-        store: PartialStore::new(),
-    };
     let step = |idx: usize, st: &State| {
         let call = calls.get(&idx);
         transfer(
@@ -1023,30 +1465,7 @@ pub fn analyze_function<'a>(
             effects_at(call, internal),
         )
     };
-    // The states on entry to each block, to a fixpoint: each of a block's states on exit added to
-    // its successors' (see `States::add`), blocks taken in reverse postorder. Merged by widening
-    // where a backward edge enters, so that every cycle ends; joined elsewhere, whatever order the
-    // paths arrive in.
-    let cfg = blocks::blocks(code, stops, entry);
-    let mut state: Vec<States> = vec![States::default(); cfg.blocks.len()];
-    state[0].add(&init, Merge::Join);
-    let mut work = BTreeSet::from([0]);
-    while let Some(b) = work.pop_first() {
-        let block = &cfg.blocks[b];
-        for start in state[b].0.clone() {
-            let out = block.instrs.iter().fold(start, |st, &idx| step(idx, &st));
-            for &n in &block.succs {
-                let how = if cfg.blocks[n].entered_backward {
-                    Merge::Widen
-                } else {
-                    Merge::Join
-                };
-                if state[n].add(&out, how) {
-                    work.insert(n);
-                }
-            }
-        }
-    }
+    let (cfg, state) = block_states(code, stops, entry, &step);
 
     let mut info = FnInfo {
         reached: BTreeSet::new(),
@@ -2891,11 +3310,233 @@ mod tests {
             regs: r,
             slots: slots.iter().cloned().collect(),
             store: PartialStore::new(),
+            idents: Regs::default(),
+            slot_idents: SlotIdents::new(),
+            zone: Zone::default(),
         }
     }
 
     fn consts_of(values: &[i64]) -> Val {
         Val::Consts(values.iter().copied().collect())
+    }
+
+    /// The states before instruction `idx` of the function entered at 0 in `prog`, its calls
+    /// classified as the scan does, no callee's effects known.
+    fn states_before(prog: &[[u8; 8]], idx: usize) -> Vec<State> {
+        let text: Vec<u8> = prog.concat();
+        let mut code = Code::decode(&text, 0, 0);
+        code.model_alu = true;
+        let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
+        let none = |_: usize| None;
+        let step = |i: usize, st: &State| {
+            let call = calls.get(&i);
+            transfer(&code.instrs[i], st, &code, call, effects_at(call, &none))
+        };
+        let (cfg, state) = block_states(&code, &Stops::default(), 0, &step);
+        let mut out = Vec::new();
+        for (b, block) in cfg.blocks.iter().enumerate() {
+            if let Some(n) = block.instrs.iter().position(|&i| i == idx) {
+                for st in &state[b].0 {
+                    let before = block.instrs[..n]
+                        .iter()
+                        .fold(st.clone(), |st, &i| step(i, &st));
+                    out.push(before);
+                }
+            }
+        }
+        out
+    }
+
+    /// compiler-builtins' `memcpy(r1, r2, r3)`, as A3Rq has it: past 15 operations (words and
+    /// tail bytes), `sol_memcpy_`; else 8 bytes at a time while whole words remain (`word`, 11),
+    /// then a byte at a time to `r3` (`byte`, 21). It returns at 30.
+    fn memcpy_loops() -> Vec<[u8; 8]> {
+        vec![
+            instr(sbpf::OP_MOV64_REG, 6, 1, 0, 0), // 0: r6 = r1
+            instr(sbpf::OP_MOV64_REG, 4, 3, 0, 0), // 1: r4 = r3
+            instr(0x77, 4, 0, 0, 3),               // 2: r4 >>= 3
+            instr(sbpf::OP_MOV64_REG, 1, 4, 0, 0), // 3: r1 = r4
+            instr(0x27, 1, 0, 0, -7),              // 4: r1 *= -7
+            instr(sbpf::OP_ADD64_REG, 1, 3, 0, 0), // 5: r1 += r3
+            instr(0x25, 1, 0, 24, 15),             // 6: if r1 > 15 goto 31
+            mov(1, 0),                             // 7: r1 = 0
+            mov(5, 8),                             // 8: r5 = 8
+            instr(0x2d, 5, 3, 10, 0),              // 9: if r5 > r3 goto 20
+            mov(5, 0),                             // 10: r5 = 0
+            instr(sbpf::OP_MOV64_REG, 0, 6, 0, 0), // 11 word: r0 = r6
+            instr(sbpf::OP_ADD64_REG, 0, 1, 0, 0), // 12: r0 += r1
+            instr(sbpf::OP_MOV64_REG, 7, 2, 0, 0), // 13: r7 = r2
+            instr(sbpf::OP_ADD64_REG, 7, 1, 0, 0), // 14: r7 += r1
+            instr(LDXDW, 7, 7, 0, 0),              // 15: r7 = *(u64 *)r7
+            instr(STXDW, 0, 7, 0, 0),              // 16: *(u64 *)r0 = r7
+            instr(sbpf::OP_ADD64_IMM, 1, 0, 0, 8), // 17: r1 += 8
+            instr(sbpf::OP_ADD64_IMM, 5, 0, 0, 1), // 18: r5 += 1
+            instr(0x2d, 4, 5, -9, 0),              // 19: if r4 > r5 goto 11
+            instr(0x7d, 1, 3, 8, 0),               // 20: if r1 s>= r3 goto 29
+            instr(sbpf::OP_MOV64_REG, 4, 6, 0, 0), // 21 byte: r4 = r6
+            instr(sbpf::OP_ADD64_REG, 4, 1, 0, 0), // 22: r4 += r1
+            instr(sbpf::OP_MOV64_REG, 5, 2, 0, 0), // 23: r5 = r2
+            instr(sbpf::OP_ADD64_REG, 5, 1, 0, 0), // 24: r5 += r1
+            instr(0x71, 5, 5, 0, 0),               // 25: r5 = *(u8 *)r5
+            instr(0x73, 4, 5, 0, 0),               // 26: *(u8 *)r4 = r5
+            instr(sbpf::OP_ADD64_IMM, 1, 0, 0, 1), // 27: r1 += 1
+            instr(0x6d, 3, 1, -8, 0),              // 28: if r3 s> r1 goto 21
+            instr(sbpf::OP_MOV64_REG, 0, 6, 0, 0), // 29: r0 = r6
+            exit(),                                // 30
+            instr(sbpf::OP_MOV64_REG, 1, 6, 0, 0), // 31: r1 = r6
+            syscall("sol_memcpy_"),                // 32
+            instr(sbpf::OP_JA, 0, 0, -5, 0),       // 33: goto 29
+        ]
+    }
+
+    /// The affine identity `st` has for register `r`.
+    fn affine_of(st: &State, r: Reg) -> Affine {
+        match st.idents[r] {
+            Some(Ident::Affine(a)) => a,
+            other => panic!("{r:?} holds {other:?}"),
+        }
+    }
+
+    /// The one state before `idx`, as at a loop's head.
+    fn one_state(prog: &[[u8; 8]], idx: usize) -> State {
+        let mut states = states_before(prog, idx);
+        assert_eq!(states.len(), 1, "one state before {idx}");
+        states.remove(0)
+    }
+
+    #[test]
+    fn a_copy_loop_stores_where_it_loads_at_one_index() {
+        let prog = memcpy_loops();
+        // At the word loop's head, r1 is its symbol, at least 0.
+        let head = affine_of(&one_state(&prog, 11), R1);
+        let Some(index) = head.sym else {
+            panic!("r1 at the head: {head:?}")
+        };
+        assert_eq!((head.base, head.k), (Base::Zero, 0));
+        let at_head = one_state(&prog, 11);
+        assert!(at_head.zone.proves(Var::Zero, Var::Sym(index), 0));
+        // The load from r2 + index, and the store of what it loaded to r1 + index.
+        let at = |base| Affine {
+            base,
+            sym: Some(index),
+            k: 0,
+        };
+        let load = one_state(&prog, 15);
+        assert_eq!(affine_of(&load, R7), at(Base::Entry(R2)));
+        let store = one_state(&prog, 16);
+        assert_eq!(affine_of(&store, R0), at(Base::Entry(R1)));
+        assert_eq!(
+            store.idents[R7],
+            Some(Ident::Loaded(at(Base::Entry(R2)), 8))
+        );
+        // So in the byte loop: its own symbol, both entries (no words, or after them) joined.
+        let byte = one_state(&prog, 21);
+        let tail = affine_of(&byte, R1);
+        assert!(
+            tail.sym.is_some_and(|s| s != index),
+            "r1 at the byte loop: {tail:?}"
+        );
+        let at_tail = |base| Affine {
+            base,
+            sym: tail.sym,
+            k: 0,
+        };
+        assert_eq!(
+            affine_of(&one_state(&prog, 25), R5),
+            at_tail(Base::Entry(R2))
+        );
+        assert_eq!(
+            affine_of(&one_state(&prog, 26), R4),
+            at_tail(Base::Entry(R1))
+        );
+    }
+
+    #[test]
+    fn a_copy_loop_returns_with_its_index_no_less_than_the_length() {
+        // On every path through the loops, r1 ≥ r3 at the return: the bytes up to r3 are copied.
+        let numbered: Vec<State> = states_before(&memcpy_loops(), 30)
+            .into_iter()
+            .filter(|st| matches!(st.idents[R1], Some(Ident::Affine(a)) if a.base == Base::Zero))
+            .collect();
+        assert!(!numbered.is_empty());
+        for st in numbered {
+            let r1 = affine_of(&st, R1);
+            let Some((x, y, k)) = Affine::difference(Affine::of(Base::Entry(R3)), r1) else {
+                panic!("r3 - {r1:?}")
+            };
+            // r3 - r1 = x - y + k ≤ 0.
+            assert!(st.zone.proves(x, y, -k), "r3 ≤ {r1:?} in {:?}", st.zone);
+        }
+    }
+
+    #[test]
+    fn a_state_coming_back_to_a_block_drops_what_names_its_symbols() {
+        // A state reaching block 3 again: r2 is 1 past r1's value when it last came there.
+        let here = Sym {
+            at: 3,
+            loc: Loc::Reg(R1),
+            earlier: false,
+        };
+        let mut st = state(&[], &[]);
+        let past = Affine {
+            sym: Some(here),
+            ..Affine::number(1)
+        };
+        st.idents[R2] = Some(Ident::Affine(past));
+        st.idents[R4] = Some(Ident::Affine(Affine::number(7)));
+        st.zone.add(Var::Sym(here), Var::Zero, 9);
+        let mut states = States::default();
+        assert!(states.add(&st, Merge::Join, 3));
+        let kept = &states.0[0];
+        assert_eq!(kept.idents[R2], None);
+        assert_eq!(kept.idents[R4], Some(Ident::Affine(Affine::number(7))));
+        assert_eq!(kept.zone, Zone::default());
+    }
+
+    #[test]
+    fn paths_disagreeing_on_a_location_give_it_a_symbol_bounded_by_both() {
+        // r1 is 0 on one path, 8 on the other: at block 5, its symbol, 0 to 8.
+        let mut zero = state(&[], &[]);
+        zero.idents[R1] = Some(Ident::Affine(Affine::number(0)));
+        let mut eight = zero.clone();
+        eight.idents[R1] = Some(Ident::Affine(Affine::number(8)));
+        let mut joined = zero.clone();
+        assert!(joined.merge_facts(&eight, Merge::Join, 5));
+        let sym = Sym {
+            at: 5,
+            loc: Loc::Reg(R1),
+            earlier: false,
+        };
+        assert_eq!(
+            joined.idents[R1],
+            Some(Ident::Affine(Affine {
+                sym: Some(sym),
+                ..Affine::number(0)
+            }))
+        );
+        assert_eq!(joined.zone.bound(Var::Sym(sym), Var::Zero), Some(8));
+        assert_eq!(joined.zone.bound(Var::Zero, Var::Sym(sym)), Some(0));
+        // A location both paths agree on keeps what it holds; joining again changes nothing.
+        assert!(!joined.clone().merge_facts(&joined, Merge::Join, 5));
+    }
+
+    #[test]
+    fn a_jump_bounds_what_it_compares_on_each_edge() {
+        // if r1 s< r3 on the taken edge: r1 - r3 ≤ -1; on the other, r3 - r1 ≤ 0.
+        let st = entry_state();
+        let decoded = |encoded: [u8; 8]| Code::decode(&encoded, 0, 0).instrs[0];
+        let jslt = decoded(instr(0xcd, 1, 3, 4, 0));
+        let taken = refined(&st, &jslt, true);
+        assert!(taken.zone.proves(Var::Entry(R1), Var::Entry(R3), -1));
+        let fallen = refined(&st, &jslt, false);
+        assert!(fallen.zone.proves(Var::Entry(R3), Var::Entry(R1), 0));
+        // Unsigned, below a constant: from 0 up to under it.
+        let jlt = decoded(instr(0xa5, 1, 0, 4, 16));
+        let below = refined(&st, &jlt, true);
+        assert!(below.zone.proves(Var::Entry(R1), Var::Zero, 15));
+        assert!(below.zone.proves(Var::Zero, Var::Entry(R1), 0));
+        // Unsigned, above a constant: nothing, as it may be negative signed.
+        assert!(refined(&st, &jlt, false).zone == st.zone);
     }
 
     #[test]
@@ -2908,6 +3549,9 @@ mod tests {
             regs: cur.regs.clone(),
             slots: cur.slots.clone(),
             store: cur.store.clone(),
+            idents: cur.idents.clone(),
+            slot_idents: cur.slot_idents.clone(),
+            zone: cur.zone.clone(),
         };
         assert!(!cur.merge_into(&new, Merge::Join));
     }

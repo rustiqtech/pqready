@@ -29,7 +29,9 @@ mod profile;
 mod regions;
 mod registers;
 mod sbpf;
+mod symbolic;
 mod syscalls;
+mod zone;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
