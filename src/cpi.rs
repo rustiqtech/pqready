@@ -262,7 +262,7 @@ mod tests {
     #[test]
     fn a_pointer_into_the_input_on_the_stack_is_the_input() {
         // The C instruction at -40 points to r1 + 8: the entrypoint's input, 8 bytes on.
-        let (regs, slots) = c_instruction(Val::Entry(R1, Offset::at(8)));
+        let (regs, slots) = c_instruction(Val::Entry(R1, Pointers::NONE, Offset::at(8)));
         let site = (5, syscall("sol_invoke_signed_c"), regs, slots);
         assert_eq!(found(&[(0, vec![site])], &[0], Some(0)), [input_at(8)]);
     }
@@ -307,7 +307,7 @@ mod tests {
     #[test]
     fn a_wrapper_s_invocation_is_read_at_its_caller() {
         // 10 passes its r1 on to the syscall; 0 calls 10 with its own instruction.
-        let forwarded = regs![R1 => Val::Entry(R1, Offset::ZERO)];
+        let forwarded = regs![R1 => Val::Entry(R1, Pointers::NONE, Offset::ZERO)];
         let wrapper = (
             10,
             vec![(14, syscall("sol_invoke_signed_c"), forwarded, vec![])],
@@ -319,7 +319,7 @@ mod tests {
 
     #[test]
     fn an_instruction_given_from_outside_the_code_is_an_argument_or_the_input() {
-        let forwarded = regs![R1 => Val::Entry(R1, Offset::ZERO)];
+        let forwarded = regs![R1 => Val::Entry(R1, Pointers::NONE, Offset::ZERO)];
         let wrapper = (
             10,
             vec![(14, syscall("sol_invoke_signed_c"), forwarded, vec![])],

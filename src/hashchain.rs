@@ -175,6 +175,7 @@ mod tests {
     use crate::constprop::{ConstSet, Val::Entry};
     use crate::constprop::{PerState, RawCall, Store};
     use crate::offset::Offset;
+    use crate::pointers::Pointers;
     use crate::registers::*;
     use crate::sbpf::Call;
     use Val::{Loaded, Stack, Unknown};
@@ -473,7 +474,10 @@ mod tests {
             let (code, mut s, c) = region(
                 keccak(),
                 regs![R1 => Stack(Offset::at(-96)), R2 => consts(1), R3 => Stack(Offset::at(-80))],
-                &[(-96, Entry(R2, Offset::at(0))), (-88, consts(48))],
+                &[
+                    (-96, Entry(R2, Pointers::NONE, Offset::at(0))),
+                    (-88, consts(48)),
+                ],
                 IN_A_LOOP,
             );
             let fs = s.get_mut(&0).unwrap();

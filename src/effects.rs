@@ -69,9 +69,6 @@ pub enum Len {
     Unbounded,
 }
 
-/// The argument memory a function compares.
-type ComparedArgs = BTreeSet<ArgMemory>;
-
 /// A hash function a syscall computes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum HashFunction {
@@ -249,14 +246,6 @@ pub struct ArgStart {
 }
 
 impl ArgStart {
-    /// `by` bytes on from here.
-    pub fn moved(self, by: i64) -> Option<ArgStart> {
-        Some(ArgStart {
-            offset: self.offset.checked_add(by)?,
-            ..self
-        })
-    }
-
     /// The `len` bytes from here.
     pub fn memory(self, len: Len) -> ArgMemory {
         ArgMemory {
@@ -321,188 +310,6 @@ pub fn insert_run(store: &mut PartialStore, mut m: ArgMemory, mut c: Contents) {
         m = joined;
     }
     store.insert(m, c);
-}
-
-/// What `store` holds of the `size` bytes `at`, within one run of a fixed length: one word of a
-/// run of constants, or bytes of a copy.
-pub fn held(store: &PartialStore, at: ArgStart, size: i64) -> Option<Contents> {
-    let (m, c) = store.get_prev(&at.memory(Len::Unbounded))?;
-    let (Len::Fixed(len), Some(start)) = (m.len, m.offset.exact()) else {
-        return None;
-    };
-    let into = at.offset.checked_sub(start)?;
-    if (m.reg, m.pointers) != (at.reg, at.pointers) || into < 0 || into.checked_add(size)? > len {
-        return None;
-    }
-    match c {
-        Contents::Constant(_) => (into % 8 == 0 && size == 8).then(|| c.clone()),
-        Contents::CopyOf(from) => Some(Contents::CopyOf(from.moved(into)?)),
-    }
-}
-
-/// Forget what `store` holds that a write may change: the bytes from `lo` to `end` (None: no
-/// bound) through `base`, or, with no `base`, memory not told apart. That is every run through
-/// another register or pointers, as their memory may be the same; and through `base`, the bytes
-/// the write may cover: a run of a length taken from a register unless the write is wholly below
-/// it, as where it ends is not known; and of the others, the bytes written, constants by whole
-/// words from the run's start, as part of a word holds none of them.
-pub fn forget(
-    store: &mut PartialStore,
-    base: Option<(Reg, Pointers)>,
-    (lo, end): (Option<i64>, Option<i64>),
-) {
-    let Some(base) = base else {
-        store.clear();
-        return;
-    };
-    let runs: Vec<(ArgMemory, Contents)> = store.iter().map(|(m, c)| (*m, c.clone())).collect();
-    for (m, c) in runs {
-        if (m.reg, m.pointers) != base {
-            store.remove(&m);
-            continue;
-        }
-        let Some(start) = m.offset.exact() else {
-            store.remove(&m);
-            continue;
-        };
-        let below = end.is_some_and(|e| e <= start);
-        let run_end = match m.len {
-            Len::Fixed(n) => start.checked_add(n),
-            _ => None,
-        };
-        let above = run_end.is_some_and(|re| lo.is_some_and(|l| l >= re));
-        if below || above {
-            continue;
-        }
-        store.remove(&m);
-        let Some(run_end) = run_end else {
-            continue;
-        };
-        // The bytes of the run before the write, and after it.
-        let kept = [(Some(start), lo), (end, Some(run_end))];
-        for (from, to) in kept {
-            let (Some(from), Some(to)) = (from.map(|f| f.max(start)), to.map(|t| t.min(run_end)))
-            else {
-                continue;
-            };
-            if let Some(piece) = piece((m, &c), from, to) {
-                store.insert(piece.0, piece.1);
-            }
-        }
-    }
-}
-
-/// The bytes from `from` to `to` of run `m`, of a fixed length, holding `c`: constants by whole
-/// words from the run's start.
-fn piece((m, c): (ArgMemory, &Contents), from: i64, to: i64) -> Option<(ArgMemory, Contents)> {
-    let start = m.offset.exact()?;
-    let (from, to, c) = match c {
-        Contents::Constant(_) => {
-            let words = |at: i64, up: bool| {
-                let into = at - start;
-                start + (into.div_euclid(8) + i64::from(up && into.rem_euclid(8) != 0)) * 8
-            };
-            (words(from, true), words(to, false), c.clone())
-        }
-        Contents::CopyOf(source) => (from, to, Contents::CopyOf(source.moved(from - start)?)),
-    };
-    let piece = ArgMemory {
-        offset: Offset::at(from),
-        len: Len::Fixed(to - from),
-        ..m
-    };
-    (from < to).then_some((piece, c))
-}
-
-/// What a copy of `len` bytes from `from` leaves at `to`, in a function whose partial store is
-/// `store`: where the store holds runs over the bytes copied, those runs moved to `to` (`piece`);
-/// where it holds nothing, a copy of `from` itself; bytes a run covers that make no whole word of
-/// its constants, or that a run of a length taken from a register may cover, nothing. With a length
-/// taken from a register, a copy of `from` only where the store holds nothing from there up.
-pub fn copied(
-    store: &PartialStore,
-    from: ArgStart,
-    to: ArgStart,
-    len: Len,
-) -> Vec<(ArgMemory, Contents)> {
-    let same: Vec<(ArgMemory, &Contents)> = store
-        .iter()
-        .filter(|(m, _)| (m.reg, m.pointers) == (from.reg, from.pointers))
-        .map(|(m, c)| (*m, c))
-        .collect();
-    let extent = |m: &ArgMemory| {
-        let start = m.offset.exact();
-        let end = match m.len {
-            Len::Fixed(n) => start.and_then(|s| s.checked_add(n)),
-            _ => None,
-        };
-        (start, end)
-    };
-    let n = match len {
-        Len::Fixed(n) => n,
-        Len::Reg(_) => {
-            let clear = same
-                .iter()
-                .all(|(m, _)| extent(m).1.is_some_and(|e| e <= from.offset));
-            return if clear {
-                vec![(to.memory(len), Contents::CopyOf(from))]
-            } else {
-                vec![]
-            };
-        }
-        Len::Unbounded => return vec![],
-    };
-    let Some(window_end) = from.offset.checked_add(n) else {
-        return vec![];
-    };
-    let moved_to = |at: i64| to.offset.checked_add(at - from.offset);
-    let mut found = Vec::new();
-    // The bytes of the window some run covers, by where they start.
-    let mut covered: Vec<(i64, i64)> = Vec::new();
-    for (m, c) in same {
-        let (Some(start), end) = extent(&m) else {
-            covered.push((from.offset, window_end));
-            continue;
-        };
-        let lo = start.max(from.offset);
-        let hi = end.unwrap_or(window_end).min(window_end);
-        if lo >= hi {
-            continue;
-        }
-        covered.push((lo, hi));
-        if end.is_none() {
-            continue;
-        }
-        if let Some((p, held)) = piece((m, c), lo, hi)
-            && let Some(at) = moved_to(p.offset.exact().unwrap_or(lo))
-        {
-            found.push((
-                ArgMemory {
-                    offset: Offset::at(at),
-                    reg: to.reg,
-                    pointers: to.pointers,
-                    ..p
-                },
-                held,
-            ));
-        }
-    }
-    covered.sort();
-    let mut at = from.offset;
-    for (lo, hi) in covered.into_iter().chain([(window_end, window_end)]) {
-        if lo > at
-            && let (Some(source), Some(dest)) = (from.moved(at - from.offset), moved_to(at))
-        {
-            let gap = ArgMemory {
-                offset: Offset::at(dest),
-                len: Len::Fixed(lo - at),
-                ..to.memory(Len::Fixed(0))
-            };
-            found.push((gap, Contents::CopyOf(source)));
-        }
-        at = at.max(hi);
-    }
-    found
 }
 
 /// The run `last` and the run `next` as one, where `next` goes on from it.
@@ -1070,6 +877,7 @@ fn widen_writes(last: &Effects, next: &mut Effects) {
 
 impl ArgMemory {
     /// The 8 bytes `offset` bytes on from where register `reg` points, after following `pointers`.
+    #[cfg(test)]
     pub fn word(reg: Reg, pointers: Pointers, offset: i64) -> ArgMemory {
         ArgMemory {
             reg,
@@ -1187,14 +995,18 @@ fn arg_or_unknown(reached: Option<(Reg, Pointers, Offset)>, len: Len) -> Memory 
 }
 
 /// The memory `offset` bytes on from address `held`, after following `pointers`, as the caller's
-/// register, pointers and offset: `held` is the caller's own register moved, which moves the memory
-/// or, with pointers, where the first is; or a pointer the caller read from memory it reaches from
-/// one of its registers, followed by `pointers`. None for any other address, or past the pointers
+/// register, pointers and offset: `held` is an address in memory the caller reaches from one of
+/// its registers, which moves the memory or, with pointers, where the first is; or a pointer the
+/// caller read from such memory, followed by `pointers`. None for any other address, or past the pointers
 /// a path holds.
 fn behind(held: &Val, pointers: Pointers, offset: Offset) -> Option<(Reg, Pointers, Offset)> {
     match held {
-        Val::Entry(i, moved) if pointers.is_none() => Some((*i, Pointers::NONE, offset + *moved)),
-        Val::Entry(i, moved) => Some((*i, pointers.moved(moved.exact()?)?, offset)),
+        Val::Entry(i, before, moved) if pointers.is_none() => Some((*i, *before, offset + *moved)),
+        Val::Entry(i, before, moved) => Some((
+            *i,
+            before.then_all(pointers.moved(moved.exact()?)?)?,
+            offset,
+        )),
         Val::Loaded(
             Place::Arg {
                 reg,
@@ -1214,7 +1026,7 @@ impl Len {
     pub fn through_call(self, c: &RawCall) -> Len {
         match self {
             Len::Reg(r) => match &c[r] {
-                Val::Entry(i, Offset::ZERO) => Len::Reg(*i),
+                Val::Entry(i, Pointers::NONE, Offset::ZERO) => Len::Reg(*i),
                 v => v
                     .single()
                     .filter(|&n| n >= 0)
@@ -1298,19 +1110,18 @@ pub fn keys_at(c: &AtCall, m: ArgMemory, regions: &[DataRegion]) -> BTreeSet<[u8
     }
 }
 
-/// The effects a function's own body shows: every argument pair it compares, in unrolled 8-byte
-/// steps from offset 0, or in a loop (see `loop_compared_args`); and what its stores write (see
-/// `stores_written`), or memory not told apart where `stores_seen` is false and its stores are not
-/// recorded.
-/// `loops` are the function's natural loops.
+/// The effects a function's own body shows: the memory it compares (`compared`, as constant
+/// propagation finds it: words or runs of bytes loaded from two memories and compared, closed at
+/// its returns); and what its stores write (see `stores_written`), or memory not told apart where
+/// `stores_seen` is false and its stores are not recorded.
 pub fn body_effects(
     raw: &RawSnapshots,
-    loops: &BTreeMap<usize, BTreeSet<usize>>,
+    compared: &BTreeSet<ArgMemory>,
     stores_seen: bool,
 ) -> Effects {
-    let mut effects: Effects = compared_args(raw, loops)
-        .into_iter()
-        .map(|m| Effect::Compares(Memory::Arg(m)))
+    let mut effects: Effects = compared
+        .iter()
+        .map(|&m| Effect::Compares(Memory::Arg(m)))
         .collect();
     if stores_seen {
         effects.extend(stores_written(raw));
@@ -1331,104 +1142,6 @@ fn stores_written(raw: &RawSnapshots) -> impl Iterator<Item = Effect> + '_ {
             let reached = behind(addr, Pointers::NONE, Offset::ZERO);
             Effect::Writes(arg_or_unknown(reached, Len::Fixed(i64::from(*size))))
         })
-}
-
-/// The argument memory a function's own body compares (see `body_effects`).
-fn compared_args(raw: &RawSnapshots, loops: &BTreeMap<usize, BTreeSet<usize>>) -> ComparedArgs {
-    let mut out = unrolled_compared_args(raw);
-    out.extend(loop_compared_args(raw, loops));
-    out
-}
-
-/// The register whose own memory `p` is in, with no pointer followed.
-fn own(p: &Place) -> Option<Reg> {
-    match p {
-        Place::Arg {
-            reg,
-            pointers: Pointers::NONE,
-            ..
-        } => Some(*reg),
-        _ => None,
-    }
-}
-
-/// Argument pairs compared in a loop, as `memcmp` compiled into a program does: in one loop's
-/// body, a jump comparing values loaded through two arguments, and jumps on numbers computed from
-/// one other argument, the loop's bound and so the length. With more than one such other
-/// argument, the length is not known, and the pair is left out.
-fn loop_compared_args(
-    raw: &RawSnapshots,
-    loops: &BTreeMap<usize, BTreeSet<usize>>,
-) -> ComparedArgs {
-    let mut out = ComparedArgs::new();
-    for body in loops.values() {
-        let jumps: Vec<&[Val; 2]> = raw
-            .jumps
-            .iter()
-            .filter(|(idx, _)| body.contains(idx))
-            .flat_map(|(_, states)| states)
-            .collect();
-        let pairs: BTreeSet<(Reg, Reg)> = jumps
-            .iter()
-            .filter_map(|operands| match operands {
-                [Val::Loaded(a, _), Val::Loaded(b, _)] => {
-                    let (i, j) = (own(a)?, own(b)?);
-                    (i != j).then(|| (i.min(j), i.max(j)))
-                }
-                _ => None,
-            })
-            .collect();
-        for (i, j) in pairs {
-            let bounds: BTreeSet<Reg> = jumps
-                .iter()
-                .flat_map(|operands| operands.iter())
-                .filter_map(Val::derived_from)
-                .filter(|&k| k != i && k != j)
-                .collect();
-            if let (1, Some(&k)) = (bounds.len(), bounds.first()) {
-                out.extend([i, j].map(|reg| ArgMemory {
-                    reg,
-                    pointers: Pointers::NONE,
-                    offset: Offset::ZERO,
-                    len: Len::Reg(k),
-                }));
-            }
-        }
-    }
-    out
-}
-
-/// Argument pairs compared in unrolled 8-byte steps from offset 0.
-fn unrolled_compared_args(raw: &RawSnapshots) -> ComparedArgs {
-    let mut offsets: BTreeMap<(Reg, Reg), BTreeSet<i64>> = BTreeMap::new();
-    for [a, b] in raw.jumps.values().chain(raw.xors.values()).flatten() {
-        if let (Val::Loaded(a, 8), Val::Loaded(b, 8)) = (a, b)
-            && let (Some(i), Some(j)) = (own(a), own(b))
-            && let (Some(x), Some(y)) = (a.offset_at(), b.offset_at())
-            && i != j
-            && x == y
-        {
-            offsets.entry((i.min(j), i.max(j))).or_default().insert(x);
-        }
-    }
-    offsets
-        .into_iter()
-        .filter_map(|(regs, offs)| {
-            let n = offs.len() as i64;
-            offs.iter()
-                .copied()
-                .eq((0..n).map(|k| 8 * k))
-                .then_some((regs, 8 * n))
-        })
-        .flat_map(|((a, b), len)| {
-            [a, b].map(|reg| ArgMemory {
-                reg,
-                pointers: Pointers::NONE,
-                offset: Offset::ZERO,
-                len: Len::Fixed(len),
-            })
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -1456,7 +1169,7 @@ mod tests {
     }
 
     fn forwards() -> Regs<Val> {
-        regs![R1 => Entry(R1, Offset::at(0)), R2 => Entry(R2, Offset::at(0)), R3 => Entry(R3, Offset::at(0)), R4 => Entry(R4, Offset::at(0)), R5 => Entry(R5, Offset::at(0))]
+        regs![R1 => Entry(R1, Pointers::NONE, Offset::at(0)), R2 => Entry(R2, Pointers::NONE, Offset::at(0)), R3 => Entry(R3, Pointers::NONE, Offset::at(0)), R4 => Entry(R4, Pointers::NONE, Offset::at(0)), R5 => Entry(R5, Pointers::NONE, Offset::at(0))]
     }
 
     fn memcmp() -> Call {
@@ -1529,7 +1242,7 @@ mod tests {
     #[test]
     fn a_pointer_moved_before_the_call_moves_the_memory() {
         // memcmp(r1, r2 + 8, r3): r2's memory from 8 on.
-        let moved = forwards().with(R2, Entry(R2, Offset::at(8)));
+        let moved = forwards().with(R2, Entry(R2, Pointers::NONE, Offset::at(8)));
         let (s, c) = region(&[(10, &[(14, memcmp(), moved)])]);
         let at_8 = ArgMemory {
             offset: Offset::at(8),
@@ -1551,7 +1264,7 @@ mod tests {
                 &[(
                     14,
                     Call::Internal(20),
-                    forwards().with(R1, Entry(R1, Offset::at(8))),
+                    forwards().with(R1, Entry(R1, Pointers::NONE, Offset::at(8))),
                 )],
             ),
             (20, &[]),
@@ -1576,7 +1289,7 @@ mod tests {
     fn a_pointer_moved_by_a_range_moves_the_memory_by_it() {
         // 20 passes its r1 plus 0 to 8 bytes to 10's r2.
         let moved = Offset::between(Some(0), Some(8)).unwrap();
-        let regs = regs![R2 => Entry(R1, moved), R3 => Entry(R3, Offset::at(0))];
+        let regs = regs![R2 => Entry(R1, Pointers::NONE, moved), R3 => Entry(R3, Pointers::NONE, Offset::at(0))];
         let found = comparators_with_body(&[(20, &[(24, Call::Internal(10), regs)])], 10);
         assert_eq!(
             found[&20],
@@ -1587,7 +1300,7 @@ mod tests {
     #[test]
     fn recursion_moving_a_pointer_widens_its_offset() {
         // 10 compares r2 and r3, and calls itself with r2 8 bytes on: from 0, every offset up.
-        let regs = regs![R2 => Entry(R2, Offset::at(8)), R3 => Entry(R3, Offset::at(0))];
+        let regs = regs![R2 => Entry(R2, Pointers::NONE, Offset::at(8)), R3 => Entry(R3, Pointers::NONE, Offset::at(0))];
         let found = comparators_with_body(&[(10, &[(14, Call::Internal(10), regs)])], 10);
         let from_0 = Offset::between(Some(0), None).unwrap();
         assert_eq!(
@@ -1599,7 +1312,7 @@ mod tests {
     #[test]
     fn offsets_stay_apart_outside_a_cycle() {
         // 20 compares r2 and r3 itself, and passes them 32 bytes on to 10, which compares them.
-        let regs = regs![R2 => Entry(R2, Offset::at(32)), R3 => Entry(R3, Offset::at(32))];
+        let regs = regs![R2 => Entry(R2, Pointers::NONE, Offset::at(32)), R3 => Entry(R3, Pointers::NONE, Offset::at(32))];
         let (mut s, c) = region(&[(20, &[(24, Call::Internal(10), regs)]), (10, &[])]);
         let both = compares([
             fact(R2, false, Len::Fixed(32)),
@@ -1638,7 +1351,7 @@ mod tests {
     #[test]
     fn a_hash_passes_up_through_a_function_moving_its_registers() {
         // sol_sha256(r2, r3, r1): the output first, as a Rust function returning a digest takes it.
-        let regs = regs![R1 => Entry(R2, Offset::at(0)), R2 => Entry(R3, Offset::at(0)), R3 => Entry(R1, Offset::at(0))];
+        let regs = regs![R1 => Entry(R2, Pointers::NONE, Offset::at(0)), R2 => Entry(R3, Pointers::NONE, Offset::at(0)), R3 => Entry(R1, Pointers::NONE, Offset::at(0))];
         let (s, c) = region(&[(10, &[(14, sha256(), regs)])]);
         let digest = Digest {
             function: HashFunction::Sha256,
@@ -1677,7 +1390,7 @@ mod tests {
     #[test]
     fn a_copy_into_an_argument_is_its_write() {
         // memcpy(r2 + 8, .., 16).
-        let regs = regs![R1 => Entry(R2, Offset::at(8)), R3 => consts(16)];
+        let regs = regs![R1 => Entry(R2, Pointers::NONE, Offset::at(8)), R3 => consts(16)];
         let at_8 = ArgMemory {
             offset: Offset::at(8),
             ..fact(R2, false, Len::Fixed(16))
@@ -1696,7 +1409,7 @@ mod tests {
 
     #[test]
     fn a_copy_of_a_length_not_known_writes_everything_from_its_start() {
-        let regs = regs![R1 => Entry(R2, Offset::at(0)), R3 => Val::Unknown];
+        let regs = regs![R1 => Entry(R2, Pointers::NONE, Offset::at(0)), R3 => Val::Unknown];
         assert_eq!(
             written_by_a_call(memcpy(), regs, &[]),
             [Effect::Writes(Memory::Arg(fact(R2, false, Len::Unbounded)))].into()
@@ -1707,7 +1420,7 @@ mod tests {
     fn a_copy_moved_by_a_range_writes_from_its_lowest_start_to_its_highest_end() {
         // memcpy(r2 + 0..=8, .., 16): bytes 0 to 24.
         let moved = Offset::between(Some(0), Some(8)).unwrap();
-        let regs = regs![R1 => Entry(R2, moved), R3 => consts(16)];
+        let regs = regs![R1 => Entry(R2, Pointers::NONE, moved), R3 => consts(16)];
         assert_eq!(
             written_by_a_call(memcpy(), regs, &[]),
             [Effect::Writes(Memory::Arg(fact(R2, false, Len::Fixed(24))))].into()
@@ -1770,7 +1483,7 @@ mod tests {
             ..fact(R2, false, Len::Fixed(8))
         };
         assert_eq!(
-            with_slot(Entry(R2, Offset::at(8))),
+            with_slot(Entry(R2, Pointers::NONE, Offset::at(8))),
             [Effect::Writes(Memory::Arg(at_8))].into()
         );
         assert_eq!(with_slot(Val::Unknown), [WRITES_UNKNOWN].into());
@@ -1930,139 +1643,6 @@ mod tests {
         assert_eq!(merged, PartialStore::from_iter(runs));
     }
 
-    /// The partial store of `runs`.
-    fn store_of<const N: usize>(runs: [(ArgMemory, Contents); N]) -> PartialStore {
-        runs.into_iter().collect()
-    }
-
-    /// `store` once a write of the bytes from `lo` to `end` through `base` is forgotten.
-    fn after_write(
-        store: &PartialStore,
-        base: Option<(Reg, Pointers)>,
-        bytes: (Option<i64>, Option<i64>),
-    ) -> PartialStore {
-        let mut store = store.clone();
-        forget(&mut store, base, bytes);
-        store
-    }
-
-    const R1_BASE: Option<(Reg, Pointers)> = Some((R1, Pointers::NONE));
-
-    #[test]
-    fn a_write_forgets_every_run_through_another_base() {
-        let r2 = run(R2, 0, Len::Fixed(8), constant([1]));
-        let behind_r1 = (
-            ArgMemory {
-                pointers: Pointers::at(0),
-                ..ArgMemory::word(R1, Pointers::NONE, 0)
-            },
-            constant([2]),
-        );
-        let store = store_of([r2, behind_r1]);
-        assert!(after_write(&store, R1_BASE, (Some(64), Some(72))).is_empty());
-    }
-
-    #[test]
-    fn a_write_to_memory_not_told_apart_forgets_everything() {
-        let store = store_of([run(R1, 0, Len::Fixed(8), constant([1]))]);
-        assert!(after_write(&store, None, (Some(0), Some(1))).is_empty());
-    }
-
-    #[test]
-    fn a_run_of_a_register_length_stays_only_under_a_write_wholly_below_it() {
-        let store = store_of([run(R1, 16, Len::Reg(R3), copy_of(R2, 0))]);
-        assert_eq!(after_write(&store, R1_BASE, (Some(8), Some(16))), store);
-        // Its end is not known: a write anywhere above its start may be within it.
-        assert!(after_write(&store, R1_BASE, (Some(4096), Some(4104))).is_empty());
-        assert!(after_write(&store, R1_BASE, (Some(8), Some(17))).is_empty());
-    }
-
-    #[test]
-    fn a_write_trims_constants_by_whole_words() {
-        // One byte written at 9: the word at 8 goes; those at 0, 16 and 24 stay.
-        let store = store_of([run(R1, 0, Len::Fixed(32), constant([0]))]);
-        let trimmed = store_of([
-            run(R1, 0, Len::Fixed(8), constant([0])),
-            run(R1, 16, Len::Fixed(16), constant([0])),
-        ]);
-        assert_eq!(after_write(&store, R1_BASE, (Some(9), Some(10))), trimmed);
-    }
-
-    #[test]
-    fn a_write_trims_copies_by_bytes() {
-        let store = store_of([run(R1, 0, Len::Fixed(32), copy_of(R2, 0))]);
-        let trimmed = store_of([
-            run(R1, 0, Len::Fixed(8), copy_of(R2, 0)),
-            run(R1, 12, Len::Fixed(20), copy_of(R2, 12)),
-        ]);
-        assert_eq!(after_write(&store, R1_BASE, (Some(8), Some(12))), trimmed);
-    }
-
-    #[test]
-    fn a_write_with_no_bound_forgets_every_byte_that_way() {
-        let store = store_of([run(R1, 0, Len::Fixed(32), copy_of(R2, 0))]);
-        let below = store_of([run(R1, 8, Len::Fixed(24), copy_of(R2, 8))]);
-        assert_eq!(after_write(&store, R1_BASE, (None, Some(8))), below);
-        let above = store_of([run(R1, 0, Len::Fixed(16), copy_of(R2, 0))]);
-        assert_eq!(after_write(&store, R1_BASE, (Some(16), None)), above);
-    }
-
-    #[test]
-    fn a_partial_store_holds_whole_words_of_constants_and_any_bytes_of_copies() {
-        let store = store_of([
-            run(R1, 0, Len::Fixed(16), constant([5])),
-            run(R1, 16, Len::Fixed(16), copy_of(R2, 8)),
-            run(R1, 32, Len::Reg(R3), copy_of(R2, 0)),
-        ]);
-        let at = |offset| ArgStart {
-            reg: R1,
-            pointers: Pointers::NONE,
-            offset,
-        };
-        assert_eq!(held(&store, at(8), 8), Some(constant([5])));
-        assert_eq!(held(&store, at(4), 8), None);
-        assert_eq!(held(&store, at(8), 4), None);
-        assert_eq!(held(&store, at(20), 4), Some(copy_of(R2, 12)));
-        // Across the end of a run, or in a run of a length not known.
-        assert_eq!(held(&store, at(28), 8), None);
-        assert_eq!(held(&store, at(32), 8), None);
-    }
-
-    #[test]
-    fn a_copy_takes_what_the_store_holds_of_the_memory_copied() {
-        let r1 = ArgStart {
-            reg: R1,
-            pointers: Pointers::NONE,
-            offset: 0,
-        };
-        let r2 = ArgStart { reg: R2, ..r1 };
-        // 5 written at r2 + 8: copied as 5, the rest as what r2's memory held.
-        let store = store_of([run(R2, 8, Len::Fixed(8), constant([5]))]);
-        let copy = merged_runs(copied(&store, r2, r1, Len::Fixed(24)));
-        let expected = store_of([
-            run(R1, 0, Len::Fixed(8), copy_of(R2, 0)),
-            run(R1, 8, Len::Fixed(8), constant([5])),
-            run(R1, 16, Len::Fixed(8), copy_of(R2, 16)),
-        ]);
-        assert_eq!(copy, expected);
-        // Zeros from r2 + 4, copied 16 bytes from r2: the word from 4, and nothing of 12 to 16,
-        // which the zeros cover but no whole word of them does.
-        let store = store_of([run(R2, 4, Len::Fixed(16), constant([0]))]);
-        let copy = merged_runs(copied(&store, r2, r1, Len::Fixed(16)));
-        let expected = store_of([
-            run(R1, 0, Len::Fixed(4), copy_of(R2, 0)),
-            run(R1, 4, Len::Fixed(8), constant([0])),
-        ]);
-        assert_eq!(copy, expected);
-        // A length taken from a register: only where the store holds nothing from there up.
-        let below = store_of([run(R2, 0, Len::Fixed(8), constant([0]))]);
-        let from_8 = r2.moved(8).expect("small");
-        let over_r3 = [(r1.memory(Len::Reg(R3)), Contents::CopyOf(from_8))];
-        assert_eq!(copied(&below, from_8, r1, Len::Reg(R3)), over_r3);
-        let above = store_of([run(R2, 16, Len::Fixed(8), constant([0]))]);
-        assert!(copied(&above, from_8, r1, Len::Reg(R3)).is_empty());
-    }
-
     #[test]
     fn paths_meet_on_the_bytes_both_cover() {
         let store =
@@ -2137,8 +1717,7 @@ mod tests {
 
     #[test]
     fn memcmp_with_a_constant_length_is_a_fixed_comparison() {
-        let regs =
-            regs![R1 => Entry(R1, Offset::at(0)), R2 => Entry(R2, Offset::at(0)), R3 => consts(32)];
+        let regs = regs![R1 => Entry(R1, Pointers::NONE, Offset::at(0)), R2 => Entry(R2, Pointers::NONE, Offset::at(0)), R3 => consts(32)];
         let (s, c) = region(&[(10, &[(14, memcmp(), regs)])]);
         assert!(compared(&summaries(&s, &c)[&10]).all(|a| a.len == Len::Fixed(32)));
     }
@@ -2157,7 +1736,7 @@ mod tests {
     #[test]
     fn wrapper_compares_the_arguments_it_passes() {
         // 20 passes its r3 and r1 to 10's compared registers r2 and r3.
-        let regs = regs![R2 => Entry(R3, Offset::at(0)), R3 => Entry(R1, Offset::at(0))];
+        let regs = regs![R2 => Entry(R3, Pointers::NONE, Offset::at(0)), R3 => Entry(R1, Pointers::NONE, Offset::at(0))];
         let found = comparators_with_body(&[(20, &[(24, Call::Internal(10), regs)])], 10);
         assert_eq!(
             found[&20],
@@ -2171,7 +1750,7 @@ mod tests {
     #[test]
     fn one_argument_compared_with_something_of_the_function_s_own() {
         // 20 passes its r4 to 10's r3, and a buffer of its own to 10's r2: only r4 is compared.
-        let regs = regs![R2 => Val::Stack(Offset::at(-64)), R3 => Entry(R4, Offset::at(0))];
+        let regs = regs![R2 => Val::Stack(Offset::at(-64)), R3 => Entry(R4, Pointers::NONE, Offset::at(0))];
         let found = comparators_with_body(&[(20, &[(24, Call::Internal(10), regs)])], 10);
         assert_eq!(found[&20], compares([fact(R4, false, Len::Fixed(32))]));
     }
@@ -2179,8 +1758,8 @@ mod tests {
     #[test]
     fn a_wrapper_of_a_wrapper_at_a_lower_index() {
         // 0 calls 20 calls 10: found on the second pass.
-        let to_20 = regs![R2 => Entry(R1, Offset::at(0)), R3 => Entry(R2, Offset::at(0))];
-        let to_10 = regs![R2 => Entry(R2, Offset::at(0)), R3 => Entry(R3, Offset::at(0))];
+        let to_20 = regs![R2 => Entry(R1, Pointers::NONE, Offset::at(0)), R3 => Entry(R2, Pointers::NONE, Offset::at(0))];
+        let to_10 = regs![R2 => Entry(R2, Pointers::NONE, Offset::at(0)), R3 => Entry(R3, Pointers::NONE, Offset::at(0))];
         let found = comparators_with_body(
             &[
                 (0, &[(3, Call::Internal(20), to_20)]),
@@ -2202,9 +1781,9 @@ mod tests {
     fn facts_from_a_later_pass_are_added_to_a_function_already_found() {
         // 0 calls memcmp with its r1 (found on the first pass), and 20 with its r2. 20 calls 10
         // further down, so it is found later in the same pass, and 0 gains r2 on the next one.
-        let memcmp_r1 = regs![R1 => Entry(R1, Offset::at(0)), R3 => consts(32)];
-        let to_20 = regs![R2 => Entry(R2, Offset::at(0))];
-        let to_10 = regs![R2 => Entry(R2, Offset::at(0))];
+        let memcmp_r1 = regs![R1 => Entry(R1, Pointers::NONE, Offset::at(0)), R3 => consts(32)];
+        let to_20 = regs![R2 => Entry(R2, Pointers::NONE, Offset::at(0))];
+        let to_10 = regs![R2 => Entry(R2, Pointers::NONE, Offset::at(0))];
         let found = comparators_with_body(
             &[
                 (
@@ -2232,7 +1811,7 @@ mod tests {
     #[test]
     fn passing_what_an_argument_points_to_adds_a_pointer_load() {
         // 20 passes *r2 to 10's r2, and its own r3 to 10's r3.
-        let regs = regs![R2 => pointee(R2), R3 => Entry(R3, Offset::at(0))];
+        let regs = regs![R2 => pointee(R2), R3 => Entry(R3, Pointers::NONE, Offset::at(0))];
         let found = comparators_with_body(&[(20, &[(24, Call::Internal(10), regs)])], 10);
         assert_eq!(
             found[&20],
@@ -2266,7 +1845,7 @@ mod tests {
     fn only_the_function_s_own_arguments_are_compared() {
         // 20 passes a constant and a stack buffer; 30 passes a constant and its own r1.
         let none = regs![R2 => consts(5), R3 => Val::Stack(Offset::at(-64))];
-        let one = regs![R2 => consts(5), R3 => Entry(R1, Offset::at(0))];
+        let one = regs![R2 => consts(5), R3 => Entry(R1, Pointers::NONE, Offset::at(0))];
         let found = comparators_with_body(
             &[
                 (20, &[(24, Call::Internal(10), none)]),
@@ -2276,94 +1855,5 @@ mod tests {
         );
         assert!(!found.contains_key(&20));
         assert_eq!(found[&30], compares([fact(R1, false, Len::Fixed(32))]));
-    }
-
-    /// Raw snapshots whose jumps compare these operand pairs.
-    fn raw_jumps(pairs: &[(Val, Val)]) -> RawSnapshots {
-        let mut r = RawSnapshots::default();
-        for (k, (a, b)) in pairs.iter().cloned().enumerate() {
-            r.jumps.insert(k, [[a, b]].into());
-        }
-        r
-    }
-
-    fn arg(r: Reg, off: i64) -> Val {
-        Val::Loaded(Place::arg(r, Offset::at(off)), 8)
-    }
-
-    #[test]
-    fn offsets_with_a_gap_are_not_a_comparison() {
-        let r = raw_jumps(&[
-            (arg(R2, 0), arg(R3, 0)),
-            (arg(R2, 8), arg(R3, 8)),
-            (arg(R2, 24), arg(R3, 24)),
-        ]);
-        assert!(compared_args(&r, &BTreeMap::new()).is_empty());
-    }
-
-    #[test]
-    fn different_offsets_are_not_a_comparison() {
-        let r = raw_jumps(&[(arg(R2, 0), arg(R3, 8)), (arg(R2, 8), arg(R3, 16))]);
-        assert!(compared_args(&r, &BTreeMap::new()).is_empty());
-    }
-
-    #[test]
-    fn unrolled_comparison_of_two_arguments() {
-        let r = raw_jumps(&[
-            (arg(R2, 0), arg(R3, 0)),
-            (arg(R2, 8), arg(R3, 8)),
-            (arg(R2, 16), arg(R3, 16)),
-            (arg(R2, 24), arg(R3, 24)),
-        ]);
-        assert_eq!(
-            compared_args(&r, &BTreeMap::new()),
-            [R2, R3]
-                .map(|reg| ArgMemory {
-                    reg,
-                    pointers: Pointers::NONE,
-                    offset: Offset::ZERO,
-                    len: Len::Fixed(32)
-                })
-                .into()
-        );
-    }
-
-    #[test]
-    fn every_compared_pair_counts() {
-        // r1 with r2 over 32 bytes, and r3 with r4 over 16: all four arguments are compared.
-        let r = raw_jumps(&[
-            (arg(R1, 0), arg(R2, 0)),
-            (arg(R1, 8), arg(R2, 8)),
-            (arg(R1, 16), arg(R2, 16)),
-            (arg(R1, 24), arg(R2, 24)),
-            (arg(R3, 0), arg(R4, 0)),
-            (arg(R3, 8), arg(R4, 8)),
-        ]);
-        assert_eq!(
-            compared_args(&r, &BTreeMap::new()),
-            [
-                fact(R1, false, Len::Fixed(32)),
-                fact(R2, false, Len::Fixed(32)),
-                fact(R3, false, Len::Fixed(16)),
-                fact(R4, false, Len::Fixed(16)),
-            ]
-            .into()
-        );
-    }
-
-    #[test]
-    fn compared_registers_are_ordered_lower_first() {
-        let r = raw_jumps(&[(arg(R3, 0), arg(R2, 0)), (arg(R3, 8), arg(R2, 8))]);
-        assert_eq!(
-            compared_args(&r, &BTreeMap::new()),
-            [R2, R3]
-                .map(|reg| ArgMemory {
-                    reg,
-                    pointers: Pointers::NONE,
-                    offset: Offset::ZERO,
-                    len: Len::Fixed(16)
-                })
-                .into()
-        );
     }
 }

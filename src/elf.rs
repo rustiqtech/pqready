@@ -1190,7 +1190,7 @@ mod rule_fixture_tests {
         fs.iter().flat_map(|f| f.calls.values().flatten()).any(|c| {
             [R1, R2, R3]
                 .into_iter()
-                .all(|r| c.raw[r] == Val::Entry(r, Offset::ZERO))
+                .all(|r| c.raw[r] == Val::Entry(r, crate::pointers::Pointers::NONE, Offset::ZERO))
         })
     }
 
