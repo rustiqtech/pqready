@@ -28,7 +28,6 @@ mod precompile;
 mod profile;
 mod regions;
 mod registers;
-mod returns;
 mod sbpf;
 mod syscalls;
 

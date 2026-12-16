@@ -34,7 +34,7 @@ const CLASS_JMP32: u8 = 0x06;
 
 pub type Calls = FxHashMap<usize, Call>;
 /// Call instructions after which execution does not go on: calls to a function or syscall that
-/// never returns (see `returns::stops`).
+/// never returns (see `callgraph::CallGraph::stops`).
 pub type Stops = rustc_hash::FxHashSet<usize>;
 pub type RelocCalls = FxHashMap<usize, RelocCall>;
 

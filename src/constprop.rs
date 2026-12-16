@@ -19,17 +19,17 @@
 //!   syscall yields a constant; otherwise the site counts as unknown.
 
 use crate::{
-    blocks, callgraph,
-    effects::{self, Effects, Len, Memory, Summary, Values},
+    blocks,
+    callgraph::{self, CallGraph},
+    effects::{self, Effect, Effects, Len, Memory, Summary, Values},
     join::{Join, Merge},
     loops,
     registers::{R0, R1, R10, Reg, Regs},
-    returns,
     sbpf::{self, Call, Calls, Code, Instr, Stops},
 };
 use imbl::{OrdMap, ordmap::DiffItem};
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -1043,8 +1043,8 @@ pub fn analyze_range(code: &Code, calls: &Calls, roots: &BTreeSet<usize>) -> Ran
         Call::Internal(t) => Some(*t),
         _ => None,
     }));
-    let stops = returns::stops(code, calls, &entries);
-    let (fns, summaries) = analyze_callees_first(code, calls, &stops, &entries);
+    let graph = callgraph::of_code(code, calls, &entries);
+    let (fns, summaries) = analyze_callees_first(code, calls, &graph);
 
     // Functions reachable from the roots through direct calls.
     let mut reachable_fns = BTreeSet::new();
@@ -1178,21 +1178,17 @@ pub fn analyze_range(code: &Code, calls: &Calls, roots: &BTreeSet<usize>) -> Ran
 /// What each function's callers see of it, keyed by its entry instruction (see `effects::Summary`).
 pub type Summaries = FxHashMap<usize, Summary>;
 
-/// Analyse every function callee first, so that each call forgets only what its callee writes and
-/// takes up its other effects (see `effects`). Components of the call graph at the same level (one
-/// above the highest component they call) do not depend on each other, and are analysed in
-/// parallel.
+/// Analyse every function callee first, along `graph`, so that each call forgets only what its
+/// callee writes and takes up its other effects (see `effects`), and execution goes on after it only
+/// where the callee returns. Components of the call graph at the same level (one above the highest
+/// component they call) do not depend on each other, and are analysed in parallel.
 fn analyze_callees_first(
     code: &Code,
     calls: &Calls,
-    stops: &Stops,
-    entries: &BTreeSet<usize>,
+    graph: &CallGraph,
 ) -> (BTreeMap<usize, FnInfo>, Summaries) {
-    let callees: FxHashMap<usize, Vec<usize>> = entries
-        .par_iter()
-        .map(|&e| (e, internal_callees(code, calls, stops, e)))
-        .collect();
-    let components = callgraph::components(entries, &callees);
+    let stops = graph.stops(calls);
+    let (components, callees) = (&graph.components, &graph.callees);
     let mut component_of: FxHashMap<usize, usize> = FxHashMap::default();
     let mut level_of = vec![0; components.len()];
     let mut levels: Vec<Vec<usize>> = Vec::new();
@@ -1219,7 +1215,8 @@ fn analyze_callees_first(
             .par_iter()
             .map(|&c| {
                 let (members, cyclic) = &components[c];
-                analyze_component(code, calls, stops, members, *cyclic, &summaries)
+                let returning = &graph.returning;
+                analyze_component(code, calls, &stops, members, *cyclic, &summaries, returning)
             })
             .collect();
         for (e, info, summary) in done.into_iter().flatten() {
@@ -1231,9 +1228,9 @@ fn analyze_callees_first(
 }
 
 /// Analyse the functions of one component of the call graph, given the summaries of those it
-/// calls, and summarise them (`summarize`). A cycle starts from doing nothing, and is analysed again
-/// with what the last round found until its summaries stop changing, each round's joined with the
-/// last's (`Summary::joined`).
+/// calls, and summarise them (`summarize`), those in `returning` returning. A cycle starts from
+/// doing nothing else, and is analysed again with what the last round found until its summaries
+/// stop changing, each round's joined with the last's (`Summary::joined`).
 fn analyze_component(
     code: &Code,
     calls: &Calls,
@@ -1241,6 +1238,7 @@ fn analyze_component(
     members: &[usize],
     cyclic: bool,
     done: &Summaries,
+    returning: &FxHashSet<usize>,
 ) -> Vec<(usize, FnInfo, Summary)> {
     let analyze = |own: &Summaries| -> Vec<FnInfo> {
         let lookup = |t: usize| own.get(&t).or_else(|| done.get(&t));
@@ -1249,12 +1247,21 @@ fn analyze_component(
             .map(|&m| analyze_function(code, calls, stops, m, &lookup))
             .collect()
     };
-    let mut own: Summaries = members.iter().map(|&m| (m, Summary::default())).collect();
+    let returns = |m: usize| returning.contains(&m).then_some(Effect::Returns);
+    let mut own: Summaries = members
+        .iter()
+        .map(|&m| {
+            (
+                m,
+                Summary::new(returns(m).into_iter().collect(), &Values::new()),
+            )
+        })
+        .collect();
     let mut round = 0;
     loop {
         round += 1;
         let infos = analyze(&own);
-        let mut found = summarize(members, &infos, cyclic, calls, done);
+        let mut found = summarize(members, &infos, cyclic, calls, done, &returns);
         if !cyclic {
             return with_summaries(members, infos, &found);
         }
@@ -1279,13 +1286,15 @@ fn analyze_component(
 
 /// The summaries of the functions `members` of one component of the call graph, from what was
 /// recorded in them (`infos`), given those of the functions it calls (`done`): their effects
-/// (`effects::of_component`), and what they leave in the memory they are given.
+/// (`effects::of_component`), whether each returns (`returns`, settled by the call graph), and what
+/// they leave in the memory they are given.
 fn summarize(
     members: &[usize],
     infos: &[FnInfo],
     cyclic: bool,
     calls: &Calls,
     done: &Summaries,
+    returns: &dyn Fn(usize) -> Option<Effect>,
 ) -> Summaries {
     let functions: Vec<effects::Function> = members
         .iter()
@@ -1308,7 +1317,8 @@ fn summarize(
         .iter()
         .zip(infos)
         .map(|(m, info)| {
-            let effects = found.remove(m).unwrap_or_default();
+            let mut effects = found.remove(m).unwrap_or_default();
+            effects.extend(returns(*m));
             (*m, Summary::new(effects, &info.exit_values))
         })
         .collect()
@@ -1326,25 +1336,6 @@ fn with_summaries(
         .zip(infos)
         .map(|(m, info)| (m, info, summaries[&m].clone()))
         .collect()
-}
-
-/// The internal functions the body entered at `entry` calls. What a function reaches does not
-/// depend on values, so this is the call graph `analyze_function` will see.
-fn internal_callees(code: &Code, calls: &Calls, stops: &Stops, entry: usize) -> Vec<usize> {
-    let mut seen = BTreeSet::new();
-    let mut found = BTreeSet::new();
-    let (mut work, mut succ) = (vec![entry], Vec::new());
-    while let Some(idx) = work.pop() {
-        if !seen.insert(idx) {
-            continue;
-        }
-        if let Some(Call::Internal(t)) = calls.get(&idx) {
-            found.insert(*t);
-        }
-        sbpf::successors(code, stops, idx, &mut succ);
-        work.extend(&succ);
-    }
-    found.into_iter().collect()
 }
 
 /// All pairwise sums of two constant sets (unknown past `MAX_SET`); an address plus one constant;
@@ -2228,7 +2219,8 @@ mod tests {
         [syscall("sol_memcpy_"), exit()]
     }
 
-    /// A summary writing `len` bytes from `offset` in r1's memory, leaving `values`.
+    /// A summary of a function returning, writing `len` bytes from `offset` in r1's memory, leaving
+    /// `values`.
     fn writes_r1(offset: i64, len: Len, values: Values) -> Summary {
         let m = ArgMemory {
             reg: R1,
@@ -2237,7 +2229,7 @@ mod tests {
             len,
         };
         Summary {
-            effects: [Effect::Writes(Memory::Arg(m))].into(),
+            effects: [Effect::Writes(Memory::Arg(m)), Effect::Returns].into(),
             values,
         }
     }
@@ -2377,7 +2369,11 @@ mod tests {
         let getter = [instr(0x15, 3, 0, 1, 0), instr(0x7a, 1, 0, 0, 5), exit()];
         let (code, r) = returned_through_r1(&getter);
         let getter = &r.summaries[&at_slot(&code, 7)];
-        assert_eq!(getter.effects.len(), 1);
+        let writes = getter
+            .effects
+            .iter()
+            .filter(|e| matches!(e, Effect::Writes(_)));
+        assert_eq!(writes.count(), 1);
         assert!(getter.values.is_empty());
         assert_eq!(
             one(&r.snapshots[&0].calls[&5]).raw[R2],
@@ -2756,7 +2752,9 @@ mod tests {
         code.model_alu = true;
         let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
         let r = analyze_range(&code, &calls, &[0].into());
-        assert_eq!(r.effects[&0], compared([R1, R3], Len::Reg(R2)));
+        let mut returning = compared([R1, R3], Len::Reg(R2));
+        returning.insert(Effect::Returns);
+        assert_eq!(r.effects[&0], returning);
     }
 
     #[test]

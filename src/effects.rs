@@ -132,6 +132,10 @@ pub enum Effect {
     Hashes(Digest),
     /// May write this memory.
     Writes(Memory),
+    /// Returns: some path from its entry reaches an exit. A function without it never returns,
+    /// and execution does not go on after a call to it (see `callgraph`). Not passed up through a
+    /// call: a callee returning is what lets the caller's paths go on past the call.
+    Returns,
 }
 
 /// A function's effects.
@@ -168,6 +172,7 @@ impl Effect {
                 })
             }
             Effect::Writes(m) => m.located_through(c).map(Effect::Writes),
+            Effect::Returns => None,
         }
     }
 
@@ -253,14 +258,15 @@ impl Summary {
         Summary::new(grown(&self.effects, found.effects, widen), &values)
     }
 
-    /// The summary of a call to anything not known: it may write memory not told apart.
+    /// The summary of a call to anything not known: it may write memory not told apart, and is
+    /// taken to return.
     pub fn unknown() -> &'static Summary {
         &UNKNOWN
     }
 }
 
 static UNKNOWN: LazyLock<Summary> = LazyLock::new(|| Summary {
-    effects: [WRITES_UNKNOWN].into(),
+    effects: [WRITES_UNKNOWN, Effect::Returns].into(),
     values: Values::new(),
 });
 
@@ -312,9 +318,9 @@ pub fn syscall_summary(name: &str) -> &'static Summary {
 
 /// The syscalls whose effects are known: `sol_memcmp_` compares r1 and r2 over r3 bytes and writes
 /// its result at r4; the memory syscalls write r1's memory over r3 bytes; the hash syscalls hash r2
-/// slices described at r1 into r3; logging and stopping write nothing. The invoke syscalls invoke
-/// the program whose ID their instruction holds, and may write memory not told apart, as the
-/// program invoked may.
+/// slices described at r1 into r3; logging writes nothing. The invoke syscalls invoke the program
+/// whose ID their instruction holds, and may write memory not told apart, as the program invoked
+/// may. Each returns, but `abort` and `sol_panic_`, which do nothing else.
 static SYSCALLS: LazyLock<FxHashMap<&'static str, Summary>> = LazyLock::new(|| {
     let at = |reg, len| {
         Memory::Arg(ArgMemory {
@@ -340,8 +346,6 @@ static SYSCALLS: LazyLock<FxHashMap<&'static str, Summary>> = LazyLock::new(|| {
         "sol_log_pubkey",
         "sol_log_compute_units_",
         "sol_log_data",
-        "sol_panic_",
-        "abort",
     ]
     .map(|name| (name, vec![]));
     let others = [
@@ -375,11 +379,18 @@ static SYSCALLS: LazyLock<FxHashMap<&'static str, Summary>> = LazyLock::new(|| {
             ],
         ),
     ];
-    hashes
+    let returning = hashes
         .into_iter()
         .chain(memory)
         .chain(none)
         .chain(others)
+        .map(|(name, mut effects)| {
+            effects.push(Effect::Returns);
+            (name, effects)
+        });
+    let stopping = ["sol_panic_", "abort"].map(|name| (name, vec![]));
+    returning
+        .chain(stopping)
         .map(|(name, effects)| {
             (
                 name,
@@ -397,7 +408,7 @@ pub struct Function<'a> {
     pub calls: Vec<(usize, &'a RawCall)>,
 }
 
-/// The effects of the functions of one component of the call graph (see `callgraph::components`),
+/// The effects of the functions of one component of the call graph (see `callgraph::walk`),
 /// given those of the functions it calls (`done`): each one's own body's, and its calls' on any
 /// path, translated through what each call is given (`Effect::through_call`), the memory written
 /// settled (`settle_writes`). The functions of a cycle are worked out again until none changes,
@@ -1451,6 +1462,25 @@ mod tests {
         .into();
         settle_writes(&mut effects);
         assert_eq!(effects, [WRITES_UNKNOWN].into());
+    }
+
+    #[test]
+    fn every_syscall_returns_but_those_that_stop() {
+        for stops in ["abort", "sol_panic_"] {
+            assert!(syscall_summary(stops).effects.is_empty(), "{stops}");
+        }
+        for returns in [
+            "sol_log_",
+            "sol_memcpy_",
+            "sol_sha256",
+            "sol_invoke_signed_c",
+        ] {
+            assert!(
+                syscall_summary(returns).effects.contains(&Effect::Returns),
+                "{returns}"
+            );
+        }
+        assert!(Summary::unknown().effects.contains(&Effect::Returns));
     }
 
     #[test]
