@@ -251,26 +251,27 @@ impl Affine {
 
     /// `a - b` as `x - y + k`, two numbers and a constant, where it is one: what is left once the
     /// terms both have cancel is at most one number added and one taken away, a symbol's multiple
-    /// being a number of its own (`Var::Times`). Either may be zero.
+    /// being a number of its own (`Var::Times`). Either may be zero. None where a factor overflows.
     pub fn difference(a: Affine, b: Affine) -> Option<(Var, Var, i64)> {
         let mut terms: Vec<(Var, i64)> = Vec::new();
-        let mut add = |v: Var, by: i64| {
+        let mut add = |v: Var, by: i64| -> Option<()> {
             if v == Var::Zero {
-                return;
+                return Some(());
             }
             match terms.iter_mut().find(|(w, _)| *w == v) {
-                Some((_, n)) => *n += by,
+                Some((_, n)) => *n = n.checked_add(by)?,
                 None => terms.push((v, by)),
             }
+            Some(())
         };
         if a.base != b.base {
-            add(a.base.var()?, 1);
-            add(b.base.var()?, -1);
+            add(a.base.var()?, 1)?;
+            add(b.base.var()?, -1)?;
         }
         for (term, by) in [(a.term, 1), (b.term, -1)] {
             match term {
                 Term::None => {}
-                Term::Sym(s, f) => add(Var::Sym(s), by * f),
+                Term::Sym(s, f) => add(Var::Sym(s), f.checked_mul(by)?)?,
                 Term::Unknown => return None,
             }
         }
@@ -493,6 +494,12 @@ mod tests {
             Some(Var::Times(s, 5))
         );
         assert_eq!(Affine::number(4).scaled(8), Some(Affine::number(32)));
+        // A factor whose negation overflows leaves no difference, rather than overflowing.
+        let least = Affine {
+            term: Term::Sym(s, i64::MIN),
+            ..Affine::number(0)
+        };
+        assert_eq!(Affine::difference(Affine::number(0), least), None);
         assert_eq!(Affine::of(Base::Frame).scaled(2), None);
     }
 

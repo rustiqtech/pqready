@@ -779,13 +779,19 @@ fn unbounded_computed(v: Affine, zone: &Zone) -> bool {
         .is_some_and(|s| s.is_computed() && !zone.bounds_any(|w| w.sym() == Some(s)))
 }
 
+/// `n / d` where `d` divides `n` exactly; none for 0, or where the quotient overflows (`i64::MIN`
+/// by -1).
+fn exact_quotient(n: i64, d: i64) -> Option<i64> {
+    (n.checked_rem(d)? == 0).then(|| n.checked_div(d)).flatten()
+}
+
 /// `offsets`, a location's value past its base on two paths, as `factor` times `from`'s plus a
 /// constant on both, where they are: from the symbols they name, or, both constants on both paths,
 /// from how much each moves.
 fn derived(offsets: [Affine; 2], from: [Affine; 2]) -> Option<(i64, i64)> {
     let on = |o: Affine, f: Affine| match (o.term, f.term) {
-        (Term::Sym(s, b), Term::Sym(t, a)) if s == t && b % a == 0 => {
-            let factor = b / a;
+        (Term::Sym(s, b), Term::Sym(t, a)) if s == t => {
+            let factor = exact_quotient(b, a)?;
             Some(Some((factor, o.k.checked_sub(factor.checked_mul(f.k)?)?)))
         }
         (Term::None, Term::None) => Some(None),
@@ -801,10 +807,7 @@ fn derived(offsets: [Affine; 2], from: [Affine; 2]) -> Option<(i64, i64)> {
         (None, None) => {
             let moved = from[1].k.checked_sub(from[0].k)?;
             let by = offsets[1].k.checked_sub(offsets[0].k)?;
-            if moved == 0 || by % moved != 0 {
-                return None;
-            }
-            let factor = by / moved;
+            let factor = exact_quotient(by, moved)?;
             (
                 factor,
                 offsets[0].k.checked_sub(factor.checked_mul(from[0].k)?)?,
@@ -4869,5 +4872,24 @@ mod tests {
         };
         let expected = [at(R2, 0, 16), at(R3, 8, 16)].into();
         assert_eq!(compares(&prog), expected);
+    }
+
+    #[test]
+    fn a_step_whose_quotient_overflows_derives_nothing() {
+        // On one path 0 and 0; on the other -1 and i64::MIN: i64::MIN / -1 does not fit.
+        let offsets = [Affine::number(0), Affine::number(i64::MIN)];
+        let from = [Affine::number(0), Affine::number(-1)];
+        assert_eq!(derived(offsets, from), None);
+        // Factors of one symbol likewise.
+        let s = joined(1, R1);
+        let times = |f| Affine {
+            term: Term::Sym(s, f),
+            ..Affine::number(0)
+        };
+        assert_eq!(derived([times(i64::MIN); 2], [times(-1); 2]), None);
+        // An exact step still derives: 8 bytes a round.
+        let steps = [Affine::number(0), Affine::number(8)];
+        let rounds = [Affine::number(0), Affine::number(1)];
+        assert_eq!(derived(steps, rounds), Some((8, 0)));
     }
 }
