@@ -10,7 +10,7 @@
 //! point, from no function returning.
 
 use crate::{
-    effects::{self, Effect},
+    effects,
     sbpf::{self, Call, Calls, Code, Stops},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -55,14 +55,13 @@ pub fn of_code(code: &Code, calls: &Calls, entries: &BTreeSet<usize>) -> CallGra
     })
 }
 
-/// Whether a call other than to an internal function returns, by its summary: a syscall's
-/// (`effects::syscall_summary`), and for anything not known, that it does.
+/// Whether a call other than to an internal function returns, by its effects: a syscall's
+/// (`effects::syscall_effects`), and for anything not known, that it does.
 fn returns(call: &Call) -> bool {
-    let summary = match call {
-        Call::Syscall { name, .. } => effects::syscall_summary(name),
-        _ => effects::Summary::unknown(),
-    };
-    summary.effects.contains(&Effect::Returns)
+    effects::returns(match call {
+        Call::Syscall { name, .. } => effects::syscall_effects(name),
+        _ => effects::unknown(),
+    })
 }
 
 impl CallGraph {

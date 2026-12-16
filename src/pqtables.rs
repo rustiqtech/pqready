@@ -87,7 +87,7 @@ fn ntt_table(q: u64, zeta: u64, n: usize, bits: u32, order: Order) -> Vec<u64> {
 /// FIPS 202, Algorithms 5 (rc) and 6: the round constants of Keccak-f[1600].
 pub fn keccak_round_constants() -> [u64; 24] {
     fn rc(t: usize) -> u64 {
-        if t % 255 == 0 {
+        if t.is_multiple_of(255) {
             return 1;
         }
         let mut r: u32 = 1;

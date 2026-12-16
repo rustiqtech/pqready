@@ -9,11 +9,12 @@
 //!
 //! The effects are comparisons, which precompile ID checks are made of; invocations, whose
 //! memory holds the invoked program's ID; hashing, of which hash chains are made; and writes, so
-//! that a call forgets only what its callee can write (see `constprop`). A function's `Summary`
-//! adds what it leaves in the memory it is given on every path.
+//! that a call forgets only what its callee can write (see `constprop`); and returning, with what
+//! memory it is given holds when it does (`PartialStore`): constants, and copies of memory it is
+//! given. A function's effects are all its callers see of it.
 
 use crate::{
-    constprop::{AtCall, ConstSet, Offset, Place, Pointers, RawCall, RawSnapshots, Val},
+    constprop::{AtCall, ConstSet, MAX_SET, Offset, Place, Pointers, RawCall, RawSnapshots, Val},
     join::{Join, Merge},
     regions::{self, DataRegion},
     registers::{R1, R2, R3, R4, Reg},
@@ -122,7 +123,7 @@ impl Digest {
 }
 
 /// Something a function does with memory.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Effect {
     /// Compares this memory with other memory.
     Compares(Memory),
@@ -132,10 +133,12 @@ pub enum Effect {
     Hashes(Digest),
     /// May write this memory.
     Writes(Memory),
-    /// Returns: some path from its entry reaches an exit. A function without it never returns,
-    /// and execution does not go on after a call to it (see `callgraph`). Not passed up through a
-    /// call: a callee returning is what lets the caller's paths go on past the call.
-    Returns,
+    /// Returns: some path from its entry reaches an exit; with what memory it is given holds on
+    /// every path that does. A function without it never returns, and execution does not go on
+    /// after a call to it (see `callgraph`); nothing is said of what it would return with, as its
+    /// callers' code after the call is not walked. Not passed up through a call: a callee
+    /// returning is what lets the caller's paths go on past the call.
+    Returns(PartialStore),
 }
 
 /// A function's effects.
@@ -144,11 +147,11 @@ pub type Effects = BTreeSet<Effect>;
 impl Effect {
     /// This effect and `other` as one, where they differ only in offsets: `self`'s widened by
     /// `other`'s (see `Merge::Widen`). Writes are widened by what they cover (`widen_writes`).
-    fn widened(self, other: Effect) -> Option<Effect> {
+    fn widened(&self, other: &Effect) -> Option<Effect> {
         match (self, other) {
-            (Effect::Compares(a), Effect::Compares(b)) => a.widened(b).map(Effect::Compares),
-            (Effect::Invokes(a), Effect::Invokes(b)) => a.widened(b).map(Effect::Invokes),
-            (Effect::Hashes(a), Effect::Hashes(b)) => a.widened(b).map(Effect::Hashes),
+            (Effect::Compares(a), Effect::Compares(b)) => a.widened(*b).map(Effect::Compares),
+            (Effect::Invokes(a), Effect::Invokes(b)) => a.widened(*b).map(Effect::Invokes),
+            (Effect::Hashes(a), Effect::Hashes(b)) => a.widened(*b).map(Effect::Hashes),
             _ => None,
         }
     }
@@ -156,8 +159,8 @@ impl Effect {
     /// This effect, a callee's, in terms of the calling function's own registers given what call
     /// `c` is given; None where its memory is the caller's own, which its callers do not see (see
     /// `ArgMemory::through_call`). A hash of the caller's own slices still writes its digest.
-    fn through_call(self, c: &RawCall) -> Option<Effect> {
-        match self {
+    fn through_call(&self, c: &RawCall) -> Option<Effect> {
+        match *self {
             Effect::Compares(m) => m.through_call(c).map(Effect::Compares),
             Effect::Invokes(m) => m.through_call(c).map(Effect::Invokes),
             Effect::Hashes(d) => {
@@ -172,13 +175,13 @@ impl Effect {
                 })
             }
             Effect::Writes(m) => m.located_through(c).map(Effect::Writes),
-            Effect::Returns => None,
+            Effect::Returns(_) => None,
         }
     }
 
     /// The memory this effect writes.
-    pub fn written(self) -> Option<Memory> {
-        match self {
+    pub fn written(&self) -> Option<Memory> {
+        match *self {
             Effect::Writes(m) => Some(m),
             Effect::Hashes(d) => Some(d.output),
             _ => None,
@@ -215,60 +218,181 @@ impl Memory {
     }
 }
 
-/// What a function's callers see of it: its effects, and what it leaves in the memory it is given
-/// on every path to its exit: the 8-byte constant at each (register, offset), as a function
-/// returning a key through a pointer writes it. None where it may write memory it cannot tell
-/// apart.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Summary {
-    pub effects: Effects,
-    pub values: Values,
+/// A partial store: what memory a function is given holds, as far as is known, in terms of its
+/// registers on entry: where, and what. Each run of bytes is at an exact offset, and holds one
+/// thing: the runs through one register and pointers are apart, and those going on from one
+/// another are one (`merged_runs`). (A store here is memory's contents, as in a program's state;
+/// a store instruction changes it.)
+pub type PartialStore = BTreeMap<ArgMemory, Contents>;
+
+/// What a run of a partial store holds.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Contents {
+    /// Each 8 bytes hold one of these constants (at most `MAX_SET`), as a stack slot does: the run
+    /// is of whole 8-byte words.
+    Constant(ConstSet),
+    /// What the same number of bytes from here held on entry.
+    CopyOf(ArgStart),
 }
 
-/// What a function leaves in memory it is given on every path (see `Summary`).
-pub type Values = BTreeMap<(Reg, i64), i64>;
+/// Where memory a function is given starts: `offset` bytes on from where `reg` points on entry,
+/// after following `pointers`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ArgStart {
+    pub reg: Reg,
+    pub pointers: Pointers,
+    pub offset: i64,
+}
+
+impl ArgStart {
+    /// The `len` bytes from here.
+    pub fn memory(self, len: Len) -> ArgMemory {
+        ArgMemory {
+            reg: self.reg,
+            pointers: self.pointers,
+            offset: Offset::at(self.offset),
+            len,
+        }
+    }
+}
 
 /// Writing memory not told apart.
 pub const WRITES_UNKNOWN: Effect = Effect::Writes(Memory::Unknown);
 
-impl Summary {
-    /// The summary of a function with these `effects`, the memory they write settled
-    /// (`settle_writes`), leaving `values` on every path.
-    pub fn new(mut effects: Effects, values: &Values) -> Summary {
-        settle_writes(&mut effects);
-        let values = if effects.contains(&WRITES_UNKNOWN) {
-            Values::new()
-        } else {
-            values.clone()
-        };
-        Summary { effects, values }
-    }
-
-    /// This summary, from a cycle's last round, and `found`, from this one, as one: the effects
-    /// any path shows added to, widened past the first rounds (`widen`, see `grown`); the values
-    /// every path leaves, only those both leave. The effects only grow, to their widened bounds,
-    /// and the values only shrink, so the rounds end.
-    pub fn joined(&self, found: Summary, widen: bool) -> Summary {
-        let values: Values = self
-            .values
-            .iter()
-            .filter(|(key, v)| found.values.get(key) == Some(v))
-            .map(|(&key, &v)| (key, v))
-            .collect();
-        Summary::new(grown(&self.effects, found.effects, widen), &values)
-    }
-
-    /// The summary of a call to anything not known: it may write memory not told apart, and is
-    /// taken to return.
-    pub fn unknown() -> &'static Summary {
-        &UNKNOWN
-    }
+/// The effects of a call to anything not known: it may write memory not told apart, and is taken
+/// to return, with nothing known of what memory holds then.
+pub fn unknown() -> &'static Effects {
+    &UNKNOWN
 }
 
-static UNKNOWN: LazyLock<Summary> = LazyLock::new(|| Summary {
-    effects: [WRITES_UNKNOWN, Effect::Returns].into(),
-    values: Values::new(),
-});
+static UNKNOWN: LazyLock<Effects> =
+    LazyLock::new(|| [WRITES_UNKNOWN, Effect::Returns(PartialStore::new())].into());
+
+/// Whether a function with `effects` returns.
+pub fn returns(effects: &Effects) -> bool {
+    store_on_return(effects).is_some()
+}
+
+/// The partial store a function with `effects` returns with, if it returns.
+pub fn store_on_return(effects: &Effects) -> Option<&PartialStore> {
+    effects.iter().find_map(|e| match e {
+        Effect::Returns(memory) => Some(memory),
+        _ => None,
+    })
+}
+
+/// `runs` as a partial store: each joined with the next through the same register and pointers
+/// where it goes on from it, holding the same constants, or copying on from the same memory. Runs
+/// of a length taken from a register stay apart.
+pub fn merged_runs(runs: impl IntoIterator<Item = (ArgMemory, Contents)>) -> PartialStore {
+    let mut runs: Vec<(ArgMemory, Contents)> = runs.into_iter().collect();
+    runs.sort();
+    let mut merged: Vec<(ArgMemory, Contents)> = Vec::new();
+    for (m, c) in runs {
+        if let Some((last, last_contents)) = merged.last_mut()
+            && let Some(joined) = going_on((*last, last_contents), (m, &c))
+        {
+            *last = joined;
+        } else {
+            merged.push((m, c));
+        }
+    }
+    merged.into_iter().collect()
+}
+
+/// The run `last` and the run `next` as one, where `next` goes on from it.
+fn going_on(
+    (last, last_contents): (ArgMemory, &Contents),
+    (next, contents): (ArgMemory, &Contents),
+) -> Option<ArgMemory> {
+    let (Len::Fixed(last_len), Len::Fixed(len)) = (last.len, next.len) else {
+        return None;
+    };
+    let end = last.offset.exact()?.checked_add(last_len)?;
+    if (last.reg, last.pointers) != (next.reg, next.pointers) || next.offset.exact()? != end {
+        return None;
+    }
+    let goes_on = match (last_contents, contents) {
+        (Contents::Constant(a), Contents::Constant(b)) => a == b,
+        (Contents::CopyOf(a), Contents::CopyOf(b)) => {
+            (a.reg, a.pointers) == (b.reg, b.pointers)
+                && a.offset.checked_add(last_len) == Some(b.offset)
+        }
+        _ => false,
+    };
+    goes_on.then(|| ArgMemory {
+        len: Len::Fixed(last_len + len),
+        ..last
+    })
+}
+
+/// The strongest partial store both `a` and `b` imply: on the bytes runs of both cover, constants at
+/// the same alignment, one of either's (up to `MAX_SET`), or copies of the same memory at the same
+/// distance from it. A run of a length taken from a register meets only the same run.
+pub fn met(a: &PartialStore, b: &PartialStore) -> PartialStore {
+    let both = a.iter().flat_map(|(ma, ca)| {
+        b.iter()
+            .filter_map(move |(mb, cb)| overlap((*ma, ca), (*mb, cb)))
+    });
+    merged_runs(both.collect::<Vec<_>>())
+}
+
+/// What runs `a` and `b` both imply: see `met`.
+fn overlap(a: (ArgMemory, &Contents), b: (ArgMemory, &Contents)) -> Option<(ArgMemory, Contents)> {
+    if a == b {
+        return Some((a.0, a.1.clone()));
+    }
+    let ((ma, ca), (mb, cb)) = (a, b);
+    let (Len::Fixed(len_a), Len::Fixed(len_b)) = (ma.len, mb.len) else {
+        return None;
+    };
+    let (start_a, start_b) = (ma.offset.exact()?, mb.offset.exact()?);
+    if (ma.reg, ma.pointers) != (mb.reg, mb.pointers) {
+        return None;
+    }
+    let lo = start_a.max(start_b);
+    let end = start_a.checked_add(len_a)?.min(start_b.checked_add(len_b)?);
+    let (contents, end) = match (ca, cb) {
+        (Contents::Constant(x), Contents::Constant(y)) if (start_a - start_b) % 8 == 0 => {
+            let either: ConstSet = x | y;
+            if either.len() > MAX_SET {
+                return None;
+            }
+            (Contents::Constant(either), lo + (end - lo) / 8 * 8)
+        }
+        (Contents::CopyOf(fa), Contents::CopyOf(fb))
+            if (fa.reg, fa.pointers) == (fb.reg, fb.pointers)
+                && fa.offset.checked_sub(start_a) == fb.offset.checked_sub(start_b) =>
+        {
+            let from = ArgStart {
+                offset: fa.offset.checked_add(lo - start_a)?,
+                ..*fa
+            };
+            (Contents::CopyOf(from), end)
+        }
+        _ => return None,
+    };
+    let memory = ArgMemory {
+        offset: Offset::at(lo),
+        len: Len::Fixed(end - lo),
+        ..ma
+    };
+    (lo < end).then_some((memory, contents))
+}
+
+/// Whether `effects` may write any of memory `m`: memory not told apart, or bytes of `m` through
+/// the same register and pointers.
+fn writes_over(effects: &Effects, m: ArgMemory) -> bool {
+    let (base, (lo, end)) = covered(m);
+    effects.iter().filter_map(|e| e.written()).any(|w| match w {
+        Memory::Unknown => true,
+        Memory::Arg(w) => {
+            let (written_base, (written_lo, written_end)) = covered(w);
+            let before = |lo: Option<i64>, end: Option<i64>| lo.zip(end).is_none_or(|(l, e)| l < e);
+            written_base == base && before(lo, written_end) && before(written_lo, end)
+        }
+    })
+}
 
 /// The memory compared among `effects`, where it is told apart.
 pub fn compared(effects: &Effects) -> impl Iterator<Item = ArgMemory> + '_ {
@@ -310,26 +434,26 @@ const C_INSTRUCTION_ID: ArgMemory = ArgMemory {
     len: Len::Fixed(32),
 };
 
-/// A syscall's summary: those listed in `SYSCALLS`, and for any other, that it may write memory
+/// A syscall's effects: those listed in `SYSCALLS`, and for any other, that it may write memory
 /// not told apart.
-pub fn syscall_summary(name: &str) -> &'static Summary {
+pub fn syscall_effects(name: &str) -> &'static Effects {
     SYSCALLS.get(name).unwrap_or(&UNKNOWN)
 }
 
 /// The syscalls whose effects are known: `sol_memcmp_` compares r1 and r2 over r3 bytes and writes
-/// its result at r4; the memory syscalls write r1's memory over r3 bytes; the hash syscalls hash r2
-/// slices described at r1 into r3; logging writes nothing. The invoke syscalls invoke the program
-/// whose ID their instruction holds, and may write memory not told apart, as the program invoked
-/// may. Each returns, but `abort` and `sol_panic_`, which do nothing else.
-static SYSCALLS: LazyLock<FxHashMap<&'static str, Summary>> = LazyLock::new(|| {
-    let at = |reg, len| {
-        Memory::Arg(ArgMemory {
-            reg,
-            pointers: Pointers::NONE,
-            offset: Offset::ZERO,
-            len,
-        })
+/// its result at r4; the memory syscalls write r1's memory over r3 bytes, `sol_memcpy_` and
+/// `sol_memmove_` returning with what r2's held there; the hash syscalls hash r2 slices described
+/// at r1 into r3; logging writes nothing. The invoke syscalls invoke the program whose ID their
+/// instruction holds, and may write memory not told apart, as the program invoked may. Each
+/// returns, but `abort` and `sol_panic_`, which do nothing else.
+static SYSCALLS: LazyLock<FxHashMap<&'static str, Effects>> = LazyLock::new(|| {
+    let from_start = |reg, len| ArgMemory {
+        reg,
+        pointers: Pointers::NONE,
+        offset: Offset::ZERO,
+        len,
     };
+    let at = |reg, len| Memory::Arg(from_start(reg, len));
     let hashes = HashFunction::ALL.map(|function| {
         let digest = Digest {
             function,
@@ -379,23 +503,32 @@ static SYSCALLS: LazyLock<FxHashMap<&'static str, Summary>> = LazyLock::new(|| {
             ],
         ),
     ];
+    let r2 = ArgStart {
+        reg: R2,
+        pointers: Pointers::NONE,
+        offset: 0,
+    };
+    let copied = PartialStore::from([(from_start(R1, Len::Reg(R3)), Contents::CopyOf(r2))]);
     let returning = hashes
         .into_iter()
         .chain(memory)
         .chain(none)
         .chain(others)
         .map(|(name, mut effects)| {
-            effects.push(Effect::Returns);
+            let memory = match name {
+                "sol_memcpy_" | "sol_memmove_" => copied.clone(),
+                _ => PartialStore::new(),
+            };
+            effects.push(Effect::Returns(memory));
             (name, effects)
         });
     let stopping = ["sol_panic_", "abort"].map(|name| (name, vec![]));
     returning
         .chain(stopping)
         .map(|(name, effects)| {
-            (
-                name,
-                Summary::new(effects.into_iter().collect(), &Values::new()),
-            )
+            let mut effects = effects.into_iter().collect();
+            settle(&mut effects);
+            (name, effects)
         })
         .collect()
 });
@@ -491,16 +624,17 @@ pub fn summaries(
 /// move a pointer or write further every time, so each function keeps one effect per kind, memory
 /// and length, widening offsets (`widen_into`), and the hull of what it writes through each base,
 /// widened (`widen_writes`). That ends the passes: the registers, `MAX_POINTERS` and the lengths
-/// seen are finite.
-fn grown(last: &Effects, found: Effects, widen: bool) -> Effects {
+/// seen are finite. The partial store returned with, what both imply (`settle`), only weakens, to
+/// no more than `MAX_SET` constants a word.
+pub fn grown(last: &Effects, found: Effects, widen: bool) -> Effects {
     let mut next = last.clone();
     if widen {
         widen_into(&mut next, found);
-        settle_writes(&mut next);
+        settle(&mut next);
         widen_writes(last, &mut next);
     } else {
         next.extend(found);
-        settle_writes(&mut next);
+        settle(&mut next);
     }
     next
 }
@@ -509,7 +643,9 @@ fn grown(last: &Effects, found: Effects, widen: bool) -> Effects {
 /// any: the one already there first, so that an offset moving on every pass loses that bound.
 fn widen_into(summary: &mut Effects, effects: Effects) {
     for e in effects {
-        let widened = summary.iter().find_map(|&s| Some((s, s.widened(e)?)));
+        let widened = summary
+            .iter()
+            .find_map(|s| Some((s.clone(), s.widened(&e)?)));
         if let Some((s, j)) = widened {
             summary.remove(&s);
             summary.insert(j);
@@ -538,9 +674,9 @@ fn callee_effects<'a>(
 ) -> &'a Effects {
     static NONE: Effects = Effects::new();
     match calls.get(&site) {
-        Some(Call::Syscall { name, .. }) => &syscall_summary(name).effects,
+        Some(Call::Syscall { name, .. }) => syscall_effects(name),
         Some(Call::Internal(i)) => callee(*i).unwrap_or(&NONE),
-        _ => &Summary::unknown().effects,
+        _ => unknown(),
     }
 }
 
@@ -556,7 +692,7 @@ fn own_and_passed<'a>(
         let passed = callee_effects(calls, site, callee);
         effects.extend(passed.iter().filter_map(|e| e.through_call(c)));
     }
-    settle_writes(&mut effects);
+    settle(&mut effects);
     effects
 }
 
@@ -590,6 +726,35 @@ fn covering((reg, pointers): (Reg, Pointers), bytes: Covered) -> ArgMemory {
         offset,
         len,
     }
+}
+
+/// `effects` settled: the memory they write (`settle_writes`), and one `Returns`, with what every
+/// path returning implies memory holds (`met`), less what they may change: nothing where they write
+/// memory not told apart, and no copy of memory they write (`writes_over`), as what was loaded
+/// there may be what was written. Memory reached through different registers is taken to be
+/// apart, as loads take it (see `constprop`).
+pub fn settle(effects: &mut Effects) {
+    settle_writes(effects);
+    let (returned, others): (Effects, Effects) = std::mem::take(effects)
+        .into_iter()
+        .partition(|e| matches!(e, Effect::Returns(_)));
+    *effects = others;
+    let mut returned = returned.into_iter().filter_map(|e| match e {
+        Effect::Returns(memory) => Some(memory),
+        _ => None,
+    });
+    let Some(first) = returned.next() else {
+        return;
+    };
+    let mut memory = returned.fold(first, |kept, here| met(&kept, &here));
+    if effects.contains(&WRITES_UNKNOWN) {
+        memory.clear();
+    }
+    memory.retain(|m, c| match *c {
+        Contents::Constant(_) => true,
+        Contents::CopyOf(from) => !writes_over(effects, from.memory(m.len)),
+    });
+    effects.insert(Effect::Returns(memory));
 }
 
 /// `effects` with the memory they write settled: only memory not told apart where they write
@@ -689,6 +854,16 @@ fn widen_writes(last: &Effects, next: &mut Effects) {
 }
 
 impl ArgMemory {
+    /// The 8 bytes `offset` bytes on from where register `reg` points, after following `pointers`.
+    pub fn word(reg: Reg, pointers: Pointers, offset: i64) -> ArgMemory {
+        ArgMemory {
+            reg,
+            pointers,
+            offset: Offset::at(offset),
+            len: Len::Fixed(8),
+        }
+    }
+
     /// This memory and `other` as one, where they differ only in offsets: `self`'s widened by
     /// `other`'s.
     fn widened(self, other: ArgMemory) -> Option<ArgMemory> {
@@ -844,14 +1019,22 @@ impl Len {
     }
 }
 
-/// Where argument memory `m`, a callee's, starts at call `c`, as a place the calling function
-/// names: the register's place, then each pointer read from the stack slot it is in.
+/// Where argument memory `m`, a callee's, starts at call `c`, at a known offset, as a place the
+/// calling function names: in its own frame, or in memory it reaches from its registers
+/// (`ArgMemory::followed`, `behind`).
 pub fn place_at(c: &RawCall, m: ArgMemory) -> Option<Place> {
-    let mut place = c[m.reg].place()?;
-    for &at in m.pointers.as_slice() {
-        place = c.slot(place.offset(i64::from(at)))?.place()?;
+    let offset = Offset::at(m.offset.exact()?);
+    match m.followed(c)? {
+        (Val::Stack(k), Pointers::NONE) => Some(Place::Frame(k + offset)),
+        (held, pointers) => {
+            let (reg, pointers, offset) = behind(&held, pointers, offset)?;
+            Some(Place::Arg {
+                reg,
+                pointers,
+                offset,
+            })
+        }
     }
-    Some(place.offset(m.offset.exact()?))
 }
 
 /// Where argument memory starts at a call, in the calling function's terms.
@@ -1424,33 +1607,147 @@ mod tests {
         );
     }
 
+    /// A run of `len` bytes, `offset` bytes into `reg`'s memory, holding `contents`.
+    fn run(reg: Reg, offset: i64, len: Len, contents: Contents) -> (ArgMemory, Contents) {
+        let memory = ArgMemory {
+            len,
+            ..ArgMemory::word(reg, Pointers::NONE, offset)
+        };
+        (memory, contents)
+    }
+
+    /// Each 8 bytes one of `values`.
+    fn constant<const N: usize>(values: [i64; N]) -> Contents {
+        Contents::Constant(values.into())
+    }
+
+    /// A copy of what `reg`'s memory held `offset` bytes on, on entry.
+    fn copy_of(reg: Reg, offset: i64) -> Contents {
+        Contents::CopyOf(ArgStart {
+            reg,
+            pointers: Pointers::NONE,
+            offset,
+        })
+    }
+
+    /// `effects`, returning with the partial store of `runs`, settled.
+    fn returning<const N: usize>(
+        mut effects: Effects,
+        runs: [(ArgMemory, Contents); N],
+    ) -> Effects {
+        effects.insert(Effect::Returns(runs.into()));
+        settle(&mut effects);
+        effects
+    }
+
     #[test]
-    fn rounds_joined_add_effects_and_keep_only_the_values_both_leave() {
-        let last = Summary::new(
+    fn rounds_joined_add_effects_and_keep_what_both_imply() {
+        let word = |offset, values| run(R1, offset, Len::Fixed(8), Contents::Constant(values));
+        let last = returning(
             r1_writes(&[(0, Len::Fixed(8))]),
-            &[((R1, 0), 1), ((R1, 8), 2)].into(),
+            [word(0, [1].into()), word(8, [2].into())],
         );
-        let found = Summary::new(
+        let found = returning(
             r1_writes(&[(8, Len::Fixed(8))]),
-            &[((R1, 0), 1), ((R1, 8), 3)].into(),
+            [word(0, [1].into()), word(8, [3].into())],
         );
-        let joined = last.joined(found, false);
-        assert_eq!(joined.effects, r1_writes(&[(0, Len::Fixed(16))]));
-        assert_eq!(joined.values, [((R1, 0), 1)].into());
+        let joined = [word(0, [1].into()), word(8, [2, 3].into())];
+        assert_eq!(
+            grown(&last, found, false),
+            returning(r1_writes(&[(0, Len::Fixed(16))]), joined)
+        );
+    }
+
+    #[test]
+    fn a_copy_of_memory_the_function_writes_is_not_returned_with() {
+        // r1[16] holds what r1[0] held, and r2[0] what r1 did, where it writes r1[0..24) and r2[0].
+        let mut effects = r1_writes(&[(0, Len::Fixed(24))]);
+        effects.insert(Effect::Writes(Memory::Arg(ArgMemory::word(
+            R2,
+            Pointers::NONE,
+            0,
+        ))));
+        let copies = [
+            run(R1, 16, Len::Fixed(8), copy_of(R1, 0)),
+            run(R2, 0, Len::Fixed(8), copy_of(R1, 0)),
+        ];
+        let returned = returning(effects, copies);
+        assert_eq!(store_on_return(&returned), Some(&PartialStore::new()));
+        // Of r2's memory, which it does not write, the copy is kept.
+        let copy = run(R1, 0, Len::Fixed(8), copy_of(R2, 0));
+        let returned = returning(r1_writes(&[(0, Len::Fixed(8))]), [copy.clone()]);
+        assert_eq!(store_on_return(&returned), Some(&[copy].into()));
+    }
+
+    #[test]
+    fn the_copying_syscalls_return_with_what_r2_held_at_r1() {
+        let copied = [run(R1, 0, Len::Reg(R3), copy_of(R2, 0))].into();
+        for name in ["sol_memcpy_", "sol_memmove_"] {
+            assert_eq!(
+                store_on_return(syscall_effects(name)),
+                Some(&copied),
+                "{name}"
+            );
+        }
+        let memset = store_on_return(syscall_effects("sol_memset_"));
+        assert_eq!(memset, Some(&PartialStore::new()));
+    }
+
+    #[test]
+    fn runs_going_on_from_one_another_are_one() {
+        let word = |offset, contents| run(R1, offset, Len::Fixed(8), contents);
+        let merged = merged_runs([
+            word(0, constant([5])),
+            word(8, constant([5])),
+            word(16, copy_of(R2, 8)),
+            word(24, copy_of(R2, 16)),
+            // At another distance from r2: a run of its own.
+            word(32, copy_of(R2, 0)),
+        ]);
+        let runs = [
+            run(R1, 0, Len::Fixed(16), constant([5])),
+            run(R1, 16, Len::Fixed(16), copy_of(R2, 8)),
+            word(32, copy_of(R2, 0)),
+        ];
+        assert_eq!(merged, runs.into());
+    }
+
+    #[test]
+    fn paths_meet_on_the_bytes_both_cover() {
+        let store =
+            |runs: &[(ArgMemory, Contents)]| -> PartialStore { runs.iter().cloned().collect() };
+        let fixed = |offset, len, contents| run(R1, offset, Len::Fixed(len), contents);
+        // A copy over 32 bytes, and one over 8 of them at the same distance.
+        let a = store(&[fixed(0, 32, copy_of(R2, 0))]);
+        let b = store(&[fixed(8, 8, copy_of(R2, 8)), fixed(16, 8, constant([1]))]);
+        assert_eq!(met(&a, &b), store(&[fixed(8, 8, copy_of(R2, 8))]));
+        // Zeros at the same alignment meet; 4 bytes off, they do not.
+        let zeros = store(&[fixed(0, 16, constant([0]))]);
+        let aligned = store(&[fixed(8, 16, constant([0]))]);
+        assert_eq!(met(&zeros, &aligned), store(&[fixed(8, 8, constant([0]))]));
+        let off = store(&[fixed(4, 16, constant([0]))]);
+        assert!(met(&zeros, &off).is_empty());
+        // Different constants: one of either's, up to `MAX_SET`.
+        let ones = store(&[fixed(0, 8, constant([1]))]);
+        let twos = store(&[fixed(0, 8, constant([2]))]);
+        assert_eq!(met(&ones, &twos), store(&[fixed(0, 8, constant([1, 2]))]));
+        let many = store(&[fixed(0, 8, Contents::Constant((2..18).collect()))]);
+        assert!(met(&ones, &many).is_empty());
+        // A length taken from a register meets only the same run.
+        let over_r3 = store(&[run(R1, 0, Len::Reg(R3), copy_of(R2, 0))]);
+        assert_eq!(met(&over_r3, &over_r3), over_r3);
+        assert!(met(&over_r3, &store(&[fixed(0, 8, copy_of(R2, 0))])).is_empty());
     }
 
     #[test]
     fn past_the_first_rounds_writes_growing_lose_their_bound() {
-        let last = Summary::new(r1_writes(&[(0, Len::Fixed(8))]), &Values::new());
-        let found = Summary::new(r1_writes(&[(0, Len::Fixed(16))]), &Values::new());
+        let last = r1_writes(&[(0, Len::Fixed(8))]);
+        let found = r1_writes(&[(0, Len::Fixed(16))]);
         assert_eq!(
-            last.joined(found.clone(), false).effects,
+            grown(&last, found.clone(), false),
             r1_writes(&[(0, Len::Fixed(16))])
         );
-        assert_eq!(
-            last.joined(found, true).effects,
-            r1_writes(&[(0, Len::Unbounded)])
-        );
+        assert_eq!(grown(&last, found, true), r1_writes(&[(0, Len::Unbounded)]));
     }
 
     #[test]
@@ -1467,7 +1764,7 @@ mod tests {
     #[test]
     fn every_syscall_returns_but_those_that_stop() {
         for stops in ["abort", "sol_panic_"] {
-            assert!(syscall_summary(stops).effects.is_empty(), "{stops}");
+            assert!(syscall_effects(stops).is_empty(), "{stops}");
         }
         for returns in [
             "sol_log_",
@@ -1475,19 +1772,16 @@ mod tests {
             "sol_sha256",
             "sol_invoke_signed_c",
         ] {
-            assert!(
-                syscall_summary(returns).effects.contains(&Effect::Returns),
-                "{returns}"
-            );
+            assert!(super::returns(syscall_effects(returns)), "{returns}");
         }
-        assert!(Summary::unknown().effects.contains(&Effect::Returns));
+        assert!(super::returns(unknown()));
     }
 
     #[test]
     fn memcmp_writes_its_result_through_r4() {
         let result = Effect::Writes(Memory::Arg(fact(R4, false, Len::Fixed(4))));
-        assert!(syscall_summary("sol_memcmp_").effects.contains(&result));
-        assert_eq!(syscall_summary("sol_unknown_"), Summary::unknown());
+        assert!(syscall_effects("sol_memcmp_").contains(&result));
+        assert_eq!(syscall_effects("sol_unknown_"), unknown());
     }
 
     #[test]

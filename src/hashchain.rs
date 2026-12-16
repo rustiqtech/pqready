@@ -325,7 +325,7 @@ mod tests {
     #[test]
     fn a_function_hashing_its_arguments_counts_as_the_hash() {
         // 20 hashes as sol_sha256 does, with its own r1..r3; 30 does nothing.
-        let summaries = [(20, effects::syscall_summary("sol_sha256").effects.clone())].into();
+        let summaries = [(20, effects::syscall_effects("sol_sha256").clone())].into();
         let found = steps(
             Call::Internal(20),
             args(1),
