@@ -20,6 +20,7 @@ use crate::{
     registers::{R1, R2, R3, R4, Reg},
     sbpf::{Call, Calls},
 };
+use imbl::OrdMap;
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -221,9 +222,10 @@ impl Memory {
 /// A partial store: what memory a function is given holds, as far as is known, in terms of its
 /// registers on entry: where, and what. Each run of bytes is at an exact offset, and holds one
 /// thing: the runs through one register and pointers are apart, and those going on from one
-/// another are one (`merged_runs`). (A store here is memory's contents, as in a program's state;
-/// a store instruction changes it.)
-pub type PartialStore = BTreeMap<ArgMemory, Contents>;
+/// another are one (`insert_run`). (A store here is memory's contents, as in a program's state;
+/// a store instruction changes it.) Persistent, as a function's state keeps one before every
+/// instruction (see `constprop`).
+pub type PartialStore = OrdMap<ArgMemory, Contents>;
 
 /// What a run of a partial store holds.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -245,6 +247,14 @@ pub struct ArgStart {
 }
 
 impl ArgStart {
+    /// `by` bytes on from here.
+    pub fn moved(self, by: i64) -> Option<ArgStart> {
+        Some(ArgStart {
+            offset: self.offset.checked_add(by)?,
+            ..self
+        })
+    }
+
     /// The `len` bytes from here.
     pub fn memory(self, len: Len) -> ArgMemory {
         ArgMemory {
@@ -281,23 +291,216 @@ pub fn store_on_return(effects: &Effects) -> Option<&PartialStore> {
     })
 }
 
-/// `runs` as a partial store: each joined with the next through the same register and pointers
-/// where it goes on from it, holding the same constants, or copying on from the same memory. Runs
-/// of a length taken from a register stay apart.
+/// `runs` as a partial store (`insert_run`).
 pub fn merged_runs(runs: impl IntoIterator<Item = (ArgMemory, Contents)>) -> PartialStore {
-    let mut runs: Vec<(ArgMemory, Contents)> = runs.into_iter().collect();
-    runs.sort();
-    let mut merged: Vec<(ArgMemory, Contents)> = Vec::new();
+    let mut store = PartialStore::new();
     for (m, c) in runs {
-        if let Some((last, last_contents)) = merged.last_mut()
-            && let Some(joined) = going_on((*last, last_contents), (m, &c))
-        {
-            *last = joined;
-        } else {
-            merged.push((m, c));
+        insert_run(&mut store, m, c);
+    }
+    store
+}
+
+/// Run `m` holding `c` added to `store`, where it overlaps no run: joined with the run before it
+/// and the run after it through the same register and pointers, where it goes on from one, or the
+/// other from it, holding the same constants, or copying on from the same memory. Runs of a length
+/// taken from a register stay apart.
+pub fn insert_run(store: &mut PartialStore, mut m: ArgMemory, mut c: Contents) {
+    if let Some((&before, held)) = store.get_prev(&m)
+        && let Some(joined) = going_on((before, held), (m, &c))
+    {
+        c = held.clone();
+        store.remove(&before);
+        m = joined;
+    }
+    if let Some((&after, held)) = store.get_next(&m)
+        && let Some(joined) = going_on((m, &c), (after, held))
+    {
+        store.remove(&after);
+        m = joined;
+    }
+    store.insert(m, c);
+}
+
+/// What `store` holds of the `size` bytes `at`, within one run of a fixed length: one word of a
+/// run of constants, or bytes of a copy.
+pub fn held(store: &PartialStore, at: ArgStart, size: i64) -> Option<Contents> {
+    let (m, c) = store.get_prev(&at.memory(Len::Unbounded))?;
+    let (Len::Fixed(len), Some(start)) = (m.len, m.offset.exact()) else {
+        return None;
+    };
+    let into = at.offset.checked_sub(start)?;
+    if (m.reg, m.pointers) != (at.reg, at.pointers) || into < 0 || into.checked_add(size)? > len {
+        return None;
+    }
+    match c {
+        Contents::Constant(_) => (into % 8 == 0 && size == 8).then(|| c.clone()),
+        Contents::CopyOf(from) => Some(Contents::CopyOf(from.moved(into)?)),
+    }
+}
+
+/// Forget what `store` holds that a write may change: the bytes from `lo` to `end` (None: no
+/// bound) through `base`, or, with no `base`, memory not told apart. That is every run through
+/// another register or pointers, as their memory may be the same; and through `base`, the bytes
+/// the write may cover: a run of a length taken from a register unless the write is wholly below
+/// it, as where it ends is not known; and of the others, the bytes written, constants by whole
+/// words from the run's start, as part of a word holds none of them.
+pub fn forget(
+    store: &mut PartialStore,
+    base: Option<(Reg, Pointers)>,
+    (lo, end): (Option<i64>, Option<i64>),
+) {
+    let Some(base) = base else {
+        store.clear();
+        return;
+    };
+    let runs: Vec<(ArgMemory, Contents)> = store.iter().map(|(m, c)| (*m, c.clone())).collect();
+    for (m, c) in runs {
+        if (m.reg, m.pointers) != base {
+            store.remove(&m);
+            continue;
+        }
+        let Some(start) = m.offset.exact() else {
+            store.remove(&m);
+            continue;
+        };
+        let below = end.is_some_and(|e| e <= start);
+        let run_end = match m.len {
+            Len::Fixed(n) => start.checked_add(n),
+            _ => None,
+        };
+        let above = run_end.is_some_and(|re| lo.is_some_and(|l| l >= re));
+        if below || above {
+            continue;
+        }
+        store.remove(&m);
+        let Some(run_end) = run_end else {
+            continue;
+        };
+        // The bytes of the run before the write, and after it.
+        let kept = [(Some(start), lo), (end, Some(run_end))];
+        for (from, to) in kept {
+            let (Some(from), Some(to)) = (from.map(|f| f.max(start)), to.map(|t| t.min(run_end)))
+            else {
+                continue;
+            };
+            if let Some(piece) = piece((m, &c), from, to) {
+                store.insert(piece.0, piece.1);
+            }
         }
     }
-    merged.into_iter().collect()
+}
+
+/// The bytes from `from` to `to` of run `m`, of a fixed length, holding `c`: constants by whole
+/// words from the run's start.
+fn piece((m, c): (ArgMemory, &Contents), from: i64, to: i64) -> Option<(ArgMemory, Contents)> {
+    let start = m.offset.exact()?;
+    let (from, to, c) = match c {
+        Contents::Constant(_) => {
+            let words = |at: i64, up: bool| {
+                let into = at - start;
+                start + (into.div_euclid(8) + i64::from(up && into.rem_euclid(8) != 0)) * 8
+            };
+            (words(from, true), words(to, false), c.clone())
+        }
+        Contents::CopyOf(source) => (from, to, Contents::CopyOf(source.moved(from - start)?)),
+    };
+    let piece = ArgMemory {
+        offset: Offset::at(from),
+        len: Len::Fixed(to - from),
+        ..m
+    };
+    (from < to).then_some((piece, c))
+}
+
+/// What a copy of `len` bytes from `from` leaves at `to`, in a function whose partial store is
+/// `store`: where the store holds runs over the bytes copied, those runs moved to `to` (`piece`);
+/// where it holds nothing, a copy of `from` itself; bytes a run covers that make no whole word of
+/// its constants, or that a run of a length taken from a register may cover, nothing. With a length
+/// taken from a register, a copy of `from` only where the store holds nothing from there up.
+pub fn copied(
+    store: &PartialStore,
+    from: ArgStart,
+    to: ArgStart,
+    len: Len,
+) -> Vec<(ArgMemory, Contents)> {
+    let same: Vec<(ArgMemory, &Contents)> = store
+        .iter()
+        .filter(|(m, _)| (m.reg, m.pointers) == (from.reg, from.pointers))
+        .map(|(m, c)| (*m, c))
+        .collect();
+    let extent = |m: &ArgMemory| {
+        let start = m.offset.exact();
+        let end = match m.len {
+            Len::Fixed(n) => start.and_then(|s| s.checked_add(n)),
+            _ => None,
+        };
+        (start, end)
+    };
+    let n = match len {
+        Len::Fixed(n) => n,
+        Len::Reg(_) => {
+            let clear = same
+                .iter()
+                .all(|(m, _)| extent(m).1.is_some_and(|e| e <= from.offset));
+            return if clear {
+                vec![(to.memory(len), Contents::CopyOf(from))]
+            } else {
+                vec![]
+            };
+        }
+        Len::Unbounded => return vec![],
+    };
+    let Some(window_end) = from.offset.checked_add(n) else {
+        return vec![];
+    };
+    let moved_to = |at: i64| to.offset.checked_add(at - from.offset);
+    let mut found = Vec::new();
+    // The bytes of the window some run covers, by where they start.
+    let mut covered: Vec<(i64, i64)> = Vec::new();
+    for (m, c) in same {
+        let (Some(start), end) = extent(&m) else {
+            covered.push((from.offset, window_end));
+            continue;
+        };
+        let lo = start.max(from.offset);
+        let hi = end.unwrap_or(window_end).min(window_end);
+        if lo >= hi {
+            continue;
+        }
+        covered.push((lo, hi));
+        if end.is_none() {
+            continue;
+        }
+        if let Some((p, held)) = piece((m, c), lo, hi)
+            && let Some(at) = moved_to(p.offset.exact().unwrap_or(lo))
+        {
+            found.push((
+                ArgMemory {
+                    offset: Offset::at(at),
+                    reg: to.reg,
+                    pointers: to.pointers,
+                    ..p
+                },
+                held,
+            ));
+        }
+    }
+    covered.sort();
+    let mut at = from.offset;
+    for (lo, hi) in covered.into_iter().chain([(window_end, window_end)]) {
+        if lo > at
+            && let (Some(source), Some(dest)) = (from.moved(at - from.offset), moved_to(at))
+        {
+            let gap = ArgMemory {
+                offset: Offset::at(dest),
+                len: Len::Fixed(lo - at),
+                ..to.memory(Len::Fixed(0))
+            };
+            found.push((gap, Contents::CopyOf(source)));
+        }
+        at = at.max(hi);
+    }
+    found
 }
 
 /// The run `last` and the run `next` as one, where `next` goes on from it.
@@ -330,6 +533,9 @@ fn going_on(
 /// the same alignment, one of either's (up to `MAX_SET`), or copies of the same memory at the same
 /// distance from it. A run of a length taken from a register meets only the same run.
 pub fn met(a: &PartialStore, b: &PartialStore) -> PartialStore {
+    if a.ptr_eq(b) || a == b {
+        return a.clone();
+    }
     let both = a.iter().flat_map(|(ma, ca)| {
         b.iter()
             .filter_map(move |(mb, cb)| overlap((*ma, ca), (*mb, cb)))
@@ -508,7 +714,7 @@ static SYSCALLS: LazyLock<FxHashMap<&'static str, Effects>> = LazyLock::new(|| {
         pointers: Pointers::NONE,
         offset: 0,
     };
-    let copied = PartialStore::from([(from_start(R1, Len::Reg(R3)), Contents::CopyOf(r2))]);
+    let copied = PartialStore::unit(from_start(R1, Len::Reg(R3)), Contents::CopyOf(r2));
     let returning = hashes
         .into_iter()
         .chain(memory)
@@ -750,10 +956,17 @@ pub fn settle(effects: &mut Effects) {
     if effects.contains(&WRITES_UNKNOWN) {
         memory.clear();
     }
-    memory.retain(|m, c| match *c {
-        Contents::Constant(_) => true,
-        Contents::CopyOf(from) => !writes_over(effects, from.memory(m.len)),
-    });
+    let changed: Vec<ArgMemory> = memory
+        .iter()
+        .filter(|(m, c)| match **c {
+            Contents::Constant(_) => false,
+            Contents::CopyOf(from) => writes_over(effects, from.memory(m.len)),
+        })
+        .map(|(m, _)| *m)
+        .collect();
+    for m in changed {
+        memory.remove(&m);
+    }
     effects.insert(Effect::Returns(memory));
 }
 
@@ -996,7 +1209,7 @@ impl Len {
     /// This length, a callee's, in terms of the calling function's own registers: fixed, a
     /// constant at call `c`, another of the caller's registers, or unbounded where it is none of
     /// those.
-    fn through_call(self, c: &RawCall) -> Len {
+    pub fn through_call(self, c: &RawCall) -> Len {
         match self {
             Len::Reg(r) => match &c[r] {
                 Val::Entry(i, Offset::ZERO) => Len::Reg(*i),
@@ -1635,7 +1848,7 @@ mod tests {
         mut effects: Effects,
         runs: [(ArgMemory, Contents); N],
     ) -> Effects {
-        effects.insert(Effect::Returns(runs.into()));
+        effects.insert(Effect::Returns(runs.into_iter().collect()));
         settle(&mut effects);
         effects
     }
@@ -1676,12 +1889,15 @@ mod tests {
         // Of r2's memory, which it does not write, the copy is kept.
         let copy = run(R1, 0, Len::Fixed(8), copy_of(R2, 0));
         let returned = returning(r1_writes(&[(0, Len::Fixed(8))]), [copy.clone()]);
-        assert_eq!(store_on_return(&returned), Some(&[copy].into()));
+        assert_eq!(
+            store_on_return(&returned),
+            Some(&PartialStore::unit(copy.0, copy.1.clone()))
+        );
     }
 
     #[test]
     fn the_copying_syscalls_return_with_what_r2_held_at_r1() {
-        let copied = [run(R1, 0, Len::Reg(R3), copy_of(R2, 0))].into();
+        let copied = PartialStore::from_iter([run(R1, 0, Len::Reg(R3), copy_of(R2, 0))]);
         for name in ["sol_memcpy_", "sol_memmove_"] {
             assert_eq!(
                 store_on_return(syscall_effects(name)),
@@ -1709,7 +1925,140 @@ mod tests {
             run(R1, 16, Len::Fixed(16), copy_of(R2, 8)),
             word(32, copy_of(R2, 0)),
         ];
-        assert_eq!(merged, runs.into());
+        assert_eq!(merged, PartialStore::from_iter(runs));
+    }
+
+    /// The partial store of `runs`.
+    fn store_of<const N: usize>(runs: [(ArgMemory, Contents); N]) -> PartialStore {
+        runs.into_iter().collect()
+    }
+
+    /// `store` once a write of the bytes from `lo` to `end` through `base` is forgotten.
+    fn after_write(
+        store: &PartialStore,
+        base: Option<(Reg, Pointers)>,
+        bytes: (Option<i64>, Option<i64>),
+    ) -> PartialStore {
+        let mut store = store.clone();
+        forget(&mut store, base, bytes);
+        store
+    }
+
+    const R1_BASE: Option<(Reg, Pointers)> = Some((R1, Pointers::NONE));
+
+    #[test]
+    fn a_write_forgets_every_run_through_another_base() {
+        let r2 = run(R2, 0, Len::Fixed(8), constant([1]));
+        let behind_r1 = (
+            ArgMemory {
+                pointers: Pointers::at(0),
+                ..ArgMemory::word(R1, Pointers::NONE, 0)
+            },
+            constant([2]),
+        );
+        let store = store_of([r2, behind_r1]);
+        assert!(after_write(&store, R1_BASE, (Some(64), Some(72))).is_empty());
+    }
+
+    #[test]
+    fn a_write_to_memory_not_told_apart_forgets_everything() {
+        let store = store_of([run(R1, 0, Len::Fixed(8), constant([1]))]);
+        assert!(after_write(&store, None, (Some(0), Some(1))).is_empty());
+    }
+
+    #[test]
+    fn a_run_of_a_register_length_stays_only_under_a_write_wholly_below_it() {
+        let store = store_of([run(R1, 16, Len::Reg(R3), copy_of(R2, 0))]);
+        assert_eq!(after_write(&store, R1_BASE, (Some(8), Some(16))), store);
+        // Its end is not known: a write anywhere above its start may be within it.
+        assert!(after_write(&store, R1_BASE, (Some(4096), Some(4104))).is_empty());
+        assert!(after_write(&store, R1_BASE, (Some(8), Some(17))).is_empty());
+    }
+
+    #[test]
+    fn a_write_trims_constants_by_whole_words() {
+        // One byte written at 9: the word at 8 goes; those at 0, 16 and 24 stay.
+        let store = store_of([run(R1, 0, Len::Fixed(32), constant([0]))]);
+        let trimmed = store_of([
+            run(R1, 0, Len::Fixed(8), constant([0])),
+            run(R1, 16, Len::Fixed(16), constant([0])),
+        ]);
+        assert_eq!(after_write(&store, R1_BASE, (Some(9), Some(10))), trimmed);
+    }
+
+    #[test]
+    fn a_write_trims_copies_by_bytes() {
+        let store = store_of([run(R1, 0, Len::Fixed(32), copy_of(R2, 0))]);
+        let trimmed = store_of([
+            run(R1, 0, Len::Fixed(8), copy_of(R2, 0)),
+            run(R1, 12, Len::Fixed(20), copy_of(R2, 12)),
+        ]);
+        assert_eq!(after_write(&store, R1_BASE, (Some(8), Some(12))), trimmed);
+    }
+
+    #[test]
+    fn a_write_with_no_bound_forgets_every_byte_that_way() {
+        let store = store_of([run(R1, 0, Len::Fixed(32), copy_of(R2, 0))]);
+        let below = store_of([run(R1, 8, Len::Fixed(24), copy_of(R2, 8))]);
+        assert_eq!(after_write(&store, R1_BASE, (None, Some(8))), below);
+        let above = store_of([run(R1, 0, Len::Fixed(16), copy_of(R2, 0))]);
+        assert_eq!(after_write(&store, R1_BASE, (Some(16), None)), above);
+    }
+
+    #[test]
+    fn a_partial_store_holds_whole_words_of_constants_and_any_bytes_of_copies() {
+        let store = store_of([
+            run(R1, 0, Len::Fixed(16), constant([5])),
+            run(R1, 16, Len::Fixed(16), copy_of(R2, 8)),
+            run(R1, 32, Len::Reg(R3), copy_of(R2, 0)),
+        ]);
+        let at = |offset| ArgStart {
+            reg: R1,
+            pointers: Pointers::NONE,
+            offset,
+        };
+        assert_eq!(held(&store, at(8), 8), Some(constant([5])));
+        assert_eq!(held(&store, at(4), 8), None);
+        assert_eq!(held(&store, at(8), 4), None);
+        assert_eq!(held(&store, at(20), 4), Some(copy_of(R2, 12)));
+        // Across the end of a run, or in a run of a length not known.
+        assert_eq!(held(&store, at(28), 8), None);
+        assert_eq!(held(&store, at(32), 8), None);
+    }
+
+    #[test]
+    fn a_copy_takes_what_the_store_holds_of_the_memory_copied() {
+        let r1 = ArgStart {
+            reg: R1,
+            pointers: Pointers::NONE,
+            offset: 0,
+        };
+        let r2 = ArgStart { reg: R2, ..r1 };
+        // 5 written at r2 + 8: copied as 5, the rest as what r2's memory held.
+        let store = store_of([run(R2, 8, Len::Fixed(8), constant([5]))]);
+        let copy = merged_runs(copied(&store, r2, r1, Len::Fixed(24)));
+        let expected = store_of([
+            run(R1, 0, Len::Fixed(8), copy_of(R2, 0)),
+            run(R1, 8, Len::Fixed(8), constant([5])),
+            run(R1, 16, Len::Fixed(8), copy_of(R2, 16)),
+        ]);
+        assert_eq!(copy, expected);
+        // Zeros from r2 + 4, copied 16 bytes from r2: the word from 4, and nothing of 12 to 16,
+        // which the zeros cover but no whole word of them does.
+        let store = store_of([run(R2, 4, Len::Fixed(16), constant([0]))]);
+        let copy = merged_runs(copied(&store, r2, r1, Len::Fixed(16)));
+        let expected = store_of([
+            run(R1, 0, Len::Fixed(4), copy_of(R2, 0)),
+            run(R1, 4, Len::Fixed(8), constant([0])),
+        ]);
+        assert_eq!(copy, expected);
+        // A length taken from a register: only where the store holds nothing from there up.
+        let below = store_of([run(R2, 0, Len::Fixed(8), constant([0]))]);
+        let from_8 = r2.moved(8).expect("small");
+        let over_r3 = [(r1.memory(Len::Reg(R3)), Contents::CopyOf(from_8))];
+        assert_eq!(copied(&below, from_8, r1, Len::Reg(R3)), over_r3);
+        let above = store_of([run(R2, 16, Len::Fixed(8), constant([0]))]);
+        assert!(copied(&above, from_8, r1, Len::Reg(R3)).is_empty());
     }
 
     #[test]

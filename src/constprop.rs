@@ -299,17 +299,17 @@ fn merged_val(a: &Val, b: &Val, how: Merge) -> Val {
 /// that keeping a copy at every call shares what the copies have in common.
 pub type Slots = OrdMap<i64, Val>;
 
-/// 8-byte slots in the memory a register points to on entry: (register, offset) and value.
-type ArgSlots = OrdMap<(Reg, i64), Val>;
-
 /// The abstract state before an instruction: r0..=r10, the values of the 8-byte stack slots that
-/// are known there (frame offset and value), and of the slots in argument memory this function
-/// itself has written (for `FnInfo::store_on_return`; loads do not read them).
+/// are known there (frame offset and value), and what the memory the function is given holds, as
+/// far as is known (`store`: a partial store, in terms of its registers on entry), which loads read
+/// and the function returns with (`FnInfo::store_on_return`). Its runs are through one register
+/// and pointers at most: a write through one forgets every run through another (`effects::forget`),
+/// so a callee's runs land in its caller as far apart as they are in the callee.
 #[derive(Clone, Debug, PartialEq)]
 struct State {
     regs: Regs<Val>,
     slots: Slots,
-    args: ArgSlots,
+    store: PartialStore,
 }
 
 impl Join for Val {
@@ -325,14 +325,21 @@ impl Join for Val {
 }
 
 impl Join for State {
-    /// Registers merged, and only the slots known, with a known value, on both paths kept.
+    /// Registers merged, only the slots known, with a known value, on both paths kept, and the
+    /// strongest partial store both paths imply (`effects::met`), as a function's returns are
+    /// joined: it only weakens, to no more than `MAX_SET` constants a word, so it needs no
+    /// widening.
     fn merge_into(&mut self, new: &State, how: Merge) -> bool {
         let mut changed = false;
         for r in Reg::all() {
             changed |= self.regs[r].merge_into(&new.regs[r], how);
         }
         changed |= merge_slots(&mut self.slots, &new.slots, how);
-        changed |= merge_slots(&mut self.args, &new.args, how);
+        let store = effects::met(&self.store, &new.store);
+        if store != self.store {
+            self.store = store;
+            changed = true;
+        }
         changed
     }
 }
@@ -407,32 +414,6 @@ fn merge_slots<K: Ord + Clone>(cur: &mut OrdMap<K, Val>, new: &OrdMap<K, Val>, h
     changed
 }
 
-/// Whether the 8-byte slot at `k` overlaps the bytes from `lo` to `end` (None: no bound).
-fn overlaps(k: i64, (lo, end): (Option<i64>, Option<i64>)) -> bool {
-    lo.is_none_or(|lo| k.saturating_add(8) > lo) && end.is_none_or(|end| k < end)
-}
-
-/// Forget the argument-memory slots a write may overwrite. The write covers `len` bytes (None:
-/// unbounded) from `start` in the memory register `through` points to on entry. That forgets the
-/// slots of the same register it may overlap (see `Offset::bytes`), and all slots of the other
-/// registers, since their memory may be the same. With `through` None, the address written to is
-/// not known, so every slot is forgotten.
-fn forget_args(args: &mut ArgSlots, through: Option<Reg>, start: Offset, len: Option<i64>) {
-    let Some(r) = through else {
-        args.clear();
-        return;
-    };
-    let bytes = start.bytes(len);
-    let overlapping: Vec<(Reg, i64)> = args
-        .keys()
-        .filter(|&&(s, k)| s != r || overlaps(k, bytes))
-        .copied()
-        .collect();
-    for key in overlapping {
-        args.remove(&key);
-    }
-}
-
 /// Forget the stack slots a write of `len` bytes (None: unbounded) from frame offset `start` may
 /// overlap (see `Offset::bytes`).
 fn forget_from(slots: &mut Slots, start: Offset, len: Option<i64>) {
@@ -454,13 +435,14 @@ fn forget_from(slots: &mut Slots, start: Offset, len: Option<i64>) {
 }
 
 /// Forget what a call may write, from its callee's `effects` (see `Effect::written`) with the
-/// call's registers `regs`: the stack slots and argument-memory slots in the memory written, as a
-/// store there does. A callee has its own frame, so it reaches the caller's only through what it is
-/// given, from there up: where it may write memory not told apart, or behind a pointer, everything
-/// from each stack address it is given, and every argument-memory slot; through a register at
-/// offsets with no lower bound, everything from where the register points. A write through an
-/// address neither on the stack nor in argument memory may be into any argument's memory.
-fn call_forgets(slots: &mut Slots, args: &mut ArgSlots, effects: &Effects, regs: &Regs<Val>) {
+/// call's registers `regs`: the stack slots in the memory written, and what the partial store
+/// holds there (`effects::forget`), as a store there does. A callee has its own frame, so it
+/// reaches the caller's only through what it is given, from there up: where it may write memory
+/// not told apart, or behind a pointer, everything from each stack address it is given, and the
+/// whole partial store; through a register at offsets with no lower bound, everything from where
+/// the register points. A write through an address neither on the stack nor in argument memory may
+/// be into any argument's memory.
+fn call_forgets(slots: &mut Slots, store: &mut PartialStore, effects: &Effects, regs: &Regs<Val>) {
     let written = || {
         effects.iter().filter_map(|e| match e.written()? {
             Memory::Arg(m) if m.pointers.is_none() => Some(Some(m)),
@@ -473,7 +455,7 @@ fn call_forgets(slots: &mut Slots, args: &mut ArgSlots, effects: &Effects, regs:
                 forget_from(slots, o, None);
             }
         }
-        args.clear();
+        store.clear();
         return;
     }
     for m in written().flatten() {
@@ -489,8 +471,10 @@ fn call_forgets(slots: &mut Slots, args: &mut ArgSlots, effects: &Effects, regs:
         };
         match regs[m.reg] {
             Val::Stack(o) => forget_from(slots, o + offset, len),
-            Val::Entry(r, o) => forget_args(args, Some(r), o + offset, len),
-            _ => args.clear(),
+            Val::Entry(r, o) => {
+                effects::forget(store, Some((r, Pointers::NONE)), (o + offset).bytes(len));
+            }
+            _ => store.clear(),
         }
     }
 }
@@ -501,7 +485,7 @@ fn transfer(i: &Instr, st: &State, code: &Code, call: Option<&Call>, callee: &Ef
     let model_alu = code.model_alu;
     let s = &st.regs;
     let mut out = st.clone();
-    let (o, slots, args) = (&mut out.regs, &mut out.slots, &mut out.args);
+    let (o, slots, store) = (&mut out.regs, &mut out.slots, &mut out.store);
     // Registers an instruction names but that do not exist read as unknown.
     let get = |n: u8| Reg::new(n).map_or(Val::Unknown, |r| s[r].clone());
     // `d` is meaningful where `writable` (r0 to r9) or `fp` (r10, the frame pointer) holds.
@@ -523,17 +507,22 @@ fn transfer(i: &Instr, st: &State, code: &Code, call: Option<&Call>, callee: &Ef
             }
         }
         sbpf::OP_CALL | sbpf::OP_CALLX => {
-            call_forgets(slots, args, callee, s);
-            if let Some(memory) = effects::store_on_return(callee)
-                && !memory.is_empty()
-            {
-                let at = RawCall {
-                    regs: s.clone(),
-                    slots: st.slots.clone(),
-                };
-                for (&m, contents) in memory {
-                    hold(m, contents, &at, slots, args);
+            let returned = match effects::store_on_return(callee) {
+                Some(returned) if !returned.is_empty() => {
+                    let at = RawCall {
+                        regs: s.clone(),
+                        slots: st.slots.clone(),
+                    };
+                    returned_with(returned, &at, st)
                 }
+                _ => Returned::default(),
+            };
+            call_forgets(slots, store, callee, s);
+            for (addr, value) in returned.words {
+                write(slots, store, &addr, 8, || value);
+            }
+            for (m, contents) in returned.runs {
+                effects::insert_run(store, m, contents);
             }
             // The VM hands a syscall r1 to r5 by value and sets only r0. After an internal call,
             // r0 to r5 are what the callee left; r6 to r9 and r10 are restored (sbpf
@@ -575,16 +564,16 @@ fn transfer(i: &Instr, st: &State, code: &Code, call: Option<&Call>, callee: &Ef
                     }
                 };
                 let addr = offset(&get(i.dst), i64::from(i.off));
-                store(slots, args, &addr, size, value);
+                write(slots, store, &addr, size, value);
             }
-            None => args.clear(),
+            None => store.clear(),
         },
         opc if writable
             && model_alu
             && let Some(size) = load_size(opc) =>
         {
             let place = get(i.src).place().map(|p| p.offset(i64::from(i.off)));
-            o[d] = place.map_or(Val::Unknown, |p| load(slots, p, size));
+            o[d] = place.map_or(Val::Unknown, |p| load(slots, store, p, size));
         }
         _ if writable => o[d] = Val::Unknown,
         _ => {}
@@ -592,12 +581,13 @@ fn transfer(i: &Instr, st: &State, code: &Code, call: Option<&Call>, callee: &Ef
     out
 }
 
-/// A store of `size` bytes at `addr`, of `value`: to the stack or argument memory, it sets an
-/// 8-byte slot, or forgets those a narrower store overlaps; anywhere else, it may be into any
-/// argument's memory.
-fn store(
+/// A store of `size` bytes at `addr`, of `value`: to the stack, it sets an 8-byte slot, or forgets
+/// those a narrower store overlaps; to argument memory, it forgets what the partial store holds
+/// there (`effects::forget`) and sets an 8-byte run (`contents_of`); anywhere else, it may be into
+/// any argument's memory.
+fn write(
     slots: &mut Slots,
-    args: &mut ArgSlots,
+    store: &mut PartialStore,
     addr: &Val,
     size: u8,
     value: impl FnOnce() -> Val,
@@ -610,67 +600,176 @@ fn store(
             }
         }
         Val::Entry(r, o) => {
-            forget_args(args, Some(r), o, Some(i64::from(size)));
-            if let (8, Some(k)) = (size, o.exact()) {
-                args.insert((r, k), value());
+            effects::forget(
+                store,
+                Some((r, Pointers::NONE)),
+                o.bytes(Some(i64::from(size))),
+            );
+            if let (8, Some(k)) = (size, o.exact())
+                && let Some(contents) = contents_of(&value())
+            {
+                effects::insert_run(store, ArgMemory::word(r, Pointers::NONE, k), contents);
             }
         }
-        _ => args.clear(),
+        _ => store.clear(),
     }
 }
 
-/// A load of `size` bytes at `place`: what is known to be in the stack slot there, such as a
-/// spilled register, or else the place it was read from.
-fn load(slots: &Slots, place: Place, size: u8) -> Val {
-    let known = place
-        .frame_at()
-        .filter(|_| size == 8)
-        .and_then(|k| slots.get(&k));
-    known.cloned().unwrap_or(Val::Loaded(place, size))
+/// What 8 bytes holding `v` hold, as a run of a partial store: one of a set of constants, or what 8
+/// bytes of memory the function is given held, as loaded.
+fn contents_of(v: &Val) -> Option<Contents> {
+    match v {
+        Val::Consts(c) => Some(Contents::Constant(c.clone())),
+        Val::Loaded(
+            Place::Arg {
+                reg,
+                pointers,
+                offset,
+            },
+            8,
+        ) => Some(Contents::CopyOf(ArgStart {
+            reg: *reg,
+            pointers: *pointers,
+            offset: offset.exact()?,
+        })),
+        _ => None,
+    }
+}
+
+/// A load of `size` bytes at `place`: what is known to be there, in a stack slot, such as a spilled
+/// register, or in the partial store (`effects::held`); or else the place it was read from.
+fn load(slots: &Slots, store: &PartialStore, place: Place, size: u8) -> Val {
+    let known = match place {
+        Place::Frame(_) => place
+            .frame_at()
+            .filter(|_| size == 8)
+            .and_then(|k| slots.get(&k))
+            .cloned(),
+        Place::Arg {
+            reg,
+            pointers,
+            offset,
+        } => offset.exact().and_then(|k| {
+            let at = ArgStart {
+                reg,
+                pointers,
+                offset: k,
+            };
+            Some(match effects::held(store, at, i64::from(size))? {
+                Contents::Constant(c) => Val::Consts(c),
+                Contents::CopyOf(from) => Val::Loaded(
+                    Place::Arg {
+                        reg: from.reg,
+                        pointers: from.pointers,
+                        offset: Offset::at(from.offset),
+                    },
+                    size,
+                ),
+            })
+        }),
+    };
+    known.unwrap_or(Val::Loaded(place, size))
 }
 
 /// Bytes of the VM's stack: 64 frames of 4 KiB (sbpf `Config::stack_size`).
 const STACK_SIZE: i64 = 64 * 4096;
 
-/// Memory a callee was given holding `contents` when it returns, after call `at`, where the
-/// memory is told apart and its length known there: word by word, as a store of the constant or of
-/// a load from the memory copied, before the call, would leave it. A run longer than the VM's stack
-/// (`STACK_SIZE`) is of a buffer, not of keys or pointers, and is not followed word by word.
-fn hold(
-    memory: ArgMemory,
-    contents: &Contents,
-    at: &RawCall,
-    slots: &mut Slots,
-    args: &mut ArgSlots,
-) {
-    let (Some(to), Some(len)) = (effects::place_at(at, memory), memory.len.at(at)) else {
-        return;
-    };
-    if !(0..=STACK_SIZE).contains(&len) {
-        return;
-    }
-    let addr = |delta: i64| match to.offset(delta) {
-        Place::Frame(o) => Val::Stack(o),
-        Place::Arg {
-            reg,
-            pointers: Pointers::NONE,
-            offset,
-        } => Val::Entry(reg, offset),
-        Place::Arg { .. } => Val::Unknown,
-    };
-    let source = match *contents {
-        Contents::CopyOf(from) => effects::place_at(at, from.memory(memory.len)),
-        Contents::Constant(_) => None,
-    };
-    let value_at = |word: i64| match contents {
-        Contents::Constant(c) => Some(Val::Consts(c.clone())),
-        Contents::CopyOf(_) => Some(load(&at.slots, source?.offset(word), 8)),
-    };
-    for word in (0..len / 8).map(|j| 8 * j) {
-        if let Some(value) = value_at(word) {
-            store(slots, args, &addr(word), 8, || value);
+/// What a callee returning with a partial store leaves the caller: words of its frame, by address,
+/// and runs of its own partial store.
+#[derive(Default)]
+struct Returned {
+    words: Vec<(Val, Val)>,
+    runs: Vec<(ArgMemory, Contents)>,
+}
+
+/// What a callee returning with partial store `returned` leaves after call `at`, in the caller's
+/// terms, read from `before`, the state just before the call. Each run translates as the callee's
+/// effects do: where it is as written memory (`effects::place_at`), its length as theirs
+/// (`Len::through_call`), and a copy's source as read memory. In the caller's frame, word by word
+/// and of a known length: constants, or what a load of the memory copied reads (`load`); words past
+/// the VM's stack (`STACK_SIZE`) cannot be. In the memory the caller is given, runs of its partial
+/// store: constants, a copy of its own frame word by word, or a copy of memory it is given, through
+/// what its partial store holds there (`effects::copied`). Elsewhere, nothing: what it may write is
+/// forgotten.
+fn returned_with(returned: &PartialStore, at: &RawCall, before: &State) -> Returned {
+    let mut out = Returned::default();
+    let read = |place: Place| load(&before.slots, &before.store, place, 8);
+    for (&m, contents) in returned {
+        let Some(to) = effects::place_at(at, m) else {
+            continue;
+        };
+        let len = m.len.through_call(at);
+        let words = match len {
+            Len::Fixed(n) if (0..=STACK_SIZE).contains(&n) => Some((0..n / 8).map(|j| 8 * j)),
+            _ => None,
+        };
+        let source = match *contents {
+            Contents::CopyOf(from) => effects::place_at(at, from.memory(m.len)),
+            Contents::Constant(_) => None,
+        };
+        match (to, contents) {
+            (Place::Frame(o), _) => {
+                for word in words.into_iter().flatten() {
+                    let value = match (contents, source) {
+                        (Contents::Constant(c), _) => Val::Consts(c.clone()),
+                        (_, Some(from)) => read(from.offset(word)),
+                        (_, None) => break,
+                    };
+                    out.words.push((Val::Stack(o + Offset::at(word)), value));
+                }
+            }
+            (
+                Place::Arg {
+                    reg,
+                    pointers,
+                    offset,
+                },
+                _,
+            ) => {
+                let Some(k) = offset.exact() else {
+                    continue;
+                };
+                let to = ArgStart {
+                    reg,
+                    pointers,
+                    offset: k,
+                };
+                match (contents, source) {
+                    (Contents::Constant(_), _) if len != Len::Unbounded => {
+                        out.runs.push((to.memory(len), contents.clone()));
+                    }
+                    (Contents::CopyOf(_), Some(Place::Frame(o))) => {
+                        for word in words.into_iter().flatten() {
+                            let value = read(Place::Frame(o + Offset::at(word)));
+                            if let (Some(c), Some(to)) = (contents_of(&value), to.moved(word)) {
+                                out.runs.push((to.memory(Len::Fixed(8)), c));
+                            }
+                        }
+                    }
+                    (
+                        Contents::CopyOf(_),
+                        Some(Place::Arg {
+                            reg,
+                            pointers,
+                            offset,
+                        }),
+                    ) => {
+                        if let Some(k) = offset.exact() {
+                            let from = ArgStart {
+                                reg,
+                                pointers,
+                                offset: k,
+                            };
+                            out.runs
+                                .extend(effects::copied(&before.store, from, to, len));
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
     }
+    out
 }
 
 pub struct FnInfo {
@@ -913,7 +1012,7 @@ pub fn analyze_function<'a>(
     let init = State {
         regs: init,
         slots: OrdMap::new(),
-        args: OrdMap::new(),
+        store: PartialStore::new(),
     };
     let step = |idx: usize, st: &State| {
         let call = calls.get(&idx);
@@ -970,7 +1069,7 @@ pub fn analyze_function<'a>(
                     info.call_args.push((idx, *t, st.regs.clone()));
                 }
                 if matches!(code.instrs[idx].opc, sbpf::OP_EXIT | sbpf::OP_RETURN) {
-                    exits.push(partial_store(&st));
+                    exits.push(st.store.clone());
                 }
                 if n + 1 < instrs.len() {
                     st = step(idx, &st);
@@ -1001,32 +1100,6 @@ fn effects_at<'a>(
         Some(Call::Internal(t)) => internal(*t).unwrap_or(effects::unknown()),
         _ => effects::unknown(),
     }
-}
-
-/// What state `st` holds in memory the function is given, run by run (`effects::merged_runs`):
-/// words each one of a set of constants, or what 8 bytes of memory reached from a register held
-/// when loaded.
-fn partial_store(st: &State) -> PartialStore {
-    let words = st.args.iter().filter_map(|(&(reg, k), v)| {
-        let contents = match v {
-            Val::Consts(c) => Contents::Constant(c.clone()),
-            Val::Loaded(
-                Place::Arg {
-                    reg,
-                    pointers,
-                    offset,
-                },
-                8,
-            ) => Contents::CopyOf(ArgStart {
-                reg: *reg,
-                pointers: *pointers,
-                offset: offset.exact()?,
-            }),
-            _ => return None,
-        };
-        Some((ArgMemory::word(reg, Pointers::NONE, k), contents))
-    });
-    effects::merged_runs(words.collect::<Vec<_>>())
 }
 
 #[derive(Debug)]
@@ -2295,7 +2368,11 @@ mod tests {
             offset: Offset::at(offset),
             len,
         };
-        [Effect::Writes(Memory::Arg(m)), Effect::Returns(runs.into())].into()
+        [
+            Effect::Writes(Memory::Arg(m)),
+            Effect::Returns(runs.into_iter().collect()),
+        ]
+        .into()
     }
 
     /// `v` in the 8 bytes `offset` bytes into `reg`'s memory.
@@ -2316,13 +2393,115 @@ mod tests {
         // 56 bytes from r10 - 72 end at r10 - 16, where the spill starts.
         let (r2, r) = spill_across(56, &memcpy_wrapper());
         assert_eq!(r2, consts(7));
-        assert_eq!(r.summaries[&12], writes_r1(0, Len::Reg(R3), []));
+        // The wrapper returns with r1's memory over r3 bytes holding what r2's held.
+        let copied = (r1_over_r3(), Contents::CopyOf(start(R2, 0)));
+        assert_eq!(r.summaries[&12], writes_r1(0, Len::Reg(R3), [copied]));
     }
 
     #[test]
-    fn a_copy_over_a_slot_forgets_it() {
+    fn a_copy_over_a_slot_sets_it_to_what_was_copied() {
+        // 64 bytes from r10 - 200 to r10 - 72: the spill at r10 - 16 now holds what r10 - 144 did.
         let (r2, _) = spill_across(64, &memcpy_wrapper());
-        assert_eq!(r2, Val::Loaded(Place::Frame(Offset::at(-16)), 8));
+        assert_eq!(r2, Val::Loaded(Place::Frame(Offset::at(-144)), 8));
+    }
+
+    /// r1's memory over r3 bytes.
+    fn r1_over_r3() -> ArgMemory {
+        ArgMemory {
+            len: Len::Reg(R3),
+            ..ArgMemory::word(R1, Pointers::NONE, 0)
+        }
+    }
+
+    /// `offset` bytes into `reg`'s memory.
+    fn start(reg: Reg, offset: i64) -> ArgStart {
+        ArgStart {
+            reg,
+            pointers: Pointers::NONE,
+            offset,
+        }
+    }
+
+    /// The value r2 holds at the curve call at instruction `prog.len() + 1`, after `prog`, in a
+    /// function given its registers.
+    fn r2_after(prog: &[[u8; 8]]) -> Val {
+        let mut prog = prog.to_vec();
+        let curve = prog.len() + 1;
+        prog.extend([mov(1, 0), syscall(CURVE), exit()]);
+        let (_, r) = snaps(&prog, &[0], true);
+        one(&r.snapshots[&0].calls[&curve]).raw[R2].clone()
+    }
+
+    #[test]
+    fn a_load_reads_what_the_function_wrote_to_memory_it_is_given() {
+        // *r1 = 5, then r2 = *r1.
+        let wrote = [
+            mov(6, 5),
+            instr(STXDW, 1, 6, 0, 0),
+            instr(LDXDW, 2, 1, 0, 0),
+        ];
+        assert_eq!(r2_after(&wrote), consts(5));
+        // *(r1 + 8) = *r2, then r2 = *(r1 + 8): what r2's memory held.
+        let copied = [
+            instr(LDXDW, 6, 2, 0, 0),
+            instr(STXDW, 1, 6, 8, 0),
+            instr(LDXDW, 2, 1, 8, 0),
+        ];
+        assert_eq!(r2_after(&copied), loaded_arg(R2, 0));
+        // A byte written into the 5 in between: the word is no longer known.
+        let overwritten = [
+            mov(6, 5),
+            instr(STXDW, 1, 6, 0, 0),
+            instr(0x72, 1, 0, 3, 0),
+            instr(LDXDW, 2, 1, 0, 0),
+        ];
+        assert_eq!(r2_after(&overwritten), loaded_arg(R1, 0));
+    }
+
+    #[test]
+    fn a_wrapper_given_the_length_returns_with_its_callees_copy() {
+        // The callee at 12 calls the memcpy wrapper at 14 with its own r1, r2 and r3.
+        let (_, r) = spill_across(
+            0,
+            &[call_to(12, 14), exit(), syscall("sol_memcpy_"), exit()],
+        );
+        let copied = PartialStore::unit(r1_over_r3(), Contents::CopyOf(start(R2, 0)));
+        assert_eq!(returned_store(&r.summaries[&12]), &copied);
+    }
+
+    #[test]
+    fn a_copy_from_the_frame_returns_with_what_the_frame_held() {
+        // The callee at 12: 7 at r10 - 8, copied 8 bytes to r1.
+        let (_, r) = spill_across(
+            0,
+            &[
+                mov(6, 7),
+                instr(STXDW, 10, 6, -8, 0),
+                instr(sbpf::OP_MOV64_REG, 2, 10, 0, 0),
+                instr(sbpf::OP_ADD64_IMM, 2, 0, 0, -8),
+                mov(3, 8),
+                syscall("sol_memcpy_"),
+                exit(),
+            ],
+        );
+        let held = PartialStore::from_iter([constant(R1, 0, 7)]);
+        assert_eq!(returned_store(&r.summaries[&12]), &held);
+    }
+
+    #[test]
+    fn a_copy_of_memory_written_first_takes_what_was_written() {
+        // The callee at 12: *r2 = 5, then 8 bytes copied from r2 to r1.
+        let (_, r) = spill_across(
+            0,
+            &[
+                instr(0x7a, 2, 0, 0, 5),
+                mov(3, 8),
+                syscall("sol_memcpy_"),
+                exit(),
+            ],
+        );
+        let held = PartialStore::from_iter([constant(R1, 0, 5)]);
+        assert_eq!(returned_store(&r.summaries[&12]), &held);
     }
 
     #[test]
@@ -2377,10 +2556,14 @@ mod tests {
                 exit(),
             ],
         );
-        // The stored 1 is left at r1 + 8 on the only path.
+        // On the only path, the stored 1 at r1 + 8, and what r2's first 8 bytes held at r1 + 16.
+        let copied = (
+            ArgMemory::word(R1, Pointers::NONE, 16),
+            Contents::CopyOf(start(R2, 0)),
+        );
         assert_eq!(
             r.summaries[&12],
-            writes_r1(8, Len::Fixed(16), [constant(R1, 8, 1)])
+            writes_r1(8, Len::Fixed(16), [constant(R1, 8, 1), copied])
         );
     }
 
@@ -2460,7 +2643,8 @@ mod tests {
             exit(),
         ];
         let (code, r) = returned_through_r1(&getter);
-        let store = [constant(R1, 0, KEY_FIRST), constant(R1, 0x18, KEY_LAST)].into();
+        let store =
+            PartialStore::from_iter([constant(R1, 0, KEY_FIRST), constant(R1, 0x18, KEY_LAST)]);
         assert_eq!(returned_store(&r.summaries[&at_slot(&code, 7)]), &store);
         assert_eq!(one(&r.snapshots[&0].calls[&5]).raw[R2], consts(KEY_FIRST));
     }
@@ -2492,7 +2676,7 @@ mod tests {
         ];
         let (code, r) = returned_through_r1(&getter);
         let either = Contents::Constant([5, 6].into());
-        let store = [(ArgMemory::word(R1, Pointers::NONE, 0), either)].into();
+        let store = PartialStore::unit(ArgMemory::word(R1, Pointers::NONE, 0), either);
         assert_eq!(returned_store(&r.summaries[&at_slot(&code, 7)]), &store);
         let held = one(&r.snapshots[&0].calls[&5]).raw[R2].clone();
         assert_eq!(held, Val::Consts([5, 6].into()));
@@ -2505,7 +2689,7 @@ mod tests {
         let (code, r) = returned_through_r1(&getter);
         assert_eq!(
             returned_store(&r.summaries[&at_slot(&code, 7)]),
-            &[constant(R1, 0, 5)].into()
+            &PartialStore::from_iter([constant(R1, 0, 5)])
         );
         assert_eq!(one(&r.snapshots[&0].calls[&5]).raw[R2], consts(5));
     }
@@ -2517,7 +2701,7 @@ mod tests {
         let (code, r) = returned_through_r1(&getter);
         assert_eq!(
             returned_store(&r.summaries[&at_slot(&code, 7)]),
-            &[constant(R2, 0, 6)].into()
+            &PartialStore::from_iter([constant(R2, 0, 6)])
         );
     }
 
@@ -2605,7 +2789,7 @@ mod tests {
             len: Len::Fixed(16),
             ..ArgMemory::word(R1, Pointers::NONE, 0)
         };
-        let store = [(r1, Contents::CopyOf(r2))].into();
+        let store = PartialStore::unit(r1, Contents::CopyOf(r2));
         assert_eq!(returned_store(&r.summaries[&at_slot(&code, 7)]), &store);
         let in_the_frame = [(-32, loaded_arg(R2, 0)), (-24, loaded_arg(R2, 8))];
         assert_eq!(slots.into_iter().collect::<Vec<_>>(), in_the_frame);
@@ -2707,7 +2891,7 @@ mod tests {
         State {
             regs: r,
             slots: slots.iter().cloned().collect(),
-            args: OrdMap::new(),
+            store: PartialStore::new(),
         }
     }
 
@@ -2724,7 +2908,7 @@ mod tests {
         let new = State {
             regs: cur.regs.clone(),
             slots: cur.slots.clone(),
-            args: cur.args.clone(),
+            store: cur.store.clone(),
         };
         assert!(!cur.merge_into(&new, Merge::Join));
     }
