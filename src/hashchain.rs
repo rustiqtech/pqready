@@ -105,7 +105,7 @@ fn feeds_back_alone(fs: &FnSnapshots, c: &AtCall, body: &BTreeSet<usize>, d: Dig
 
 /// How many bytes of the output at `out`, from its first on, the slice of `len` bytes at `slice`
 /// receives in loop `body`, all moved by the same distance: the output written into the slice, or
-/// copied there by stores in `body`. 0 where another store in `body` writes into those bytes.
+/// copied there by stores in `body`, up to the first byte another store in `body` writes.
 fn fed_back(fs: &FnSnapshots, body: &BTreeSet<usize>, out: Place, slice: Place, len: i64) -> i64 {
     let stores: Vec<(Place, &Val, i64)> = fs
         .stores
@@ -140,13 +140,15 @@ fn fed_back(fs: &FnSnapshots, body: &BTreeSet<usize>, out: Place, slice: Place, 
         .into_iter()
         .filter(|&(at, _)| at >= 0)
         .map(|(at, received)| {
-            let run = i64::from(received.trailing_ones()).min(len - at);
-            let overwritten = stores.iter().any(|&(to, value, size)| {
-                to.distance_from(slice)
-                    .is_some_and(|k| k < at + run && at < k + size)
-                    && copied(to, value).is_none_or(|(moved_by, _, _)| moved_by != at)
-            });
-            if overwritten { 0 } else { run }
+            // The output bytes, by where they are moved to, that other stores write over.
+            let overwritten = stores
+                .iter()
+                .filter(|&&(to, value, _)| {
+                    copied(to, value).is_none_or(|(moved_by, _, _)| moved_by != at)
+                })
+                .filter_map(|&(to, _, size)| Some(bits(to.distance_from(slice)? - at, size)))
+                .fold(0, |all, b| all | b);
+            i64::from((received & !overwritten).trailing_ones()).min(len - at)
         })
         .max()
         .unwrap_or(0)
@@ -445,6 +447,14 @@ mod tests {
     fn feedback_overwritten_in_the_loop_is_not_feedback() {
         // Something else stored over the copy's first word, as a next public key would be.
         assert_eq!(copy_case(IN_THE_LOOP, -80, 4, &[(6, -40, Unknown)]), 0);
+    }
+
+    #[test]
+    fn feedback_is_up_to_the_first_byte_overwritten_in_the_loop() {
+        // A chain index over the output's last 8 bytes, as a hash with a position tweak does: 24
+        // bytes fed back. Over bytes 8 to 16: only 8.
+        assert_eq!(copy_case(IN_THE_LOOP, -80, 4, &[(6, -16, Unknown)]), 1);
+        assert_eq!(copy_case(IN_THE_LOOP, -80, 4, &[(6, -32, Unknown)]), 0);
     }
 
     #[test]
