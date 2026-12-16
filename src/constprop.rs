@@ -21,7 +21,9 @@
 use crate::{
     blocks,
     callgraph::{self, CallGraph},
-    effects::{self, ArgMemory, ArgStart, Contents, Effect, Effects, Len, Memory, PartialStore},
+    effects::{
+        self, ArgMemory, ArgStart, Contents, Effects, Len, Memory, MustEffect, PartialStore,
+    },
     join::Merge,
     loops,
     offset::Offset,
@@ -1260,7 +1262,7 @@ fn forget_from(frame: &mut OrdMap<i64, Value>, start: Offset, len: Option<i64>) 
     }
 }
 
-/// Forget what a call may write, from its callee's `effects` (see `Effect::written`) with what it
+/// Forget what a call may write, from its callee's `effects` (see `MayEffect::written`) with what it
 /// is given in `st`: the frame slots in the memory written, and what the runs say there
 /// (`forget_bytes`), as a store there does. A callee has its own frame, so it reaches the caller's
 /// only through what it is given, from there up: where it may write memory not told apart, or
@@ -1270,7 +1272,7 @@ fn forget_from(frame: &mut OrdMap<i64, Value>, start: Offset, len: Option<i64>) 
 /// argument's memory.
 fn call_forgets(out: &mut State, effects: &Effects, st: &State) {
     let written = || {
-        effects.iter().filter_map(|e| match e.written()? {
+        effects.may().filter_map(|e| match e.written()? {
             Memory::Arg(m) if m.pointers.is_none() => Some(Some(m)),
             _ => Some(None),
         })
@@ -1552,7 +1554,7 @@ fn transfer(
             }
         }
         sbpf::OP_CALL | sbpf::OP_CALLX => {
-            let returned = match effects::store_on_return(callee) {
+            let returned = match callee.must().returns() {
                 Some(returned) if !returned.is_empty() => returned_with(returned, st),
                 _ => Returned::default(),
             };
@@ -2436,7 +2438,7 @@ fn analyze_component(
     let mut own: Summaries = members
         .iter()
         .map(|&m| {
-            let returned = returns(m).then(|| Effect::Returns(PartialStore::new()));
+            let returned = returns(m).then(|| MustEffect::Returns(PartialStore::new()));
             (m, returned.into_iter().collect())
         })
         .collect();
@@ -2500,7 +2502,7 @@ fn summarize(
         .map(|(m, info)| {
             let mut effects = found.remove(m).unwrap_or_default();
             if returns(*m) {
-                effects.insert(Effect::Returns(info.store_on_return.clone()));
+                effects.insert(MustEffect::Returns(info.store_on_return.clone()));
             }
             effects::settle(&mut effects);
             (*m, effects)
@@ -2525,7 +2527,7 @@ fn with_summaries(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::effects::{ArgMemory, Effect};
+    use crate::effects::{ArgMemory, Effect, MayEffect};
     use crate::registers::*;
     use crate::sbpf::{Code, RelocCalls, classify_calls};
     use crate::syscalls::{hash_table, syscall_hash};
@@ -3392,8 +3394,8 @@ mod tests {
             len,
         };
         [
-            Effect::Writes(Memory::Arg(m)),
-            Effect::Returns(runs.into_iter().collect()),
+            Effect::from(MayEffect::Writes(Memory::Arg(m))),
+            Effect::from(MustEffect::Returns(runs.into_iter().collect())),
         ]
         .into()
     }
@@ -3408,7 +3410,7 @@ mod tests {
 
     /// The partial store a function with `effects` returns with.
     fn returned_store(effects: &Effects) -> &PartialStore {
-        effects::store_on_return(effects).expect("returns")
+        effects.must().returns().expect("returns")
     }
 
     #[test]
@@ -3546,9 +3548,8 @@ mod tests {
             exit(),
         ];
         let (_, r) = snaps(&prog, &[0], true);
-        let written =
-            |e: &Effect| matches!(e, Effect::Writes(Memory::Arg(m)) if m.offset.lo().is_none());
-        assert!(r.summaries[&9].iter().any(written));
+        let written = |e: &MayEffect| matches!(e, MayEffect::Writes(Memory::Arg(m)) if m.offset.lo().is_none());
+        assert!(r.summaries[&9].may().any(written));
         assert_eq!(one(&r.snapshots[&0].calls[&7]).raw[R2], consts(7));
     }
 
@@ -3564,8 +3565,8 @@ mod tests {
         let behind = ArgMemory::word(R1, Pointers::at(0), 0);
         let returned = PartialStore::unit(behind, Contents::Constant([1].into()));
         let expected = [
-            Effect::Writes(Memory::Arg(behind)),
-            Effect::Returns(returned),
+            Effect::from(MayEffect::Writes(Memory::Arg(behind))),
+            Effect::from(MustEffect::Returns(returned)),
         ];
         assert_eq!(r.summaries[&12], expected.into());
     }
@@ -3685,7 +3686,7 @@ mod tests {
         let getter = [instr(0x15, 3, 0, 1, 0), instr(0x7a, 1, 0, 0, 5), exit()];
         let (code, r) = returned_through_r1(&getter);
         let getter = &r.summaries[&at_slot(&code, 7)];
-        let writes = getter.iter().filter(|e| matches!(e, Effect::Writes(_)));
+        let writes = getter.may().filter(|e| matches!(e, MayEffect::Writes(_)));
         assert_eq!(writes.count(), 1);
         assert!(returned_store(getter).is_empty());
         assert_eq!(
@@ -4484,7 +4485,7 @@ mod tests {
 
     fn compared(regs: [Reg; 2], len: Len) -> Effects {
         regs.map(|reg| {
-            Effect::Compares(Memory::Arg(ArgMemory {
+            MayEffect::Compares(Memory::Arg(ArgMemory {
                 reg,
                 pointers: Pointers::NONE,
                 offset: Offset::ZERO,
@@ -4498,7 +4499,7 @@ mod tests {
     fn a_comparison_in_a_loop_is_bounded_by_the_length() {
         // Through equal bytes, r3 bytes of each; where the first words differ, those 8.
         let mut expected = compared([R1, R2], Len::Reg(R3));
-        expected.extend(compared([R1, R2], Len::Fixed(8)));
+        expected.add(compared([R1, R2], Len::Fixed(8)));
         assert_eq!(compares(&memcmp_in_a_loop()), expected);
     }
 
@@ -4531,8 +4532,8 @@ mod tests {
         let r = analyze_range(&code, &calls, &[0].into());
         // memcmp's comparisons in the caller's terms: r2 bytes, or 8 where the first words differ.
         let mut returning = compared([R1, R3], Len::Reg(R2));
-        returning.extend(compared([R1, R3], Len::Fixed(8)));
-        returning.insert(Effect::Returns(PartialStore::new()));
+        returning.add(compared([R1, R3], Len::Fixed(8)));
+        returning.insert(MustEffect::Returns(PartialStore::new()));
         assert_eq!(r.effects[&0], returning);
     }
 
@@ -4617,7 +4618,7 @@ mod tests {
             exit(),                                 // 9
         ];
         let mut expected = compared([R1, R2], Len::Fixed(64));
-        expected.extend(compared([R1, R2], Len::Fixed(8)));
+        expected.add(compared([R1, R2], Len::Fixed(8)));
         assert_eq!(compares(&prog), expected);
     }
 
@@ -4640,7 +4641,7 @@ mod tests {
             exit(),                                // 10
         ];
         let mut expected = compared([R1, R2], Len::Fixed(32));
-        expected.extend(compared([R1, R2], Len::Fixed(8)));
+        expected.add(compared([R1, R2], Len::Fixed(8)));
         assert_eq!(compares(&prog), expected);
     }
 
@@ -4824,7 +4825,7 @@ mod tests {
         from.iter()
             .flat_map(|&(offset, len)| {
                 [R2, R3].map(|reg| {
-                    Effect::Compares(Memory::Arg(ArgMemory {
+                    MayEffect::Compares(Memory::Arg(ArgMemory {
                         reg,
                         pointers: Pointers::NONE,
                         offset: Offset::at(offset),
@@ -4864,7 +4865,7 @@ mod tests {
             exit(),
         ];
         let at = |reg, k, n| {
-            Effect::Compares(Memory::Arg(ArgMemory {
+            MayEffect::Compares(Memory::Arg(ArgMemory {
                 offset: Offset::at(k),
                 len: Len::Fixed(n),
                 ..ArgMemory::word(reg, Pointers::NONE, 0)

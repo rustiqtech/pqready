@@ -3,7 +3,7 @@
 //! schemes built on them, are verified. A Merkle proof also feeds a hash back, but together with a
 //! sibling of the same length.
 //!
-//! Hashes are found as effects (`effects::Effect::Hashes`): the hash syscalls', and those of
+//! Hashes are found as effects (`effects::MayEffect::Hashes`): the hash syscalls', and those of
 //! functions passing their own arguments on to one.
 
 use crate::{

@@ -3,7 +3,7 @@
 //! One depth-first walk finds both (`walk`): a function's code is walked from its entry, and a call
 //! is followed into its callee, whose component of the call graph (Tarjan's strongly connected
 //! components) is finished before the walk comes back. Execution goes on after a call only where
-//! the callee returns (`effects::Effect::Returns`), so a callee finished first tells the walk
+//! the callee returns (`effects::MustEffect::Returns`), so a callee finished first tells the walk
 //! whether to go on. Within a component still being walked, a call is taken not to return until
 //! the component settles: its functions that reach an exit return, and the code after calls to
 //! them is walked too, which can find more calls, until none is found. That is the least fixed
@@ -58,10 +58,11 @@ pub fn of_code(code: &Code, calls: &Calls, entries: &BTreeSet<usize>) -> CallGra
 /// Whether a call other than to an internal function returns, by its effects: a syscall's
 /// (`effects::syscall_effects`), and for anything not known, that it does.
 fn returns(call: &Call) -> bool {
-    effects::returns(match call {
+    let effects = match call {
         Call::Syscall { name, .. } => effects::syscall_effects(name),
         _ => effects::unknown(),
-    })
+    };
+    effects.must().returns().is_some()
 }
 
 impl CallGraph {

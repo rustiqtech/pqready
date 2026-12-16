@@ -9,9 +9,11 @@
 //!
 //! The effects are comparisons, which precompile ID checks are made of; invocations, whose
 //! memory holds the invoked program's ID; hashing, of which hash chains are made; and writes, so
-//! that a call forgets only what its callee can write (see `constprop`); and returning, with what
-//! memory it is given holds when it does (`PartialStore`): constants, and copies of memory it is
-//! given. A function's effects are all its callers see of it.
+//! that a call forgets only what its callee can write (see `constprop`): what it may do on some
+//! path (`MayEffect`). And returning, with what memory it is given holds when it does
+//! (`PartialStore`): constants, and copies of memory it is given; what holds at every return
+//! (`MustEffect`). The first are joined by union, the second by meet (`Effects`). A function's
+//! effects are all its callers see of it.
 
 use crate::{
     constprop::{AtCall, ConstSet, MAX_SET, Place, RawCall, RawSnapshots, Val},
@@ -122,17 +124,22 @@ impl Digest {
     }
 }
 
-/// Something a function does with memory.
+/// Something a function may do on some path from its entry.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Effect {
+pub enum MayEffect {
     /// Compares this memory with other memory.
     Compares(Memory),
     /// Invokes the program whose ID is this memory's 32 bytes.
     Invokes(Memory),
     /// Hashes slices into a digest.
     Hashes(Digest),
-    /// May write this memory.
+    /// Writes this memory.
     Writes(Memory),
+}
+
+/// Something that holds at every return of a function.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MustEffect {
     /// Returns: some path from its entry reaches an exit; with what memory it is given holds on
     /// every path that does. A function without it never returns, and execution does not go on
     /// after a call to it (see `callgraph`); nothing is said of what it would return with, as its
@@ -141,17 +148,138 @@ pub enum Effect {
     Returns(PartialStore),
 }
 
-/// A function's effects.
-pub type Effects = BTreeSet<Effect>;
+/// Something a function does: on some path, or at every return.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Effect {
+    May(MayEffect),
+    Must(MustEffect),
+}
 
-impl Effect {
+impl From<MayEffect> for Effect {
+    fn from(e: MayEffect) -> Effect {
+        Effect::May(e)
+    }
+}
+
+impl From<MustEffect> for Effect {
+    fn from(e: MustEffect) -> Effect {
+        Effect::Must(e)
+    }
+}
+
+/// A function's effects: what it may do on some path, any number of them, joined by union; and
+/// what holds at every return, one of each kind, joined by meet (`MustEffects`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Effects {
+    may: BTreeSet<MayEffect>,
+    must: MustEffects,
+}
+
+/// What holds at every return of a function, each kind at most once: absent where no return says
+/// it, as for a function that never returns.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MustEffects {
+    returns: Option<PartialStore>,
+}
+
+impl MustEffects {
+    /// What memory the function is given holds when it returns, if it returns.
+    pub fn returns(&self) -> Option<&PartialStore> {
+        self.returns.as_ref()
+    }
+
+    /// `e` added: where its kind is already there, what both imply (`met`); one exit returning
+    /// with `e` adds to what every exit says.
+    fn add(&mut self, e: MustEffect) {
+        let MustEffect::Returns(memory) = e;
+        self.returns = Some(match self.returns.take() {
+            Some(kept) => met(&kept, &memory),
+            None => memory,
+        });
+    }
+
+    /// Each one there.
+    fn iter(&self) -> impl Iterator<Item = MustEffect> + '_ {
+        self.returns.iter().cloned().map(MustEffect::Returns)
+    }
+}
+
+impl Effects {
+    /// No effects: a function that does nothing with memory and never returns.
+    pub const fn new() -> Effects {
+        Effects {
+            may: BTreeSet::new(),
+            must: MustEffects { returns: None },
+        }
+    }
+
+    /// `e` added: a may effect to those there, a must effect met with the one of its kind there
+    /// (`MustEffects::add`).
+    pub fn insert(&mut self, e: impl Into<Effect>) {
+        match e.into() {
+            Effect::May(e) => {
+                self.may.insert(e);
+            }
+            Effect::Must(e) => self.must.add(e),
+        }
+    }
+
+    /// `other`'s effects added, each as `insert` adds it.
+    pub fn add(&mut self, other: Effects) {
+        self.may.extend(other.may);
+        for e in other.must.iter() {
+            self.must.add(e);
+        }
+    }
+
+    /// What it may do on some path.
+    pub fn may(&self) -> impl Iterator<Item = &MayEffect> {
+        self.may.iter()
+    }
+
+    /// What holds at every return.
+    pub fn must(&self) -> &MustEffects {
+        &self.must
+    }
+
+    /// Whether it has none.
+    pub fn is_empty(&self) -> bool {
+        self.may.is_empty() && self.must.returns.is_none()
+    }
+}
+
+impl<E: Into<Effect>> Extend<E> for Effects {
+    fn extend<I: IntoIterator<Item = E>>(&mut self, effects: I) {
+        for e in effects {
+            self.insert(e);
+        }
+    }
+}
+
+impl<E: Into<Effect>> FromIterator<E> for Effects {
+    fn from_iter<I: IntoIterator<Item = E>>(effects: I) -> Effects {
+        let mut all = Effects::new();
+        all.extend(effects);
+        all
+    }
+}
+
+impl<E: Into<Effect>, const N: usize> From<[E; N]> for Effects {
+    fn from(effects: [E; N]) -> Effects {
+        effects.into_iter().collect()
+    }
+}
+
+impl MayEffect {
     /// This effect and `other` as one, where they differ only in offsets: `self`'s widened by
     /// `other`'s (see `Merge::Widen`). Writes are widened by what they cover (`widen_writes`).
-    fn widened(&self, other: &Effect) -> Option<Effect> {
+    fn widened(&self, other: &MayEffect) -> Option<MayEffect> {
         match (self, other) {
-            (Effect::Compares(a), Effect::Compares(b)) => a.widened(*b).map(Effect::Compares),
-            (Effect::Invokes(a), Effect::Invokes(b)) => a.widened(*b).map(Effect::Invokes),
-            (Effect::Hashes(a), Effect::Hashes(b)) => a.widened(*b).map(Effect::Hashes),
+            (MayEffect::Compares(a), MayEffect::Compares(b)) => {
+                a.widened(*b).map(MayEffect::Compares)
+            }
+            (MayEffect::Invokes(a), MayEffect::Invokes(b)) => a.widened(*b).map(MayEffect::Invokes),
+            (MayEffect::Hashes(a), MayEffect::Hashes(b)) => a.widened(*b).map(MayEffect::Hashes),
             _ => None,
         }
     }
@@ -159,31 +287,30 @@ impl Effect {
     /// This effect, a callee's, in terms of the calling function's own registers given what call
     /// `c` is given; None where its memory is the caller's own, which its callers do not see (see
     /// `ArgMemory::through_call`). A hash of the caller's own slices still writes its digest.
-    fn through_call(&self, c: &RawCall) -> Option<Effect> {
+    fn through_call(&self, c: &RawCall) -> Option<MayEffect> {
         match *self {
-            Effect::Compares(m) => m.through_call(c).map(Effect::Compares),
-            Effect::Invokes(m) => m.through_call(c).map(Effect::Invokes),
-            Effect::Hashes(d) => {
+            MayEffect::Compares(m) => m.through_call(c).map(MayEffect::Compares),
+            MayEffect::Invokes(m) => m.through_call(c).map(MayEffect::Invokes),
+            MayEffect::Hashes(d) => {
                 let output = d.output.located_through(c)?;
                 Some(match d.slices.located_through(c) {
-                    Some(slices) => Effect::Hashes(Digest {
+                    Some(slices) => MayEffect::Hashes(Digest {
                         slices,
                         output,
                         ..d
                     }),
-                    None => Effect::Writes(output),
+                    None => MayEffect::Writes(output),
                 })
             }
-            Effect::Writes(m) => m.located_through(c).map(Effect::Writes),
-            Effect::Returns(_) => None,
+            MayEffect::Writes(m) => m.located_through(c).map(MayEffect::Writes),
         }
     }
 
     /// The memory this effect writes.
     pub fn written(&self) -> Option<Memory> {
         match *self {
-            Effect::Writes(m) => Some(m),
-            Effect::Hashes(d) => Some(d.output),
+            MayEffect::Writes(m) => Some(m),
+            MayEffect::Hashes(d) => Some(d.output),
             _ => None,
         }
     }
@@ -258,7 +385,7 @@ impl ArgStart {
 }
 
 /// Writing memory not told apart.
-pub const WRITES_UNKNOWN: Effect = Effect::Writes(Memory::Unknown);
+pub const WRITES_UNKNOWN: MayEffect = MayEffect::Writes(Memory::Unknown);
 
 /// The effects of a call to anything not known: it may write memory not told apart, and is taken
 /// to return, with nothing known of what memory holds then.
@@ -266,21 +393,11 @@ pub fn unknown() -> &'static Effects {
     &UNKNOWN
 }
 
-static UNKNOWN: LazyLock<Effects> =
-    LazyLock::new(|| [WRITES_UNKNOWN, Effect::Returns(PartialStore::new())].into());
-
-/// Whether a function with `effects` returns.
-pub fn returns(effects: &Effects) -> bool {
-    store_on_return(effects).is_some()
-}
-
-/// The partial store a function with `effects` returns with, if it returns.
-pub fn store_on_return(effects: &Effects) -> Option<&PartialStore> {
-    effects.iter().find_map(|e| match e {
-        Effect::Returns(memory) => Some(memory),
-        _ => None,
-    })
-}
+static UNKNOWN: LazyLock<Effects> = LazyLock::new(|| {
+    let mut effects: Effects = [WRITES_UNKNOWN].into();
+    effects.insert(MustEffect::Returns(PartialStore::new()));
+    effects
+});
 
 /// `runs` as a partial store (`insert_run`).
 pub fn merged_runs(runs: impl IntoIterator<Item = (ArgMemory, Contents)>) -> PartialStore {
@@ -397,7 +514,7 @@ fn overlap(a: (ArgMemory, &Contents), b: (ArgMemory, &Contents)) -> Option<(ArgM
 
 /// Whether `effects` may write any of memory `m`: memory not told apart, or bytes of `m` through
 /// the same register and pointers.
-fn writes_over(effects: &Effects, m: ArgMemory) -> bool {
+fn writes_over(effects: &BTreeSet<MayEffect>, m: ArgMemory) -> bool {
     let (base, (lo, end)) = covered(m);
     effects.iter().filter_map(|e| e.written()).any(|w| match w {
         Memory::Unknown => true,
@@ -411,24 +528,24 @@ fn writes_over(effects: &Effects, m: ArgMemory) -> bool {
 
 /// The memory compared among `effects`, where it is told apart.
 pub fn compared(effects: &Effects) -> impl Iterator<Item = ArgMemory> + '_ {
-    effects.iter().filter_map(|e| match e {
-        Effect::Compares(Memory::Arg(m)) => Some(*m),
+    effects.may().filter_map(|e| match e {
+        MayEffect::Compares(Memory::Arg(m)) => Some(*m),
         _ => None,
     })
 }
 
 /// The memory holding invoked programs' IDs among `effects`, where it is told apart.
 pub fn invoked(effects: &Effects) -> impl Iterator<Item = ArgMemory> + '_ {
-    effects.iter().filter_map(|e| match e {
-        Effect::Invokes(Memory::Arg(m)) => Some(*m),
+    effects.may().filter_map(|e| match e {
+        MayEffect::Invokes(Memory::Arg(m)) => Some(*m),
         _ => None,
     })
 }
 
 /// The digests among `effects`.
 pub fn hashed(effects: &Effects) -> impl Iterator<Item = Digest> + '_ {
-    effects.iter().filter_map(|e| match e {
-        Effect::Hashes(d) => Some(*d),
+    effects.may().filter_map(|e| match e {
+        MayEffect::Hashes(d) => Some(*d),
         _ => None,
     })
 }
@@ -475,10 +592,10 @@ static SYSCALLS: LazyLock<FxHashMap<&'static str, Effects>> = LazyLock::new(|| {
             slices: at(R1, Len::Reg(R2)),
             output: at(R3, Len::Fixed(HashFunction::DIGEST_LEN)),
         };
-        (function.syscall(), vec![Effect::Hashes(digest)])
+        (function.syscall(), vec![MayEffect::Hashes(digest)])
     });
     let memory = ["sol_memcpy_", "sol_memmove_", "sol_memset_"]
-        .map(|name| (name, vec![Effect::Writes(at(R1, Len::Reg(R3)))]));
+        .map(|name| (name, vec![MayEffect::Writes(at(R1, Len::Reg(R3)))]));
     let none = [
         "sol_log_",
         "sol_log_64_",
@@ -491,29 +608,29 @@ static SYSCALLS: LazyLock<FxHashMap<&'static str, Effects>> = LazyLock::new(|| {
         (
             "sol_memcmp_",
             vec![
-                Effect::Compares(at(R1, Len::Reg(R3))),
-                Effect::Compares(at(R2, Len::Reg(R3))),
-                Effect::Writes(at(R4, Len::Fixed(4))),
+                MayEffect::Compares(at(R1, Len::Reg(R3))),
+                MayEffect::Compares(at(R2, Len::Reg(R3))),
+                MayEffect::Writes(at(R4, Len::Fixed(4))),
             ],
         ),
         (
             "sol_invoke_signed_rust",
             vec![
-                Effect::Invokes(Memory::Arg(RUST_INSTRUCTION_ID)),
+                MayEffect::Invokes(Memory::Arg(RUST_INSTRUCTION_ID)),
                 WRITES_UNKNOWN,
             ],
         ),
         (
             "sol_invoke_signed_c",
             vec![
-                Effect::Invokes(Memory::Arg(C_INSTRUCTION_ID)),
+                MayEffect::Invokes(Memory::Arg(C_INSTRUCTION_ID)),
                 WRITES_UNKNOWN,
             ],
         ),
         (
             "sol_invoke_signed_v2",
             vec![
-                Effect::Invokes(Memory::Arg(C_INSTRUCTION_ID)),
+                MayEffect::Invokes(Memory::Arg(C_INSTRUCTION_ID)),
                 WRITES_UNKNOWN,
             ],
         ),
@@ -529,19 +646,19 @@ static SYSCALLS: LazyLock<FxHashMap<&'static str, Effects>> = LazyLock::new(|| {
         .chain(memory)
         .chain(none)
         .chain(others)
-        .map(|(name, mut effects)| {
+        .map(|(name, may)| {
             let memory = match name {
                 "sol_memcpy_" | "sol_memmove_" => copied.clone(),
                 _ => PartialStore::new(),
             };
-            effects.push(Effect::Returns(memory));
+            let mut effects: Effects = may.into_iter().collect();
+            effects.insert(MustEffect::Returns(memory));
             (name, effects)
         });
-    let stopping = ["sol_panic_", "abort"].map(|name| (name, vec![]));
+    let stopping = ["sol_panic_", "abort"].map(|name| (name, Effects::new()));
     returning
         .chain(stopping)
-        .map(|(name, effects)| {
-            let mut effects = effects.into_iter().collect();
+        .map(|(name, mut effects)| {
             settle(&mut effects);
             (name, effects)
         })
@@ -558,7 +675,7 @@ pub struct Function<'a> {
 
 /// The effects of the functions of one component of the call graph (see `callgraph::walk`),
 /// given those of the functions it calls (`done`): each one's own body's, and its calls' on any
-/// path, translated through what each call is given (`Effect::through_call`), the memory written
+/// path, translated through what each call is given (`MayEffect::through_call`), the memory written
 /// settled (`settle_writes`). The functions of a cycle are worked out again until none changes,
 /// each pass adding to what the last found (`grown`).
 pub fn of_component<'a>(
@@ -648,25 +765,30 @@ pub fn grown(last: &Effects, found: Effects, widen: bool) -> Effects {
         settle(&mut next);
         widen_writes(last, &mut next);
     } else {
-        next.extend(found);
+        next.add(found);
         settle(&mut next);
     }
     next
 }
 
-/// `effects` added to `summary`, each widening the one there it differs from only in offsets, if
-/// any: the one already there first, so that an offset moving on every pass loses that bound.
+/// `effects` added to `summary`: each may effect widening the one there it differs from only in
+/// offsets, if any, the one already there first, so that an offset moving on every pass loses that
+/// bound; the must effects met with those there.
 fn widen_into(summary: &mut Effects, effects: Effects) {
-    for e in effects {
+    for e in effects.may {
         let widened = summary
+            .may
             .iter()
             .find_map(|s| Some((s.clone(), s.widened(&e)?)));
         if let Some((s, j)) = widened {
-            summary.remove(&s);
-            summary.insert(j);
+            summary.may.remove(&s);
+            summary.may.insert(j);
         } else {
-            summary.insert(e);
+            summary.may.insert(e);
         }
+    }
+    for e in effects.must.iter() {
+        summary.must.add(e);
     }
 }
 
@@ -705,7 +827,7 @@ fn own_and_passed<'a>(
     let mut effects = f.body.clone();
     for &(site, c) in &f.calls {
         let passed = callee_effects(calls, site, callee);
-        effects.extend(passed.iter().filter_map(|e| e.through_call(c)));
+        effects.extend(passed.may().filter_map(|e| e.through_call(c)));
     }
     settle(&mut effects);
     effects
@@ -743,54 +865,44 @@ fn covering((reg, pointers): (Reg, Pointers), bytes: Covered) -> ArgMemory {
     }
 }
 
-/// `effects` settled: the memory they write (`settle_writes`), and one `Returns`, with what every
-/// path returning implies memory holds (`met`), less what they may change: nothing where they write
-/// memory not told apart, and no copy of memory they write (`writes_over`), as what was loaded
-/// there may be what was written. Memory reached through different registers is taken to be
-/// apart, as loads take it (see `constprop`).
+/// `effects` settled: the memory they may write (`settle_writes`), and what memory holds at every
+/// return, less what they may change: nothing where they may write memory not told apart, and no
+/// copy of memory they may write (`writes_over`), as what was loaded there may be what was
+/// written. Memory reached through different registers is taken to be apart, as loads take it
+/// (see `constprop`).
 pub fn settle(effects: &mut Effects) {
-    settle_writes(effects);
-    let (returned, others): (Effects, Effects) = std::mem::take(effects)
-        .into_iter()
-        .partition(|e| matches!(e, Effect::Returns(_)));
-    *effects = others;
-    let mut returned = returned.into_iter().filter_map(|e| match e {
-        Effect::Returns(memory) => Some(memory),
-        _ => None,
-    });
-    let Some(first) = returned.next() else {
+    settle_writes(&mut effects.may);
+    let Some(memory) = effects.must.returns.as_mut() else {
         return;
     };
-    let mut memory = returned.fold(first, |kept, here| met(&kept, &here));
-    if effects.contains(&WRITES_UNKNOWN) {
+    if effects.may.contains(&WRITES_UNKNOWN) {
         memory.clear();
     }
     let changed: Vec<ArgMemory> = memory
         .iter()
         .filter(|(m, c)| match **c {
             Contents::Constant(_) => false,
-            Contents::CopyOf(from) => writes_over(effects, from.memory(m.len)),
+            Contents::CopyOf(from) => writes_over(&effects.may, from.memory(m.len)),
         })
         .map(|(m, _)| *m)
         .collect();
     for m in changed {
         memory.remove(&m);
     }
-    effects.insert(Effect::Returns(memory));
 }
 
 /// `effects` with the memory they write settled: only memory not told apart where they write
 /// that; otherwise, through each register and pointers, the bytes covered (`covered`), those
 /// overlapping or adjacent joined. A length taken from a register stays a write of its own.
-fn settle_writes(effects: &mut Effects) {
+fn settle_writes(effects: &mut BTreeSet<MayEffect>) {
     let written: Vec<Memory> = effects
         .iter()
         .filter_map(|e| match e {
-            Effect::Writes(m) => Some(*m),
+            MayEffect::Writes(m) => Some(*m),
             _ => None,
         })
         .collect();
-    effects.retain(|e| !matches!(e, Effect::Writes(_)));
+    effects.retain(|e| !matches!(e, MayEffect::Writes(_)));
     if written.contains(&Memory::Unknown) {
         effects.insert(WRITES_UNKNOWN);
         return;
@@ -815,7 +927,7 @@ fn settle_writes(effects: &mut Effects) {
             })
         });
         if !covered_above {
-            effects.insert(Effect::Writes(Memory::Arg(m)));
+            effects.insert(MayEffect::Writes(Memory::Arg(m)));
         }
     }
     for (base, mut spans) in by_base {
@@ -833,7 +945,7 @@ fn settle_writes(effects: &mut Effects) {
         effects.extend(
             joined
                 .into_iter()
-                .map(|bytes| Effect::Writes(Memory::Arg(covering(base, bytes)))),
+                .map(|bytes| MayEffect::Writes(Memory::Arg(covering(base, bytes)))),
         );
     }
 }
@@ -843,8 +955,8 @@ fn settle_writes(effects: &mut Effects) {
 fn widen_writes(last: &Effects, next: &mut Effects) {
     let hulls = |effects: &Effects| {
         let mut hull: BTreeMap<(Reg, Pointers), Covered> = BTreeMap::new();
-        for e in effects {
-            if let Effect::Writes(Memory::Arg(m)) = e
+        for e in effects.may() {
+            if let MayEffect::Writes(Memory::Arg(m)) = e
                 && !matches!(m.len, Len::Reg(_))
             {
                 let (base, (lo, end)) = covered(*m);
@@ -867,11 +979,12 @@ fn widen_writes(last: &Effects, next: &mut Effects) {
             continue;
         }
         let widened = (lo.filter(|_| lo == was_lo), end.filter(|_| end == was_end));
-        next.retain(|e| {
-            !matches!(e, Effect::Writes(Memory::Arg(m))
+        next.may.retain(|e| {
+            !matches!(e, MayEffect::Writes(Memory::Arg(m))
                 if (m.reg, m.pointers) == base && !matches!(m.len, Len::Reg(_)))
         });
-        next.insert(Effect::Writes(Memory::Arg(covering(base, widened))));
+        next.may
+            .insert(MayEffect::Writes(Memory::Arg(covering(base, widened))));
     }
 }
 
@@ -1121,7 +1234,7 @@ pub fn body_effects(
 ) -> Effects {
     let mut effects: Effects = compared
         .iter()
-        .map(|&m| Effect::Compares(Memory::Arg(m)))
+        .map(|&m| MayEffect::Compares(Memory::Arg(m)))
         .collect();
     if stores_seen {
         effects.extend(stores_written(raw));
@@ -1133,14 +1246,14 @@ pub fn body_effects(
 
 /// What a function's own stores write: memory it reaches from its registers (`behind`), none in its
 /// own frame or at a constant address, and memory not told apart through any other address.
-fn stores_written(raw: &RawSnapshots) -> impl Iterator<Item = Effect> + '_ {
+fn stores_written(raw: &RawSnapshots) -> impl Iterator<Item = MayEffect> + '_ {
     raw.stores
         .values()
         .flatten()
         .filter(|(addr, _, _)| !matches!(addr, Val::Stack(_) | Val::Consts(_)))
         .map(|(addr, _, size)| {
             let reached = behind(addr, Pointers::NONE, Offset::ZERO);
-            Effect::Writes(arg_or_unknown(reached, Len::Fixed(i64::from(*size))))
+            MayEffect::Writes(arg_or_unknown(reached, Len::Fixed(i64::from(*size))))
         })
 }
 
@@ -1158,11 +1271,9 @@ mod tests {
     fn summaries(s: &BTreeMap<usize, FnSnapshots>, c: &Calls) -> BTreeMap<usize, Effects> {
         super::summaries(s, c)
             .into_iter()
-            .map(|(f, effects)| {
-                let others = effects
-                    .into_iter()
-                    .filter(|e| !matches!(e, Effect::Writes(_)));
-                (f, others.collect::<Effects>())
+            .map(|(f, mut effects)| {
+                effects.may.retain(|e| !matches!(e, MayEffect::Writes(_)));
+                (f, effects)
             })
             .filter(|(_, effects)| !effects.is_empty())
             .collect()
@@ -1224,7 +1335,7 @@ mod tests {
     fn compares(facts: impl IntoIterator<Item = ArgMemory>) -> Effects {
         facts
             .into_iter()
-            .map(|m| Effect::Compares(Memory::Arg(m)))
+            .map(|m| MayEffect::Compares(Memory::Arg(m)))
             .collect()
     }
 
@@ -1358,7 +1469,7 @@ mod tests {
             slices: Memory::Arg(fact(R2, false, Len::Reg(R3))),
             output: Memory::Arg(fact(R1, false, Len::Fixed(32))),
         };
-        assert_eq!(summaries(&s, &c)[&10], [Effect::Hashes(digest)].into());
+        assert_eq!(summaries(&s, &c)[&10], [MayEffect::Hashes(digest)].into());
     }
 
     #[test]
@@ -1367,7 +1478,7 @@ mod tests {
         // digest is still written into its r3's memory.
         let regs = forwards().with(R1, Val::Stack(Offset::at(-48)));
         let (s, c) = region(&[(10, &[(14, sha256(), regs)])]);
-        let output = Effect::Writes(Memory::Arg(fact(R3, false, Len::Fixed(32))));
+        let output = MayEffect::Writes(Memory::Arg(fact(R3, false, Len::Fixed(32))));
         assert_eq!(super::summaries(&s, &c)[&10], [output].into());
     }
 
@@ -1397,7 +1508,7 @@ mod tests {
         };
         assert_eq!(
             written_by_a_call(memcpy(), regs, &[]),
-            [Effect::Writes(Memory::Arg(at_8))].into()
+            [MayEffect::Writes(Memory::Arg(at_8))].into()
         );
     }
 
@@ -1412,7 +1523,12 @@ mod tests {
         let regs = regs![R1 => Entry(R2, Pointers::NONE, Offset::at(0)), R3 => Val::Unknown];
         assert_eq!(
             written_by_a_call(memcpy(), regs, &[]),
-            [Effect::Writes(Memory::Arg(fact(R2, false, Len::Unbounded)))].into()
+            [MayEffect::Writes(Memory::Arg(fact(
+                R2,
+                false,
+                Len::Unbounded
+            )))]
+            .into()
         );
     }
 
@@ -1423,7 +1539,12 @@ mod tests {
         let regs = regs![R1 => Entry(R2, Pointers::NONE, moved), R3 => consts(16)];
         assert_eq!(
             written_by_a_call(memcpy(), regs, &[]),
-            [Effect::Writes(Memory::Arg(fact(R2, false, Len::Fixed(24))))].into()
+            [MayEffect::Writes(Memory::Arg(fact(
+                R2,
+                false,
+                Len::Fixed(24)
+            )))]
+            .into()
         );
     }
 
@@ -1438,7 +1559,7 @@ mod tests {
         };
         assert_eq!(
             written_by_a_call(memcpy(), regs, &[]),
-            [Effect::Writes(Memory::Arg(behind))].into()
+            [MayEffect::Writes(Memory::Arg(behind))].into()
         );
     }
 
@@ -1470,7 +1591,7 @@ mod tests {
             ),
             (20, &[]),
         ]);
-        s.get_mut(&20).unwrap().body_effects = [Effect::Writes(Memory::Arg(callee))].into();
+        s.get_mut(&20).unwrap().body_effects = [MayEffect::Writes(Memory::Arg(callee))].into();
         let with_slot = |slot: Val| {
             let mut s = s.clone();
             s.get_mut(&10).unwrap().calls.get_mut(&14).unwrap()[0]
@@ -1484,7 +1605,7 @@ mod tests {
         };
         assert_eq!(
             with_slot(Entry(R2, Pointers::NONE, Offset::at(8))),
-            [Effect::Writes(Memory::Arg(at_8))].into()
+            [MayEffect::Writes(Memory::Arg(at_8))].into()
         );
         assert_eq!(with_slot(Val::Unknown), [WRITES_UNKNOWN].into());
     }
@@ -1494,7 +1615,7 @@ mod tests {
         writes
             .iter()
             .map(|&(offset, len)| {
-                Effect::Writes(Memory::Arg(ArgMemory {
+                MayEffect::Writes(Memory::Arg(ArgMemory {
                     offset: Offset::at(offset),
                     ..fact(R1, false, len)
                 }))
@@ -1505,7 +1626,7 @@ mod tests {
     /// `r1_writes`, settled.
     fn settled(writes: &[(i64, Len)]) -> Effects {
         let mut effects = r1_writes(writes);
-        settle_writes(&mut effects);
+        settle_writes(&mut effects.may);
         effects
     }
 
@@ -1563,7 +1684,7 @@ mod tests {
         mut effects: Effects,
         runs: [(ArgMemory, Contents); N],
     ) -> Effects {
-        effects.insert(Effect::Returns(runs.into_iter().collect()));
+        effects.insert(MustEffect::Returns(runs.into_iter().collect()));
         settle(&mut effects);
         effects
     }
@@ -1590,7 +1711,7 @@ mod tests {
     fn a_copy_of_memory_the_function_writes_is_not_returned_with() {
         // r1[16] holds what r1[0] held, and r2[0] what r1 did, where it writes r1[0..24) and r2[0].
         let mut effects = r1_writes(&[(0, Len::Fixed(24))]);
-        effects.insert(Effect::Writes(Memory::Arg(ArgMemory::word(
+        effects.insert(MayEffect::Writes(Memory::Arg(ArgMemory::word(
             R2,
             Pointers::NONE,
             0,
@@ -1600,13 +1721,53 @@ mod tests {
             run(R2, 0, Len::Fixed(8), copy_of(R1, 0)),
         ];
         let returned = returning(effects, copies);
-        assert_eq!(store_on_return(&returned), Some(&PartialStore::new()));
+        assert_eq!(returned.must().returns(), Some(&PartialStore::new()));
         // Of r2's memory, which it does not write, the copy is kept.
         let copy = run(R1, 0, Len::Fixed(8), copy_of(R2, 0));
         let returned = returning(r1_writes(&[(0, Len::Fixed(8))]), [copy.clone()]);
         assert_eq!(
-            store_on_return(&returned),
+            returned.must().returns(),
             Some(&PartialStore::unit(copy.0, copy.1.clone()))
+        );
+    }
+
+    #[test]
+    fn a_second_return_is_met_with_the_first() {
+        // One exit returns with 5 and 6 in r1's first two words, another with 5 in the first only:
+        // one `Returns`, with what both imply.
+        let five = run(R1, 0, Len::Fixed(8), Contents::Constant([5].into()));
+        let six = run(R1, 8, Len::Fixed(8), Contents::Constant([6].into()));
+        let mut effects = Effects::new();
+        effects.insert(MustEffect::Returns(
+            [five.clone(), six].into_iter().collect(),
+        ));
+        effects.insert(MustEffect::Returns([five.clone()].into_iter().collect()));
+        let returned = PartialStore::unit(five.0, five.1);
+        assert_eq!(effects.must().returns(), Some(&returned));
+        assert_eq!(effects.may().count(), 0);
+    }
+
+    #[test]
+    fn may_effects_add_up_and_must_effects_meet() {
+        let compares = |reg| MayEffect::Compares(Memory::Arg(fact(reg, false, Len::Fixed(8))));
+        let five = run(R1, 0, Len::Fixed(8), Contents::Constant([5].into()));
+        let mut one: Effects = [compares(R1)].into();
+        one.insert(MustEffect::Returns([five.clone()].into_iter().collect()));
+        let mut other: Effects = [compares(R2)].into();
+        other.insert(MustEffect::Returns(PartialStore::new()));
+        one.add(other);
+        assert_eq!(
+            one.may().cloned().collect::<Vec<_>>(),
+            [compares(R1), compares(R2)]
+        );
+        assert_eq!(one.must().returns(), Some(&PartialStore::new()));
+        // A function that never returns adds nothing to what every return says.
+        let mut returning: Effects = [compares(R1)].into();
+        returning.insert(MustEffect::Returns([five.clone()].into_iter().collect()));
+        returning.add([compares(R3)].into());
+        assert_eq!(
+            returning.must().returns(),
+            Some(&PartialStore::unit(five.0, five.1))
         );
     }
 
@@ -1615,12 +1776,12 @@ mod tests {
         let copied = PartialStore::from_iter([run(R1, 0, Len::Reg(R3), copy_of(R2, 0))]);
         for name in ["sol_memcpy_", "sol_memmove_"] {
             assert_eq!(
-                store_on_return(syscall_effects(name)),
+                syscall_effects(name).must().returns(),
                 Some(&copied),
                 "{name}"
             );
         }
-        let memset = store_on_return(syscall_effects("sol_memset_"));
+        let memset = syscall_effects("sol_memset_").must().returns();
         assert_eq!(memset, Some(&PartialStore::new()));
     }
 
@@ -1684,11 +1845,11 @@ mod tests {
     #[test]
     fn writing_memory_not_told_apart_takes_in_every_other_write() {
         let mut effects: Effects = [
-            Effect::Writes(Memory::Arg(fact(R1, false, Len::Fixed(8)))),
+            MayEffect::Writes(Memory::Arg(fact(R1, false, Len::Fixed(8)))),
             WRITES_UNKNOWN,
         ]
         .into();
-        settle_writes(&mut effects);
+        settle_writes(&mut effects.may);
         assert_eq!(effects, [WRITES_UNKNOWN].into());
     }
 
@@ -1703,15 +1864,18 @@ mod tests {
             "sol_sha256",
             "sol_invoke_signed_c",
         ] {
-            assert!(super::returns(syscall_effects(returns)), "{returns}");
+            assert!(
+                syscall_effects(returns).must().returns().is_some(),
+                "{returns}"
+            );
         }
-        assert!(super::returns(unknown()));
+        assert!(unknown().must().returns().is_some());
     }
 
     #[test]
     fn memcmp_writes_its_result_through_r4() {
-        let result = Effect::Writes(Memory::Arg(fact(R4, false, Len::Fixed(4))));
-        assert!(syscall_effects("sol_memcmp_").contains(&result));
+        let result = MayEffect::Writes(Memory::Arg(fact(R4, false, Len::Fixed(4))));
+        assert!(syscall_effects("sol_memcmp_").may().any(|e| *e == result));
         assert_eq!(syscall_effects("sol_unknown_"), unknown());
     }
 
@@ -1799,7 +1963,7 @@ mod tests {
             fact(R1, false, Len::Fixed(32)),
             fact(R2, false, Len::Fixed(32)),
         ]);
-        expected.insert(Effect::Compares(Memory::Unknown));
+        expected.insert(MayEffect::Compares(Memory::Unknown));
         assert_eq!(found[&0], expected);
     }
 
@@ -1838,7 +2002,7 @@ mod tests {
         );
         let two = Pointers::at(0).then(0).unwrap();
         assert!(compared(&found[&30]).all(|m| m.pointers == two));
-        assert_eq!(found[&40], [Effect::Compares(Memory::Unknown)].into());
+        assert_eq!(found[&40], [MayEffect::Compares(Memory::Unknown)].into());
     }
 
     #[test]

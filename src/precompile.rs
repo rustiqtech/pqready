@@ -529,7 +529,7 @@ pub fn confidence(v: &IdVerdict, sysvar_compared: bool) -> Option<Confidence> {
 mod tests {
     use super::*;
     use crate::constprop::{RawCall, Val};
-    use crate::effects::{Effect, Memory};
+    use crate::effects::{MayEffect, Memory};
     use crate::offset::Offset;
     use crate::pointers::Pointers;
     use crate::registers::*;
@@ -613,7 +613,7 @@ mod tests {
     fn compares_r1_r2(behind: bool, len: i64) -> Effects {
         [R1, R2]
             .map(|reg| {
-                Effect::Compares(Memory::Arg(ArgMemory {
+                MayEffect::Compares(Memory::Arg(ArgMemory {
                     reg,
                     pointers: if behind {
                         Pointers::at(0)
@@ -748,7 +748,7 @@ mod tests {
             resolved.clone(),
             &id_on_stack(-96, None),
         );
-        let not_told_apart = [Effect::Compares(Memory::Unknown)].into();
+        let not_told_apart = [MayEffect::Compares(Memory::Unknown)].into();
         assert_eq!(
             facts_for(ED25519, &region, not_told_apart).unknown_argument_sites,
             0
@@ -765,7 +765,7 @@ mod tests {
             resolved,
             &id_on_stack(-96, None),
         );
-        let compares_r2 = [Effect::Compares(Memory::Arg(r2))].into();
+        let compares_r2 = [MayEffect::Compares(Memory::Arg(r2))].into();
         assert_eq!(
             facts_for(ED25519, &region, compares_r2).unknown_argument_sites,
             1
@@ -893,7 +893,7 @@ mod tests {
         // The ID's copy is in r1; the callee compares r1 with something of its own.
         let (raw, resolved) = stack_call(None);
         let region = one_call(Call::Internal(100), raw, resolved, &id_on_stack(-96, None));
-        let only_r1 = Effects::from([Effect::Compares(Memory::Arg(ArgMemory {
+        let only_r1 = Effects::from([MayEffect::Compares(Memory::Arg(ArgMemory {
             reg: R1,
             pointers: Pointers::NONE,
             offset: Offset::ZERO,
@@ -906,7 +906,7 @@ mod tests {
     fn a_function_comparing_another_register_does_not_compare_the_id() {
         let (raw, resolved) = stack_call(None);
         let region = one_call(Call::Internal(100), raw, resolved, &id_on_stack(-96, None));
-        let only_r2 = Effects::from([Effect::Compares(Memory::Arg(ArgMemory {
+        let only_r2 = Effects::from([MayEffect::Compares(Memory::Arg(ArgMemory {
             reg: R2,
             pointers: Pointers::NONE,
             offset: Offset::ZERO,
