@@ -31,7 +31,7 @@ use crate::{
         self, Call, Calls, Code, OP_OR64_REG, OP_XOR64_REG, RelocCalls, Stops, classify_calls,
         syscalls::syscall_hash,
     },
-    semantics::Semantics,
+    semantics::{Semantics, addressing::Addressing},
     testing::{LDXDW, STXDW, call_to, exit, instr, lddw, memcmp_in_a_loop, mov, syscall},
 };
 use std::collections::BTreeMap;
@@ -64,7 +64,19 @@ struct RangeResult {
 
 /// `code`, whose calls are `calls`, analysed from `roots` with `Snapshots`.
 fn analyzed(code: &Code, calls: &Calls, roots: &BTreeSet<usize>) -> RangeResult {
-    let analysis = analyze_range(code, calls, roots, &AGAVE, &|| Snapshots::new(code, calls));
+    analyzed_with(code, calls, roots, &AGAVE)
+}
+
+/// As `analyzed`, with `semantics`.
+fn analyzed_with(
+    code: &Code,
+    calls: &Calls,
+    roots: &BTreeSet<usize>,
+    semantics: &Semantics,
+) -> RangeResult {
+    let analysis = analyze_range(code, calls, roots, semantics, &|| {
+        Snapshots::new(code, calls)
+    });
     let syscalls: BTreeMap<usize, &String> = calls
         .iter()
         .filter_map(|(&idx, call)| match call {
@@ -80,7 +92,7 @@ fn analyzed(code: &Code, calls: &Calls, roots: &BTreeSet<usize>) -> RangeResult 
             r1: analysis.constants_at_call(idx, R1),
         })
         .collect();
-    let range = RangeSnapshots::of(code, calls, &AGAVE, &analysis);
+    let range = RangeSnapshots::of(code, calls, semantics, &analysis);
     RangeResult {
         snapshots: range.snapshots,
         effects: range.effects,
@@ -1552,6 +1564,7 @@ fn states_before(prog: &[[u8; 8]], idx: usize) -> Vec<State> {
             &code,
             call,
             effects_at(call, &AGAVE, &none),
+            AGAVE.addressing,
         )
     };
     let (cfg, state) = block_states(&code, &Stops::default(), &|_| false, 0, &step);
@@ -2810,4 +2823,69 @@ fn a_callee_s_copy_of_read_only_data_holds_the_data() {
     let curve = one(&r.snapshots[&0].calls[&at_slot(&code, 7)]);
     assert_eq!(curve.raw[R1], consts(1));
     assert_eq!(curve.raw[R2], consts(2));
+}
+
+/// The root (slots 0 to 6) gives a builder (7 to 17) its frame at r10 - 8, then reads the word
+/// there for the curve call. The builder gets memory from the allocator (18 to 23) and, where
+/// the address is not zero, writes 7 at it plus three times r2, a number not known; then stores the
+/// address at r1.
+fn indexing(addressing: Addressing) -> (Code, RangeResult) {
+    let mut prog = vec![
+        instr(sbpf::OP_MOV64_REG, 1, 10, 0, 0), // 0
+        instr(sbpf::OP_ADD64_IMM, 1, 0, 0, -8),
+        instr(0x7a, 10, 0, -8, 0),
+        call_to(3, 7),
+        instr(LDXDW, 1, 10, -8, 0), // 4
+        syscall(CURVE),
+        exit(),
+        instr(sbpf::OP_MOV64_REG, 6, 1, 0, 0), // 7: r6 = r1
+        instr(sbpf::OP_MOV64_REG, 7, 2, 0, 0), // r7 = r2
+        instr(0x27, 7, 0, 0, 3),               // r7 *= 3
+        mov(1, 64),
+        call_to(11, 18),
+        instr(0x15, 0, 0, 3, 0),               // 12: if r0 == 0 goto 16
+        instr(sbpf::OP_MOV64_REG, 1, 0, 0, 0), // r1 = r0
+        instr(sbpf::OP_ADD64_REG, 1, 7, 0, 0), // r1 += r7
+        instr(0x7a, 1, 0, 0, 7),               // *r1 = 7
+        instr(STXDW, 6, 0, 0, 0),              // 16: *r6 = r0
+        exit(),
+    ];
+    prog.extend(allocator());
+    let text: Vec<u8> = prog.concat();
+    let mut code = Code::decode(&text, 0, 0);
+    code.model_alu = true;
+    let semantics = Semantics::agave_default().with_addressing(addressing);
+    let calls = classify_calls(&code, &RelocCalls::default(), &semantics);
+    let r = analyzed_with(&code, &calls, &[0].into(), &semantics);
+    (code, r)
+}
+
+#[test]
+fn an_address_from_the_heap_moved_by_an_index_stays_off_the_stack_only_within_blocks() {
+    let written = |addressing| {
+        let (code, r) = indexing(addressing);
+        let builder = at_slot(&code, 7);
+        r.summaries[&builder]
+            .may()
+            .filter_map(MayEffect::written)
+            .filter(|m| !matches!(m, Memory::Arg(_)))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(written(Addressing::Exact), [Memory::Unknown]);
+    assert_eq!(written(Addressing::WithinBlock), [Memory::OffStack]);
+}
+
+#[test]
+fn an_address_a_callee_stores_keeps_its_bounds_at_the_caller() {
+    // The builder returns with the allocator's address at its r1, which the root reads back.
+    let (code, r) = indexing(Addressing::WithinBlock);
+    let builder = at_slot(&code, 7);
+    let word = ArgMemory::word(R1, Pointers::NONE, 0);
+    let heap = Wrapped::from_to(0x3_0000_0008, 0);
+    let Some(Returns::Always(returned)) = r.summaries[&builder].must().returns() else {
+        panic!("one store at every return");
+    };
+    assert_eq!(returned.get(&word), Some(&Contents::Within(heap)));
+    let curve = one(&r.snapshots[&0].calls[&at_slot(&code, 5)]);
+    assert_eq!(curve.raw[R1], Val::Within(heap));
 }

@@ -150,6 +150,26 @@ impl CpiTarget {
     }
 }
 
+/// How a scan took an address moved by a number (sbpf-analysis `semantics::addressing`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Addressing {
+    /// As the VM computes it: nothing assumed.
+    Exact,
+    /// An address from the heap's region up stays in the regions it points into, as the program's
+    /// language requires of pointer arithmetic.
+    WithinBlock,
+}
+
+impl Addressing {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Addressing::Exact => "exact",
+            Addressing::WithinBlock => "within_block",
+        }
+    }
+}
+
 macro_rules! as_text {
     ($($t:ty),*) => {$(
         impl fmt::Display for $t {
@@ -170,7 +190,8 @@ as_text!(
     LoaderVersion,
     VulnerableKind,
     PqKind,
-    CpiTarget
+    CpiTarget,
+    Addressing
 );
 
 /// One row of scan_summary.csv: one per program scanned.
@@ -201,6 +222,8 @@ pub struct SummaryRow {
     pub roots_found: bool,
     /// Syscalls missing from pqready's table, ';'-separated.
     pub unknown_imports: String,
+    /// How the scan took addresses moved by numbers; empty in files written before it was recorded.
+    pub addressing: Option<Addressing>,
 }
 
 /// One row of vulnerable.csv: one piece of evidence for quantum-vulnerable crypto.
@@ -369,6 +392,7 @@ mod tests {
             indirect_calls: 0,
             roots_found: false,
             unknown_imports: String::new(),
+            addressing: Some(Addressing::WithinBlock),
         });
         check(VulnerableRow {
             program_id: "P".into(),

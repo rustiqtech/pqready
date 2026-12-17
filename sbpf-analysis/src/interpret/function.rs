@@ -151,6 +151,7 @@ pub fn analyze_function<'a, O: Observer>(
             code,
             call,
             effects_at(call, semantics, internal),
+            semantics.addressing,
         )
     };
     // A call returning by cases ends a block, as its states are kept apart as a jump's edges are.
@@ -183,9 +184,9 @@ pub fn analyze_function<'a, O: Observer>(
                     } else if code.model_alu
                         && let Some(size) = store_size(i.opc)
                     {
-                        let at = |r| view.reg_plus(r, i64::from(i.off));
-                        let addr = Reg::new(i.dst).map_or(Val::Unknown, at);
-                        written.extend(written_by_store(&addr, size));
+                        let addr = Reg::new(i.dst).map_or(Val::Unknown, |r| view.reg(r));
+                        let off = i64::from(i.off);
+                        written.extend(written_by_store(&addr, off, size, semantics.addressing));
                     }
                     let returns = matches!(i.opc, sbpf::OP_EXIT | sbpf::OP_RETURN);
                     if returns {

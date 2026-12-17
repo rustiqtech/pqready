@@ -25,6 +25,7 @@ use crate::{
         registers::{R0, R10, Reg},
         store_size,
     },
+    semantics::addressing::Addressing,
 };
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -123,9 +124,10 @@ pub(super) struct Returned {
 /// registers (`caller_address`); its length, fixed, or what the register it is taken from holds
 /// at the call; a copy's source likewise, the value on entry to the callee being the caller's at
 /// the call. In the caller's frame, unit by unit and of a known length: constants, each unit a
-/// slot, or what a load of the memory copied reads (`State::load`), word by word; slots past the
-/// VM's stack (`STACK_SIZE`) cannot be.
-/// In memory the caller is given, a run of its own: a copy of its frame word by word, or of memory
+/// slot, a word's numbers, or what a load of the memory copied reads (`State::load`), word by word;
+/// slots past the VM's stack (`STACK_SIZE`) cannot be.
+/// In memory the caller is given, a run of its own: constants, a word's numbers, a copy of its
+/// frame word by word, or of memory
 /// it is given where its own runs say nothing of that memory (a copy of what they say is read
 /// word by word). A copy of data the VM maps read-only (`read_only`) is what the data holds there,
 /// unit by unit, in the frame and in memory the caller is given alike (`loaded`). Elsewhere,
@@ -169,6 +171,7 @@ pub(super) fn returned_with(
                 (source, 8)
             }
             Contents::Constant { width, .. } => (None, width),
+            Contents::Within(_) => (None, 8),
         };
         let w = i64::from(width);
         let units = len
@@ -178,6 +181,10 @@ pub(super) fn returned_with(
         let unit = |j: i64| -> Option<Value> {
             match contents {
                 Contents::Constant { values, .. } => Some(Value::one_of(values.clone())),
+                Contents::Within(within) => Some(Value {
+                    within: *within,
+                    ..Value::default()
+                }),
                 Contents::CopyOf(_) => Some(loaded(st, read_only, source?.plus(j)?, 8)),
             }
         };
@@ -198,6 +205,11 @@ pub(super) fn returned_with(
                         width: *width,
                         values: values.clone(),
                     },
+                }),
+                (Contents::Within(within), _) => out.runs.push(Run {
+                    start: to,
+                    len,
+                    held: Held::Within(*within),
                 }),
                 (Contents::CopyOf(_), Some(from))
                     if from.base == Base::Frame
@@ -344,7 +356,8 @@ pub(super) fn called(
 /// The states after instruction `i`, at index `at`, from `st` before it: one, but after a call
 /// (`called`). If `i` is a call, `call` is what it calls, and `callee` that callee's effects. A
 /// register an instruction sets to a value with no other identity holds the value it computed
-/// (`computed`).
+/// (`computed`). A number added to a value moves the numbers it may be as `addressing` takes an
+/// address moved (`Value::moved`, `added`).
 pub(super) fn transfer(
     at: usize,
     i: &Instr,
@@ -352,6 +365,7 @@ pub(super) fn transfer(
     code: &Code,
     call: Option<&Call>,
     callee: &Effects,
+    addressing: Addressing,
 ) -> PerState<State> {
     if matches!(i.opc, sbpf::OP_CALL | sbpf::OP_CALLX) {
         return called(at, st, call, callee, &code.read_only);
@@ -384,7 +398,7 @@ pub(super) fn transfer(
         // 64-bit add/sub; the 32-bit immediate is sign-extended (sbpf interpreter: `i.imm as
         // u64` with a sign-extended imm).
         sbpf::OP_ADD64_IMM if writable && model_alu => {
-            out.regs_mut()[d] = st.regs[d].plus(i64::from(i.imm))
+            out.regs_mut()[d] = st.regs[d].moved(i64::from(i.imm), addressing)
         }
         // r10 too: with dynamic stack frames (SBPF V1 and V2 only, SIMD-0166), a function moves its
         // own frame pointer. Source: sbpf `program.rs`, `manual_stack_frame_bump`.
@@ -392,12 +406,12 @@ pub(super) fn transfer(
             out.regs_mut()[R10] = st.regs[R10].plus(i64::from(i.imm))
         }
         sbpf::OP_SUB64_IMM if writable && model_alu => {
-            out.regs_mut()[d] = st.regs[d].plus(-i64::from(i.imm))
+            out.regs_mut()[d] = st.regs[d].moved(-i64::from(i.imm), addressing)
         }
         // Not modelled (V2): stack offsets after this would be wrong, so drop the frame pointer.
         sbpf::OP_ADD64_IMM if fp => out.regs_mut()[R10] = Value::default(),
         sbpf::OP_ADD64_REG if writable && model_alu => {
-            out.regs_mut()[d] = added(&st.regs[d], &value(i.src))
+            out.regs_mut()[d] = added(&st.regs[d], &value(i.src), addressing)
         }
         // A comparison of two values loaded (see `State::compare`).
         opc if sbpf::is_cond_jump(opc) => {

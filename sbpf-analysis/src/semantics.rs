@@ -1,7 +1,10 @@
 //! What the runtime provides that a program's code does not show: its syscalls, by name and by the
-//! hash a static call names them by, and what each does, as effects (`Semantics`). A value the
-//! analysis is given, not built into it, so that a tool can describe another runtime release, or a
-//! syscall the tables lack, without changing the crate.
+//! hash a static call names them by, and what each does, as effects (`Semantics`); and what the
+//! analysis may take of addresses the program computes (`addressing`). A value the analysis is
+//! given, not built into it, so that a tool can describe another runtime release, or a syscall the
+//! tables lack, or choose what to assume, without changing the crate.
+
+pub mod addressing;
 
 use crate::{
     domain::{offset::Offset, pointers::Pointers},
@@ -17,6 +20,7 @@ use crate::{
         registers::{R1, R2, R3, R4},
         syscalls::syscall_hash,
     },
+    semantics::addressing::Addressing,
 };
 use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
@@ -91,18 +95,20 @@ const AGAVE_SYSCALLS: &[&str] = &[
     "sol_remaining_compute_units",
 ];
 
-/// The runtime as the analysis sees it: its syscalls, and what each of them does.
+/// The runtime as the analysis sees it: its syscalls, and what each of them does; and how it takes
+/// an address moved by a number.
 #[derive(Debug, Clone)]
 pub struct Semantics {
     /// Each syscall's name, by the hash a static call names it by (`sbpf::syscalls::syscall_hash`).
     names: FxHashMap<u32, String>,
     /// The effects of the syscalls whose effects are known, by name.
     effects: FxHashMap<String, Effects>,
+    pub addressing: Addressing,
 }
 
 impl Semantics {
     /// Agave's syscalls (`AGAVE_SYSCALLS`), with the effects of those whose effects are known
-    /// (`agave_effects`).
+    /// (`agave_effects`); addresses taken exactly (`Addressing::Exact`).
     pub fn agave_default() -> Semantics {
         Semantics {
             names: AGAVE_SYSCALLS
@@ -110,7 +116,13 @@ impl Semantics {
                 .map(|&name| (syscall_hash(name), name.to_string()))
                 .collect(),
             effects: agave_effects(),
+            addressing: Addressing::Exact,
         }
+    }
+
+    /// These semantics, taking addresses moved as `addressing` says.
+    pub fn with_addressing(self, addressing: Addressing) -> Semantics {
+        Semantics { addressing, ..self }
     }
 
     /// These semantics, with the syscall `name`, doing `effects`, settled (`summaries::settle`),

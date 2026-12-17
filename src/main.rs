@@ -23,13 +23,14 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use indicatif::{ProgressBar, ProgressStyle};
 use pqready_schema::{
-    Class, Confidence, CpiRow, CpiTarget, PqKind, PqRow, SummaryRow, VulnerableKind, VulnerableRow,
+    self as schema, Class, Confidence, CpiRow, CpiTarget, PqKind, PqRow, SummaryRow,
+    VulnerableKind, VulnerableRow,
 };
 use precompile::RefName;
 use sbpf_analysis::{
     domain::closed::Val,
     program::elf,
-    semantics::Semantics,
+    semantics::{Semantics, addressing::Addressing},
     solana::{cpi, keys},
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -82,9 +83,19 @@ enum Cmd {
         /// `schedule::EXPECTED_BYTES_PER_ELF_BYTE`); by default, the memory available at the start.
         #[arg(long)]
         memory: Option<u64>,
+        /// How addresses moved by numbers are taken: `exact`, as the VM computes them, or
+        /// `within_block`, staying in the memory they point into as the program's language
+        /// requires (sbpf-analysis `semantics::addressing`). Recorded in each summary row.
+        #[arg(long, value_parser = parse_addressing, default_value = "within_block")]
+        addressing: Addressing,
     },
     /// Scan a single ELF and print what was found (for validation).
-    ScanOne { path: PathBuf },
+    ScanOne {
+        path: PathBuf,
+        /// As for `scan`.
+        #[arg(long, value_parser = parse_addressing, default_value = "within_block")]
+        addressing: Addressing,
+    },
     /// Show the 32-byte entries around an address in a program's data, labelled where they are
     /// built-in programs or sysvars, and the instructions that load addresses in that range. For
     /// reviewing precompile and key-list rows.
@@ -142,8 +153,13 @@ fn main() -> Result<()> {
             skip_elfs,
             previous,
         }),
-        Cmd::Scan { raw, out, memory } => scan_all(&raw, &out, memory),
-        Cmd::ScanOne { path } => scan_one(&path),
+        Cmd::Scan {
+            raw,
+            out,
+            memory,
+            addressing,
+        } => scan_all(&raw, &out, memory, addressing),
+        Cmd::ScanOne { path, addressing } => scan_one(&path, addressing),
         Cmd::Inspect {
             path,
             address,
@@ -170,6 +186,22 @@ fn main() -> Result<()> {
             activity,
             sort_by,
         }),
+    }
+}
+
+/// `exact` or `within_block`, as summary rows record them.
+fn parse_addressing(s: &str) -> Result<Addressing, String> {
+    [Addressing::Exact, Addressing::WithinBlock]
+        .into_iter()
+        .find(|a| recorded(*a).as_str() == s)
+        .ok_or_else(|| format!("{s:?}: exact or within_block"))
+}
+
+/// `addressing` as summary rows record it.
+fn recorded(addressing: Addressing) -> schema::Addressing {
+    match addressing {
+        Addressing::Exact => schema::Addressing::Exact,
+        Addressing::WithinBlock => schema::Addressing::WithinBlock,
     }
 }
 
@@ -256,9 +288,9 @@ fn print_invokes(invokes: &[cpi::Invoke]) {
     }
 }
 
-fn scan_one(path: &Path) -> Result<()> {
+fn scan_one(path: &Path, addressing: Addressing) -> Result<()> {
     let bytes = fs::read(path).with_context(|| path.display().to_string())?;
-    let semantics = Semantics::agave_default();
+    let semantics = Semantics::agave_default().with_addressing(addressing);
     let refs = precompile::decoded_refs();
     let r = scan_elf(&bytes, &semantics, &refs)?;
     // The row builders take a program; outside a scan, the file stem stands in for its ID.
@@ -426,9 +458,9 @@ fn with_identity((s, vs, ps, cs): &Scan, p: &fetch::ProgramRow) -> Scan {
     (summary, vulnerable.collect(), pq.collect(), cpi.collect())
 }
 
-fn scan_all(raw: &Path, out: &Path, memory_mib: Option<u64>) -> Result<()> {
+fn scan_all(raw: &Path, out: &Path, memory_mib: Option<u64>, addressing: Addressing) -> Result<()> {
     fs::create_dir_all(out)?;
-    let semantics = Semantics::agave_default();
+    let semantics = Semantics::agave_default().with_addressing(addressing);
     let refs = precompile::decoded_refs();
 
     // Programs with a downloaded ELF (closed, retracted or skipped ones have none).
@@ -768,6 +800,7 @@ fn scan_program(
         indirect_calls: 0,
         roots_found: false,
         unknown_imports: String::new(),
+        addressing: Some(recorded(semantics.addressing)),
     };
 
     let bytes = match fs::read(elf_path(raw, p)) {

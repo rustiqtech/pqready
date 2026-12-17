@@ -1,13 +1,15 @@
-//! What memory reached from a register holds, run by run (`Run`): constants, a copy of other
-//! memory, or memory it was compared with (`Held`). Runs are cut by writes, joined where one goes on
+//! What memory reached from a register holds, run by run (`Run`): constants, a number within
+//! bounds, a copy of other memory, or memory it was compared with (`Held`). Runs are cut by writes, joined where one goes on
 //! from another, and closed into argument memory where the function returns.
 
 use crate::{
     domain::{
         const_set::ConstSet,
+        join::Merge,
         offset::Offset,
         symbolic::{Affine, Base, Ident, Sym, Term},
         value::{MAX_SET, Value, part_of},
+        wrapped::Wrapped,
         zone::{Zone, hull, proves},
     },
     effects::memory::{ArgMemory, ArgStart, Len},
@@ -31,6 +33,9 @@ pub(crate) enum Held {
     /// Each `width` bytes (1, 2, 4 or 8) one of these constants, as a load of that width reads
     /// them; the run of whole `width`-byte units.
     Constant { width: u8, values: ConstSet },
+    /// 8 bytes, one of these numbers, read unsigned (`Value::within`), as an address stored
+    /// there is where nothing more is known of it.
+    Within(Wrapped),
     /// What the bytes from this address held when loaded: on entry, where the function does not
     /// write them (`settle`).
     Copy(Affine),
@@ -46,16 +51,33 @@ impl Held {
                 let k = by.constant()?;
                 (k % i64::from(*width) == 0).then(|| self.clone())
             }
+            Held::Within(_) => (by.constant() == Some(0)).then(|| self.clone()),
             Held::Copy(from) => Some(Held::Copy(Affine::added(*from, by)?)),
             Held::Against(other) => Some(Held::Against(Affine::added(*other, by)?)),
         }
     }
 
-    /// What a run holding this on one path and `other` on another holds: the same; or constants of
-    /// one width, one of either's (up to `MAX_SET`).
-    pub(crate) fn joined(&self, other: &Held) -> Option<Held> {
+    /// The numbers a word holding this may be, read unsigned, where it is one word of numbers.
+    fn word_bounds(&self) -> Option<Wrapped> {
+        match self {
+            Held::Within(within) => Some(*within),
+            Held::Constant { width: 8, values } => Wrapped::holding(values.iter().copied()),
+            _ => None,
+        }
+    }
+
+    /// What a run holding this on one path and `other` on another holds: the same; constants of
+    /// one width, one of either's (up to `MAX_SET`); or of a word of numbers, the smallest arc
+    /// holding either's, which, merged as `Merge::Widen` has it, must be this one's, so that a
+    /// bound moving at a loop's head ends.
+    pub(crate) fn joined(&self, other: &Held, how: Merge) -> Option<Held> {
         match (self, other) {
             (a, b) if a == b => Some(a.clone()),
+            (Held::Within(_), _) | (_, Held::Within(_)) => {
+                let (mine, theirs) = (self.word_bounds()?, other.word_bounds()?);
+                let hull = mine.hull(theirs);
+                (how == Merge::Join || hull == mine).then_some(Held::Within(hull))
+            }
             (
                 Held::Constant { width, values },
                 Held::Constant {
@@ -76,7 +98,7 @@ impl Held {
     /// Its addresses, for symbols to be checked.
     pub(crate) fn address(&self) -> Option<Affine> {
         match self {
-            Held::Constant { .. } => None,
+            Held::Constant { .. } | Held::Within(_) => None,
             Held::Copy(a) | Held::Against(a) => Some(*a),
         }
     }
@@ -146,13 +168,14 @@ pub(crate) fn insert_run(runs: &mut Vec<Run>, mut run: Run, zone: &Zone) {
 }
 
 /// The part of `run` from `from` bytes into it, `len` bytes, where `zone` proves it within the run;
-/// of constants, the whole units.
+/// of constants, the whole units; of a word's numbers, the whole word.
 pub(crate) fn piece(zone: &Zone, run: &Run, from: Affine, len: Affine) -> Option<Run> {
     let len = match run.held {
         Held::Constant { width, .. } => {
             let w = i64::from(width);
             Affine::number(len.constant()? / w * w)
         }
+        Held::Within(_) => (len.constant() == Some(8)).then_some(len)?,
         _ => len,
     };
     let end = Affine::added(from, len)?;
@@ -243,7 +266,7 @@ pub(crate) fn forget_bytes(
 }
 
 /// What `runs` say `size` bytes at address `at` hold, within one run, as `zone` proves: constants,
-/// of the unit they are in (`part_of`), or bytes of a copy.
+/// of the unit they are in (`part_of`), a word's numbers, or bytes of a copy.
 pub(crate) fn held_at(runs: &Runs, zone: &Zone, at: Affine, size: u8) -> Option<Value> {
     runs.iter().find_map(|run| {
         let into = Affine::subtracted(at, run.start)?;
@@ -255,6 +278,13 @@ pub(crate) fn held_at(runs: &Runs, zone: &Zone, at: Affine, size: u8) -> Option<
                 piece(zone, run, unit, Affine::number(w))?;
                 Some(Value::one_of(part_of(values, *width, within, size)?))
             }
+            Held::Within(within) => {
+                let word = into.constant() == Some(0) && size == 8;
+                word.then(|| Value {
+                    within: *within,
+                    ..Value::default()
+                })
+            }
             Held::Copy(_) => match piece(zone, run, into, Affine::number(i64::from(size)))?.held {
                 Held::Copy(from) => Some(Value::of(Ident::Loaded(from, size))),
                 _ => None,
@@ -265,8 +295,8 @@ pub(crate) fn held_at(runs: &Runs, zone: &Zone, at: Affine, size: u8) -> Option<
 }
 
 /// What a run holds where `size` bytes holding `v` are stored: one of a set of constants, cut to
-/// them (`Value::truncated`), or, of a value loaded from as many bytes, what memory reached from a
-/// register held.
+/// them (`Value::truncated`); of a value loaded from as many bytes, what memory reached from a
+/// register held; or, a word, the numbers it may be, where bounded.
 pub(crate) fn held_by(v: &Value, size: u8) -> Option<Held> {
     match (&v.truncated(size).consts, v.ident) {
         (Some(set), _) => Some(Held::Constant {
@@ -276,6 +306,7 @@ pub(crate) fn held_by(v: &Value, size: u8) -> Option<Held> {
         (_, Some(Ident::Loaded(from, n))) if n == size && matches!(from.base, Base::Arg { .. }) => {
             Some(Held::Copy(from))
         }
+        _ if size == 8 && !v.within.is_all() => Some(Held::Within(v.within)),
         _ => None,
     }
 }
@@ -296,6 +327,7 @@ pub(crate) fn closed_runs(runs: &Runs, zone: &Zone) -> Vec<(ArgMemory, Held)> {
             }
             let unit = match run.held {
                 Held::Constant { width, .. } => Some(i64::from(width)),
+                Held::Within(_) => Some(8),
                 _ => None,
             };
             let whole = |n: i64| unit.map_or(n, |w| n / w * w);

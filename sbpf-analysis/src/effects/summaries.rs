@@ -12,7 +12,7 @@ use crate::{
     },
     interpret::call::RawCall,
     sbpf::{Call, Calls, Stops, registers::Reg},
-    semantics::Semantics,
+    semantics::{Semantics, addressing::Addressing},
 };
 #[cfg(test)]
 use crate::{flow::callgraph, observe::snapshots::FnSnapshots};
@@ -197,7 +197,13 @@ pub(super) fn own_and_passed<'a>(
         let passed = callee_effects(calls, site, semantics, callee);
         let returns = !stops.contains(&site);
         let seen = |e: &MayEffect| returns || !matches!(e, MayEffect::Writes(_));
-        effects.extend(passed.may().filter_map(|e| e.through_call(c)).filter(seen));
+        let addressing = semantics.addressing;
+        effects.extend(
+            passed
+                .may()
+                .filter_map(|e| e.through_call(c, addressing))
+                .filter(seen),
+        );
     }
     settle(&mut effects);
     effects
@@ -254,7 +260,7 @@ pub fn settle(effects: &mut Effects) {
         let changed: Vec<ArgMemory> = memory
             .iter()
             .filter(|(m, c)| match **c {
-                Contents::Constant { .. } => false,
+                Contents::Constant { .. } | Contents::Within(_) => false,
                 Contents::CopyOf(from) => writes_over(&effects.may, from.memory(m.len)),
             })
             .map(|(m, _)| *m)
@@ -387,18 +393,26 @@ pub fn body_effects(
     effects
 }
 
-/// What a store of `size` bytes at `addr` writes: memory the function reaches from its registers,
-/// none in its own frame or at a constant address, memory outside the stack through an address
-/// known to be there, and memory not told apart through any other address (`located`).
-pub fn written_by_store(addr: &Val, size: u8) -> Option<MayEffect> {
+/// What a store of `size` bytes `offset` bytes on from address `addr` writes: memory the function
+/// reaches from its registers, none in its own frame or at a constant address, memory outside the
+/// stack through an address known to be there as `addressing` takes it moved, and memory not told
+/// apart through any other address (`located`).
+pub fn written_by_store(
+    addr: &Val,
+    offset: i64,
+    size: u8,
+    addressing: Addressing,
+) -> Option<MayEffect> {
     if matches!(addr, Val::Stack(_) | Val::Consts(_)) {
         return None;
     }
     let len = Len::Fixed(i64::from(size));
+    let offset = Offset::at(offset);
     Some(MayEffect::Writes(located(
         addr,
         Pointers::NONE,
-        Offset::ZERO,
+        offset,
         len,
+        addressing,
     )))
 }

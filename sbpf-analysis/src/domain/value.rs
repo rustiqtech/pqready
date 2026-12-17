@@ -2,14 +2,17 @@
 //! may be, or those it is not and the numbers it may be, and the values equal where it is zero;
 //! with the arithmetic on values the interpreter follows.
 
-use crate::domain::{
-    closed::{Place, Val, consts},
-    const_set::ConstSet,
-    join::Merge,
-    offset::Offset,
-    symbolic::{Affine, Base, Ident, Sym, Term, Var},
-    wrapped::Wrapped,
-    zone::Zone,
+use crate::{
+    domain::{
+        closed::{Place, Val, consts},
+        const_set::ConstSet,
+        join::Merge,
+        offset::Offset,
+        symbolic::{Affine, Base, Ident, Sym, Term, Var},
+        wrapped::Wrapped,
+        zone::Zone,
+    },
+    semantics::addressing::Addressing,
 };
 use std::sync::Arc;
 
@@ -165,6 +168,16 @@ impl Value {
         }
     }
 
+    /// This value plus `k`, the numbers it may be moved as `addressing` takes an address moved
+    /// (`Addressing::moved`).
+    pub(crate) fn moved(&self, k: i64, addressing: Addressing) -> Value {
+        let mut moved = self.plus(k);
+        if moved.consts.is_none() {
+            moved.within = addressing.moved(self.bounds(), moved.within);
+        }
+        moved
+    }
+
     /// What the rules see of this value (`Val`), its offsets bounded by `zone`: its constants; an
     /// address in the frame, or in memory reached from a register on entry; or a value loaded from
     /// a place; failing those, the numbers it may be, where bounded.
@@ -264,8 +277,9 @@ pub(crate) fn place_in(a: Affine, zone: &Zone) -> Option<Place> {
 /// `a + b`: constants pairwise (unknown past `MAX_SET`); identities as affine forms add
 /// (`Affine::added`); an address and a number not affine, the address plus a number not known, as
 /// an index into its memory; a number and a pointer read from memory, an address behind it. The
-/// numbers one may be, plus the other's one constant.
-pub(crate) fn added(a: &Value, b: &Value) -> Value {
+/// numbers one may be, plus the other's one constant, moved as `addressing` takes an address moved
+/// (`Addressing::moved`): of two operands, the first it takes as an address, else the second.
+pub(crate) fn added(a: &Value, b: &Value, addressing: Addressing) -> Value {
     let consts = match (&a.consts, &b.consts) {
         (Some(x), Some(y)) if x.len() * y.len() <= MAX_SET => Some(
             x.iter()
@@ -291,11 +305,17 @@ pub(crate) fn added(a: &Value, b: &Value) -> Value {
         (None, None) => None,
     };
     let single = |v: &Value| v.consts.as_ref().filter(|c| c.len() == 1)?.first().copied();
-    let within = match (single(a), single(b), &consts) {
-        (_, _, Some(_)) => Wrapped::ALL,
-        (Some(k), None, None) => b.within.plus(k),
-        (None, Some(k), None) => a.within.plus(k),
+    let exact = match (single(a), single(b)) {
+        (Some(k), None) => b.within.plus(k),
+        (None, Some(k)) => a.within.plus(k),
         _ => Wrapped::ALL,
+    };
+    let within = match consts {
+        Some(_) => Wrapped::ALL,
+        None => match addressing.moved(a.bounds(), exact) {
+            from_a if from_a != exact => from_a,
+            _ => addressing.moved(b.bounds(), exact),
+        },
     };
     Value {
         ident: ident.map(Ident::Affine),

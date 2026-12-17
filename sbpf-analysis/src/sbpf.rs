@@ -9,16 +9,12 @@
 //! constant move, a jump, a call, a store or an exit is treated as overwriting its destination
 //! register with an unknown value. That can lose precision but never invents a constant.
 
+pub mod memory_map;
 pub mod registers;
 pub mod syscalls;
 
 use crate::{program::regions::ReadOnly, semantics::Semantics};
 use rustc_hash::FxHashMap;
-
-/// The addresses of the VM's stack: those whose high 32 bits are 2, as its memory map gives each
-/// region the addresses from a multiple of 2^32 (sbpf `ebpf.rs`: `MM_STACK_START`,
-/// `MM_REGION_SIZE`). No address outside them reaches a stack frame.
-pub const STACK_ADDRESSES: (u64, u64) = (0x2_0000_0000, 0x2_ffff_ffff);
 
 pub const OP_LDDW: u8 = 0x18;
 pub const OP_JA: u8 = 0x05;

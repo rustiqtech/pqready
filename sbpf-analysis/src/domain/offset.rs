@@ -1,5 +1,9 @@
 //! Offsets past a base address, as the analysis knows them: exactly, or between bounds.
 //!
+//! Offsets are integers, and moving one is taken not to overflow, as an address moved is taken to
+//! stay in the same memory (`Offset::ANY`); so an offset bounded on one side only stays so. Bounds
+//! on the numbers the VM computes with, wrapping included, are `wrapped::Wrapped`'s.
+//!
 //! The bounds are private to this module. Every way of building an offset keeps the lower bound
 //! not above the upper, and never uses a value standing for a missing bound as a bound. So each
 //! set of offsets has exactly one form, equality of offsets is equality of the sets, and a known

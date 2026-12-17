@@ -3,6 +3,11 @@
 //! either side of zero are bounded still. A wrapped interval (Navas, Schachte, Søndergaard and
 //! Stuckey, "Signedness-agnostic program analysis: precise integer bounds for low-level code",
 //! APLAS 2012).
+//!
+//! Unlike an offset past a base (`offset::Offset`), which is an integer taken never to overflow,
+//! as an address is taken to stay in the same memory, these bounds hold of the numbers the VM
+//! computes with, wrapping included; what an address may be assumed to stay in is
+//! `semantics::addressing`'s.
 
 use std::fmt;
 
@@ -57,6 +62,11 @@ impl Wrapped {
     /// The smallest arc holding every one of `numbers`, read unsigned; none for none.
     pub fn holding(numbers: impl IntoIterator<Item = i64>) -> Option<Wrapped> {
         numbers.into_iter().map(Wrapped::of).reduce(Wrapped::hull)
+    }
+
+    /// Where the arc starts and where it ends.
+    pub const fn bounds(self) -> (u64, u64) {
+        (self.lo, self.hi)
     }
 
     pub const fn is_all(self) -> bool {

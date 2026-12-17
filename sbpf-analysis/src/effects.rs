@@ -32,6 +32,7 @@ use crate::{
         summaries::covered,
     },
     interpret::call::RawCall,
+    semantics::addressing::Addressing,
 };
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
@@ -281,14 +282,15 @@ impl MayEffect {
 
     /// This effect, a callee's, in terms of the calling function's own registers given what call
     /// `c` is given; None where its memory is the caller's own, which its callers do not see (see
-    /// `ArgMemory::through_call`). A hash of the caller's own slices still writes its digest.
-    fn through_call(&self, c: &RawCall) -> Option<MayEffect> {
+    /// `ArgMemory::through_call`). A hash of the caller's own slices still writes its digest. Memory
+    /// written or hashed into is located as `addressing` takes addresses moved.
+    fn through_call(&self, c: &RawCall, addressing: Addressing) -> Option<MayEffect> {
         match *self {
             MayEffect::Compares(m) => m.through_call(c).map(MayEffect::Compares),
             MayEffect::Invokes(m) => m.through_call(c).map(MayEffect::Invokes),
             MayEffect::Hashes(d) => {
-                let output = d.output.located_through(c)?;
-                Some(match d.slices.located_through(c) {
+                let output = d.output.located_through(c, addressing)?;
+                Some(match d.slices.located_through(c, addressing) {
                     Some(slices) => MayEffect::Hashes(Digest {
                         slices,
                         output,
@@ -297,7 +299,7 @@ impl MayEffect {
                     None => MayEffect::Writes(output),
                 })
             }
-            MayEffect::Writes(m) => m.located_through(c).map(MayEffect::Writes),
+            MayEffect::Writes(m) => m.located_through(c, addressing).map(MayEffect::Writes),
         }
     }
 

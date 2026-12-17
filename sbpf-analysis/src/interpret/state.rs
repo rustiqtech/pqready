@@ -709,6 +709,7 @@ impl State {
             .into_iter()
             .filter_map(|(m, held)| match held {
                 Held::Constant { width, values } => Some((m, Contents::Constant { width, values })),
+                Held::Within(within) => Some((m, Contents::Within(within))),
                 Held::Copy(from) => Some((m, Contents::CopyOf(arg_start(from)?))),
                 Held::Against(_) => None,
             });

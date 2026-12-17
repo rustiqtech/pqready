@@ -1,8 +1,8 @@
 //! What memory a function is given holds when it returns, run by run (`PartialStore`): constants,
-//! or copies of memory it is given; met over its returns.
+//! a word's numbers, or copies of memory it is given; met over its returns.
 
 use crate::{
-    domain::{const_set::ConstSet, offset::Offset, value::MAX_SET},
+    domain::{const_set::ConstSet, offset::Offset, value::MAX_SET, wrapped::Wrapped},
     effects::memory::{ArgMemory, ArgStart, Len},
 };
 use imbl::OrdMap;
@@ -21,8 +21,22 @@ pub enum Contents {
     /// Each `width` bytes (1, 2, 4 or 8) hold one of these constants (at most `MAX_SET`), each the
     /// value a load of that width reads: the run is of whole `width`-byte units.
     Constant { width: u8, values: ConstSet },
+    /// 8 bytes, one of these numbers, read unsigned, as an address a callee stores there is where
+    /// nothing more is known of it (`runs::Held::Within`).
+    Within(Wrapped),
     /// What the same number of bytes from here held on entry.
     CopyOf(ArgStart),
+}
+
+impl Contents {
+    /// The numbers a word holding this may be, read unsigned, where it is one word of numbers.
+    fn word_bounds(&self) -> Option<Wrapped> {
+        match self {
+            Contents::Within(within) => Some(*within),
+            Contents::Constant { width: 8, values } => Wrapped::holding(values.iter().copied()),
+            _ => None,
+        }
+    }
 }
 
 /// `runs` as a partial store (`insert_run`).
@@ -82,8 +96,8 @@ pub(super) fn going_on(
 }
 
 /// The strongest partial store both `a` and `b` imply: on the bytes runs of both cover, constants at
-/// the same alignment, one of either's (up to `MAX_SET`), or copies of the same memory at the same
-/// distance from it. A run of a length taken from a register meets only the same run.
+/// the same alignment, one of either's (up to `MAX_SET`), a word's numbers, the smallest arc
+/// holding either's, or copies of the same memory at the same distance from it. A run of a length taken from a register meets only the same run.
 pub fn met(a: &PartialStore, b: &PartialStore) -> PartialStore {
     if a.ptr_eq(b) || a == b {
         return a.clone();
@@ -131,6 +145,18 @@ pub(super) fn overlap(
                 values: either,
             };
             (constants, lo + (end - lo) / w * w)
+        }
+        (Contents::Within(_), _) | (_, Contents::Within(_)) => {
+            // One word, where each run holds it whole.
+            let word = |start: i64, len: i64| start <= lo && lo + 8 <= start + len;
+            let aligned = |c: &Contents, start: i64| match c {
+                Contents::Constant { .. } => (lo - start) % 8 == 0,
+                _ => lo == start,
+            };
+            let whole = word(start_a, len_a) && word(start_b, len_b);
+            (whole && aligned(ca, start_a) && aligned(cb, start_b)).then_some(())?;
+            let either = ca.word_bounds()?.hull(cb.word_bounds()?);
+            (Contents::Within(either), lo + 8)
         }
         (Contents::CopyOf(fa), Contents::CopyOf(fb))
             if (fa.reg, fa.pointers) == (fb.reg, fb.pointers)

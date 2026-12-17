@@ -97,7 +97,7 @@ pub(super) fn joined_len(
 }
 
 /// Two paths' runs into a join, as one (`joined_len`): those starting at the same address and
-/// holding the same, or constants of one width, one of either's (`Held::joined`); or on one path
+/// holding the same, or what both hold joined (`Held::joined`); or on one path
 /// only where its length there would be zero. At a loop's head (`Merge::Widen`), a run the head
 /// already holds keeps its length or goes, so that the rounds end.
 pub(super) fn joined_runs(
@@ -130,7 +130,7 @@ pub(super) fn joined_runs(
         let other = same.or_else(|| {
             theirs.iter().enumerate().find_map(|(i, r)| {
                 let held = (r.start == run.start)
-                    .then(|| run.held.joined(&r.held))
+                    .then(|| run.held.joined(&r.held, how))
                     .flatten()?;
                 Some((i, held))
             })
