@@ -12,7 +12,7 @@ codegen-units = 1
 panic = "abort"
 
 [workspace]
-members = ["schema"]
+members = ["schema", "sbpf-analysis"]
 
 [workspace.package]
 repository = "https://github.com/rustiqtech/pqready"
@@ -34,6 +34,7 @@ imbl = "7.0"
 indicatif = { version = "0.17", features = ["rayon"] }
 memchr = "2"
 pqready-schema = { path = "schema" }
+sbpf-analysis = { path = "sbpf-analysis" }
 rayon = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 rustc-hash = "2.1"
@@ -42,3 +43,6 @@ serde = { workspace = true }
 serde_json = "1"
 sha2 = "0.10"
 zstd = "0.13"
+
+[dev-dependencies]
+sbpf-analysis = { path = "sbpf-analysis", features = ["testing"] }

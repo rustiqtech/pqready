@@ -6,12 +6,17 @@
 //! Hashes are found as effects (`effects::MayEffect::Hashes`): the hash syscalls', and those of
 //! functions passing their own arguments on to one.
 
-use crate::{
-    constprop::{AtCall, FnSnapshots, Place, Val},
-    effects::{self, Digest, Effects, HashFunction, Memory},
+use pqready_schema::Confidence;
+use sbpf_analysis::{
+    domain::closed::{Place, Val},
+    effects::{
+        self, Digest, Effects, HashFunction,
+        memory::{Memory, place_at},
+        summaries::at_call,
+    },
+    interpret::snapshot::{AtCall, FnSnapshots},
     sbpf::{Calls, Code},
 };
-use pqready_schema::Confidence;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// More slices than this are not one step's input.
@@ -50,7 +55,7 @@ pub fn chain_steps(
             else {
                 continue;
             };
-            let effects = effects::at_call(calls, summaries, site);
+            let effects = at_call(calls, summaries, site);
             let Some(function) = effects::hashed(effects)
                 .find(|&d| states.iter().any(|c| feeds_back_alone(fs, c, body, d)))
                 .map(|d| d.function)
@@ -79,9 +84,9 @@ fn feeds_back_alone(fs: &FnSnapshots, c: &AtCall, body: &BTreeSet<usize>, d: Dig
         return false;
     };
     let (Some(array), Some(n), Some(out)) = (
-        effects::place_at(&c.raw, slices),
+        place_at(&c.raw, slices),
         slices.len.at(&c.raw),
-        effects::place_at(&c.raw, output),
+        place_at(&c.raw, output),
     ) else {
         return false;
     };
@@ -172,13 +177,22 @@ pub fn confidence(steps: &[ChainStep]) -> Option<Confidence> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::constprop::{ConstSet, Val::Entry};
-    use crate::constprop::{PerState, RawCall, Store};
-    use crate::offset::Offset;
-    use crate::pointers::Pointers;
-    use crate::registers::*;
-    use crate::sbpf::Call;
     use Val::{Loaded, Stack, Unknown};
+    use sbpf_analysis::sbpf::registers::*;
+    use sbpf_analysis::{
+        domain::{
+            closed::{
+                Place,
+                Val::{self, Entry},
+            },
+            offset::Offset,
+            pointers::Pointers,
+            value::ConstSet,
+        },
+        effects::{Effects, HashFunction, syscalls::syscall_effects},
+        interpret::snapshot::{AtCall, FnSnapshots, PerState, RawCall, Store},
+        sbpf::{Call, Calls, Code},
+    };
     use std::collections::BTreeSet;
 
     fn consts(c: i64) -> Val {
@@ -327,7 +341,7 @@ mod tests {
     #[test]
     fn a_function_hashing_its_arguments_counts_as_the_hash() {
         // 20 hashes as sol_sha256 does, with its own r1..r3; 30 does nothing.
-        let summaries = [(20, effects::syscall_effects("sol_sha256").clone())].into();
+        let summaries = [(20, syscall_effects("sol_sha256").clone())].into();
         let found = steps(
             Call::Internal(20),
             args(1),

@@ -1,0 +1,20 @@
+[package]
+name = "sbpf-analysis"
+version = "0.1.0"
+edition = "2024"
+description = "Abstract interpretation of Solana SBPF programs"
+license = "Apache-2.0"
+repository.workspace = true
+
+[features]
+# Program builders for tests of the rules built on this crate.
+testing = []
+
+[dependencies]
+anyhow = "1"
+goblin = { version = "0.9", default-features = false, features = ["elf32", "elf64", "endian_fd", "std"] }
+imbl = "7.0"
+rayon = "1"
+rustc-hash = "2.1"
+smallvec = "1"
+bs58 = "0.5"

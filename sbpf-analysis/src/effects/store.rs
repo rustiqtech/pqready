@@ -1,0 +1,156 @@
+//! What memory a function is given holds when it returns, run by run (`PartialStore`): constants,
+//! or copies of memory it is given; met over its returns.
+
+use crate::{
+    domain::{
+        offset::Offset,
+        value::{ConstSet, MAX_SET},
+    },
+    effects::memory::{ArgMemory, ArgStart, Len},
+};
+use imbl::OrdMap;
+
+/// A partial store: what memory a function is given holds, as far as is known, in terms of its
+/// registers on entry: where, and what. Each run of bytes is at an exact offset, and holds one
+/// thing: the runs through one register and pointers are apart, and those going on from one
+/// another are one (`insert_run`). (A store here is memory's contents, as in a program's state;
+/// a store instruction changes it.) Persistent, as a function's state keeps one before every
+/// instruction (see `interpret`).
+pub type PartialStore = OrdMap<ArgMemory, Contents>;
+
+/// What a run of a partial store holds.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Contents {
+    /// Each `width` bytes (1, 2, 4 or 8) hold one of these constants (at most `MAX_SET`), each the
+    /// value a load of that width reads: the run is of whole `width`-byte units.
+    Constant { width: u8, values: ConstSet },
+    /// What the same number of bytes from here held on entry.
+    CopyOf(ArgStart),
+}
+
+/// `runs` as a partial store (`insert_run`).
+pub fn merged_runs(runs: impl IntoIterator<Item = (ArgMemory, Contents)>) -> PartialStore {
+    let mut store = PartialStore::new();
+    for (m, c) in runs {
+        insert_run(&mut store, m, c);
+    }
+    store
+}
+
+/// Run `m` holding `c` added to `store`, where it overlaps no run: joined with the run before it
+/// and the run after it through the same register and pointers, where it goes on from one, or the
+/// other from it, holding the same constants, or copying on from the same memory. Runs of a length
+/// taken from a register stay apart.
+pub fn insert_run(store: &mut PartialStore, mut m: ArgMemory, mut c: Contents) {
+    if let Some((&before, held)) = store.get_prev(&m)
+        && let Some(joined) = going_on((before, held), (m, &c))
+    {
+        c = held.clone();
+        store.remove(&before);
+        m = joined;
+    }
+    if let Some((&after, held)) = store.get_next(&m)
+        && let Some(joined) = going_on((m, &c), (after, held))
+    {
+        store.remove(&after);
+        m = joined;
+    }
+    store.insert(m, c);
+}
+
+/// The run `last` and the run `next` as one, where `next` goes on from it.
+pub(super) fn going_on(
+    (last, last_contents): (ArgMemory, &Contents),
+    (next, contents): (ArgMemory, &Contents),
+) -> Option<ArgMemory> {
+    let (Len::Fixed(last_len), Len::Fixed(len)) = (last.len, next.len) else {
+        return None;
+    };
+    let end = last.offset.exact()?.checked_add(last_len)?;
+    if (last.reg, last.pointers) != (next.reg, next.pointers) || next.offset.exact()? != end {
+        return None;
+    }
+    let goes_on = match (last_contents, contents) {
+        (Contents::Constant { .. }, Contents::Constant { .. }) => last_contents == contents,
+        (Contents::CopyOf(a), Contents::CopyOf(b)) => {
+            (a.reg, a.pointers) == (b.reg, b.pointers)
+                && a.offset.checked_add(last_len) == Some(b.offset)
+        }
+        _ => false,
+    };
+    goes_on.then(|| ArgMemory {
+        len: Len::Fixed(last_len + len),
+        ..last
+    })
+}
+
+/// The strongest partial store both `a` and `b` imply: on the bytes runs of both cover, constants at
+/// the same alignment, one of either's (up to `MAX_SET`), or copies of the same memory at the same
+/// distance from it. A run of a length taken from a register meets only the same run.
+pub fn met(a: &PartialStore, b: &PartialStore) -> PartialStore {
+    if a.ptr_eq(b) || a == b {
+        return a.clone();
+    }
+    let both = a.iter().flat_map(|(ma, ca)| {
+        b.iter()
+            .filter_map(move |(mb, cb)| overlap((*ma, ca), (*mb, cb)))
+    });
+    merged_runs(both.collect::<Vec<_>>())
+}
+
+/// What runs `a` and `b` both imply: see `met`.
+pub(super) fn overlap(
+    a: (ArgMemory, &Contents),
+    b: (ArgMemory, &Contents),
+) -> Option<(ArgMemory, Contents)> {
+    if a == b {
+        return Some((a.0, a.1.clone()));
+    }
+    let ((ma, ca), (mb, cb)) = (a, b);
+    let (Len::Fixed(len_a), Len::Fixed(len_b)) = (ma.len, mb.len) else {
+        return None;
+    };
+    let (start_a, start_b) = (ma.offset.exact()?, mb.offset.exact()?);
+    if (ma.reg, ma.pointers) != (mb.reg, mb.pointers) {
+        return None;
+    }
+    let lo = start_a.max(start_b);
+    let end = start_a.checked_add(len_a)?.min(start_b.checked_add(len_b)?);
+    let (contents, end) = match (ca, cb) {
+        (
+            Contents::Constant { width, values: x },
+            Contents::Constant {
+                width: other,
+                values: y,
+            },
+        ) if width == other && (start_a - start_b) % i64::from(*width) == 0 => {
+            let either: ConstSet = x | y;
+            if either.len() > MAX_SET {
+                return None;
+            }
+            let w = i64::from(*width);
+            let constants = Contents::Constant {
+                width: *width,
+                values: either,
+            };
+            (constants, lo + (end - lo) / w * w)
+        }
+        (Contents::CopyOf(fa), Contents::CopyOf(fb))
+            if (fa.reg, fa.pointers) == (fb.reg, fb.pointers)
+                && fa.offset.checked_sub(start_a) == fb.offset.checked_sub(start_b) =>
+        {
+            let from = ArgStart {
+                offset: fa.offset.checked_add(lo - start_a)?,
+                ..*fa
+            };
+            (Contents::CopyOf(from), end)
+        }
+        _ => return None,
+    };
+    let memory = ArgMemory {
+        offset: Offset::at(lo),
+        len: Len::Fixed(end - lo),
+        ..ma
+    };
+    (lo < end).then_some((memory, contents))
+}

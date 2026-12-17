@@ -5,7 +5,7 @@
 //! whether an account is a built-in (the SDK's reserved-account-keys list).
 //! An ID found inside such a list is a list entry, not a dependency on it.
 
-use crate::regions::{self, DataRegion};
+use crate::program::regions::{self, DataRegion};
 use std::{collections::HashMap, sync::LazyLock};
 
 /// (base58 address, label). Built-in programs and sysvars first; then programs

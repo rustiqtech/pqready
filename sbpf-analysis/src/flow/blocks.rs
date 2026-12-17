@@ -2,8 +2,10 @@
 //! after the last, in reverse postorder, so that a block comes after all its predecessors except
 //! along backward edges.
 
-use crate::loops;
-use crate::sbpf::{self, Code, Stops};
+use crate::{
+    flow::loops,
+    sbpf::{self, Code, Stops},
+};
 use rustc_hash::FxHashMap;
 use std::collections::BTreeSet;
 
@@ -104,6 +106,7 @@ pub fn blocks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sbpf::{Code, Stops};
 
     /// Instructions from 8-byte encodings: opcode, registers, offset.
     fn code(instrs: &[(u8, i16)]) -> Code {

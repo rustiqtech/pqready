@@ -1,5 +1,6 @@
 //! SBPF instruction decoding, call classification and intra-procedural control flow for one
-//! executable range of an ELF.
+//! executable range of an ELF; the register file (`registers`), and the syscalls calls name
+//! (`syscalls`).
 //!
 //! Instructions are addressed by slot (8 bytes); `lddw` occupies two slots.  Jump targets are `slot
 //! + 1 + off`, relative call targets `slot + 1 + imm`.
@@ -8,7 +9,9 @@
 //! constant move, a jump, a call, a store or an exit is treated as overwriting its destination
 //! register with an unknown value. That can lose precision but never invents a constant.
 
-use crate::syscalls::Syscall;
+pub mod registers;
+pub mod syscalls;
+
 use rustc_hash::FxHashMap;
 
 pub const OP_LDDW: u8 = 0x18;
@@ -163,7 +166,7 @@ pub enum Call {
 pub fn classify_calls(
     code: &Code,
     reloc_calls: &RelocCalls,
-    table: &FxHashMap<u32, &'static Syscall>,
+    table: &FxHashMap<u32, &'static str>,
 ) -> Calls {
     let mut calls = Calls::default();
     for (idx, i) in code.instrs.iter().enumerate() {
@@ -183,7 +186,7 @@ pub fn classify_calls(
                 } else if let Some(sc) = (i.src == 0).then(|| table.get(&(i.imm as u32))).flatten()
                 {
                     Call::Syscall {
-                        name: sc.name.to_string(),
+                        name: sc.to_string(),
                         via_reloc: false,
                     }
                 } else if i.imm == -1 {
@@ -254,4 +257,45 @@ pub fn models_alu(e_flags: u32) -> bool {
 /// `program.rs`, `enable_jmp32`.
 pub fn has_jmp32(e_flags: u32) -> bool {
     matches!(e_flags, 3 | 4)
+}
+
+/// `sub64` with a register.
+pub const OP_SUB64_REG: u8 = 0x1f;
+
+/// `mul64` by an immediate.
+pub const OP_MUL64_IMM: u8 = 0x27;
+
+/// `lsh64` by an immediate.
+pub const OP_LSH64_IMM: u8 = 0x67;
+
+pub const OP_XOR64_IMM: u8 = 0xa7;
+
+pub const OP_XOR64_REG: u8 = 0xaf;
+
+/// `or64` with a register.
+pub const OP_OR64_REG: u8 = 0x4f;
+
+/// Size in bytes of a plain load from memory (LDX, BPF_MEM mode), or None.  0x61 w, 0x69 h, 0x71 b,
+/// 0x79 dw.
+pub fn load_size(opc: u8) -> Option<u8> {
+    match opc {
+        0x61 => Some(4),
+        0x69 => Some(2),
+        0x71 => Some(1),
+        0x79 => Some(8),
+        _ => None,
+    }
+}
+
+/// Size in bytes of a plain store (BPF_MEM mode), or None for any other opcode.  ST (immediate
+/// value): 0x62 w, 0x6a h, 0x72 b, 0x7a dw; STX (register value): 0x63, 0x6b, 0x73, 0x7b. Atomic
+/// and other modes are not stores here.
+pub fn store_size(opc: u8) -> Option<u8> {
+    match opc {
+        0x62 | 0x63 => Some(4),
+        0x6a | 0x6b => Some(2),
+        0x72 | 0x73 => Some(1),
+        0x7a | 0x7b => Some(8),
+        _ => None,
+    }
 }

@@ -2,19 +2,25 @@
 //! ID comes from.
 //!
 //! An invoke syscall reads the ID from memory its instruction argument points to (see
-//! `effects::syscall_effects`). A function that passes such memory on from its own arguments has
+//! `syscall_effects`). A function that passes such memory on from its own arguments has
 //! the invocation among its effects, so the ID is read where the memory stops being an argument:
 //! at the call in the function that holds it. Where it is still an argument of a function no call
 //! reaches, the ID comes from outside the code: from the program's input, where that function is
 //! the entrypoint and the memory is reached through r1, or from an indirect or external caller.
 
 use crate::{
-    constprop::{AtCall, FnSnapshots, Place, Val},
-    effects::{self, ArgMemory, Effects, Memory, Start},
-    offset::Offset,
-    regions::DataRegion,
-    registers::R1,
-    sbpf::{Call, Calls, Code},
+    domain::{
+        closed::{Place, Val},
+        offset::Offset,
+    },
+    effects::{
+        self, Effects,
+        memory::{ArgMemory, Memory, Start, keys_at, start_at},
+        summaries::at_call,
+    },
+    interpret::snapshot::{AtCall, FnSnapshots},
+    program::regions::DataRegion,
+    sbpf::{Call, Calls, Code, registers::R1},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -72,7 +78,7 @@ pub fn invokes(
     for (&entry, fs) in snapshots {
         for (&site, states) in &fs.calls {
             let invoked: Vec<ArgMemory> =
-                effects::invoked(effects::at_call(calls, summaries, site)).collect();
+                effects::invoked(at_call(calls, summaries, site)).collect();
             // Each set of paths on which the memory is not passed up to the calling function's
             // callers: it is the caller's own, or the caller cannot tell it apart, which a callee
             // reports as not told apart from there on.
@@ -81,7 +87,7 @@ pub fn invokes(
                 let passed_up =
                     |m: &ArgMemory| matches!(m.through_call(&c.raw), Some(Memory::Arg(_)));
                 for &m in invoked.iter().filter(|m| !passed_up(m)) {
-                    let keys = effects::keys_at(c, m, regions);
+                    let keys = keys_at(c, m, regions);
                     let target = if keys.is_empty() {
                         unknown(c, m)
                     } else {
@@ -119,7 +125,7 @@ fn unknown(c: &AtCall, m: ArgMemory) -> Target {
         let pointer = c.slot(Place::Frame(Offset::at(k + first)));
         via.push(pointer.unwrap_or_default());
     }
-    let slots = match effects::start_at(c, m) {
+    let slots = match start_at(c, m) {
         Some(Start::Frame(k)) => Some(
             [0, 8, 16, 24].map(|d| c.slot(Place::Frame(Offset::at(k + d))).unwrap_or_default()),
         ),
@@ -131,13 +137,28 @@ fn unknown(c: &AtCall, m: ArgMemory) -> Target {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::constprop;
-    use crate::constprop::{ConstSet, RawCall};
-    use crate::effects::Len;
-    use crate::pointers::Pointers;
-    use crate::registers::*;
-    use crate::sbpf::{self, RelocCalls, classify_calls};
-    use crate::syscalls::{hash_table, syscall_hash};
+    use crate::sbpf::registers::*;
+    use crate::{
+        domain::{
+            closed::{Place, Val},
+            offset::Offset,
+            pointers::Pointers,
+            value::ConstSet,
+        },
+        effects::{
+            memory::{ArgMemory, Len},
+            summaries::summaries,
+        },
+        interpret::{
+            range::analyze_range,
+            snapshot::{AtCall, FnSnapshots, RawCall},
+        },
+        program::regions::DataRegion,
+        sbpf::{
+            self, Call, Calls, Code, RelocCalls, classify_calls,
+            syscalls::{hash_table, syscall_hash},
+        },
+    };
 
     const TOKEN: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 
@@ -203,7 +224,7 @@ mod tests {
             bytes: &data,
             address: 0x2000,
         }];
-        let summaries = effects::summaries(&s, &c);
+        let summaries = summaries(&s, &c);
         let roots = roots.iter().copied().collect();
         invokes(&code(), &s, &c, &summaries, &roots, entrypoint, &regions)
     }
@@ -455,7 +476,7 @@ mod tests {
         code.model_alu = true;
         let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
         let roots = [0].into();
-        let r = constprop::analyze_range(&code, &calls, &roots);
+        let r = analyze_range(&code, &calls, &roots);
         let found = invokes(
             &code,
             &r.snapshots,
@@ -507,7 +528,7 @@ mod tests {
         code.model_alu = true;
         let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
         let roots = [0].into();
-        let r = constprop::analyze_range(&code, &calls, &roots);
+        let r = analyze_range(&code, &calls, &roots);
         let found = invokes(
             &code,
             &r.snapshots,

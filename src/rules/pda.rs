@@ -3,11 +3,14 @@
 //! digest, to make sure it is not an Ed25519 point. That check relies on no elliptic-curve
 //! security: a PDA has no private key to recover.
 
-use crate::{
-    constprop::{AtCall, FnSnapshots, Place},
-    regions::{self, DataRegion},
-    registers::{R1, R2, R3},
-    sbpf::{Call, Calls},
+use sbpf_analysis::{
+    domain::closed::Place,
+    interpret::snapshot::{AtCall, FnSnapshots},
+    program::regions::{self, DataRegion},
+    sbpf::{
+        Call, Calls,
+        registers::{R1, R2, R3},
+    },
 };
 use std::collections::{BTreeMap, BTreeSet};
 

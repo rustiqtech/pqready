@@ -56,12 +56,14 @@ Rows are matched by `program_id` first, then by `upgrade_authority`. One row key
 
 ## How detection works
 
+The analysis is a library crate, `sbpf-analysis`: the ELF front end, SBPF decoding, control flow, the abstract interpreter and functions' effects. pqready's rules over it are in `src/rules`, and what it reports of one ELF in `src/report.rs`.
+
 - **Parsing**: ELFs are parsed with goblin. When the dynamic tables lie outside the loaded segments, they are read from the section headers instead; `parse_note` in `scan_summary.csv` says so. Code is taken from executable sections when section headers exist, otherwise from executable segments.
-- **Call sites**: code is decoded into instructions and a control-flow graph per function (`sbpf.rs`). Syscall calls are identified by relocation (legacy: `R_BPF_64_32` against an undefined symbol) or by static-syscall hash (`call` with src = 0, imm = murmur3_32(name)). Unknown hash-like immediates are reported, not dropped.
-- **Constants** (`constprop.rs`): constant propagation within functions and across direct calls, so values passed through non-inlined wrappers are traced to their callers. `lddw` values are taken after relocation; additions and subtractions of constants are modelled for every SBPF version except V2, whose encodings differ. A value that is not constant on every path is unknown, never guessed.
+- **Call sites**: code is decoded into instructions and a control-flow graph per function (`sbpf-analysis/src/sbpf.rs`, `sbpf-analysis/src/flow`). Syscall calls are identified by relocation (legacy: `R_BPF_64_32` against an undefined symbol) or by static-syscall hash (`call` with src = 0, imm = murmur3_32(name)). Unknown hash-like immediates are reported, not dropped.
+- **Constants** (`sbpf-analysis/src/interpret`): abstract interpretation within functions and across direct calls, so values passed through non-inlined wrappers are traced to their callers. `lddw` values are taken after relocation; additions and subtractions of constants are modelled for every SBPF version except V2, whose encodings differ. A value that is not constant on every path is unknown, never guessed.
 - **Selectors**: for `sol_curve_*` (curve ID) and `sol_alt_bn128_*` (operation), the set of constants r1 can hold at the call. A site where any path gives a non-constant value counts as `unknown_selector_sites`.
 - **Reachability**: roots are the entry point, exported functions and functions whose address is taken (relocations, `lddw` constants). Syscall sites not reachable from a root through direct calls count as `unreachable_sites` (possible dead code). `indirect_calls` (`callx`) marks programs where missed address-taken functions could make selector sets incomplete.
-- **Precompile IDs** (`precompile.rs`): for the Ed25519, secp256k1 and secp256r1 precompiles, the ZK ElGamal proof program and the Instructions sysvar, the scanner finds each ID's 32 bytes in loadable data and its four 8-byte pieces as inline constants, then classifies what reachable code does with them. In order:
+- **Precompile IDs** (`src/rules/precompile.rs`): for the Ed25519, secp256k1 and secp256r1 precompiles, the ZK ElGamal proof program and the Instructions sysvar, the scanner finds each ID's 32 bytes in loadable data and its four 8-byte pieces as inline constants, then classifies what reachable code does with them. In order:
   - `key_list`: the ID sits in a run of at least 20 built-in program and sysvar IDs, and no code refers to its own entry or builds it inline;
   - `id_compared`: a 32-byte compare of the ID, through `sol_memcmp_` or a function that forwards its arguments to it, or all four inline pieces compared within one function;
   - `id_passed`: the ID and the length 32 passed to another function;
@@ -69,11 +71,11 @@ Rows are matched by `program_id` first, then by `upgrade_authority`. One row key
   - `bytes_unreferenced`: the bytes are present and nothing uses them.
 
   A signature precompile counts as `quantum_vulnerable` only when it is compared and the program also compares the Instructions sysvar, which is the pattern of instruction introspection. ZK ElGamal counts when compared. `id_passed` and `referenced` are `review`; the rest are `marker`.
-- **Post-quantum implementations** (`pqtables.rs`): the NTT tables of ML-DSA, ML-KEM and FN-DSA (Falcon), searched for in loadable data in every stored form (order, domain, entry width), give `pq_implementation` rows. Keccak round constants are a `marker`. Moduli found only as instruction immediates are `weak` leads, reported and never counted.
+- **Post-quantum implementations** (`src/rules/pqtables.rs`): the NTT tables of ML-DSA, ML-KEM and FN-DSA (Falcon), searched for in loadable data in every stored form (order, domain, entry width), give `pq_implementation` rows. Keccak round constants are a `marker`. Moduli found only as instruction immediates are `weak` leads, reported and never counted.
 
 ## Verify before trusting counts
 
-- Cross-reference the syscall name list in `src/syscalls.rs` against Agave's registry for the scanned release. Missing names surface as `unknown_imports` or unresolved hashes, not as silent misses.
+- Cross-reference the syscall name list in `sbpf-analysis/src/sbpf/syscalls.rs` against Agave's registry for the scanned release. Missing names surface as `unknown_imports` or unresolved hashes, not as silent misses.
 - Double-check account layouts in `src/fetch.rs` (upgradeable ProgramData header = 45 bytes; loader-v4 header = 48 bytes, status codes).
 - Re-check the selector constants against the releases in use: curve IDs (`solana-define-syscall`) and BN254 operations (`solana-bn254`).
 - Verify the static-syscall encoding for the SBPF versions in use (`e_flags` is recorded).

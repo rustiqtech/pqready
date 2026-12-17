@@ -1,16 +1,22 @@
 //! Locator of programs that verify signatures through precompiles
 
-use crate::{
-    constprop::{AtCall, ConstSet, FnSnapshots, Place},
-    effects::{self, ArgMemory, Effects, Len, Memory},
-    keys,
-    offset::Offset,
-    regions::DataRegion,
-    registers::{R1, R2, R3, Reg, Regs},
-    sbpf::{Call, Calls},
-};
 use memchr::memmem;
 use pqready_schema::Confidence;
+use sbpf_analysis::{
+    domain::{closed::Place, offset::Offset, value::ConstSet},
+    effects::{
+        self, Effects,
+        memory::{ArgMemory, Len, Memory, keys_at},
+        summaries::at_call,
+    },
+    interpret::snapshot::{AtCall, FnSnapshots},
+    program::regions::DataRegion,
+    sbpf::{
+        Call, Calls,
+        registers::{R1, R2, R3, Reg, Regs},
+    },
+    solana::keys,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -227,8 +233,8 @@ impl IdFacts {
     }
 }
 
-/// Facts for `id` in one code region. Called in scan_elf's region loop, after `analyze_range`;
-/// `summaries` are its effects (`RangeResult::effects`).
+/// Facts for `id` in one code region. Called in `report::scan_elf`'s range loop, after
+/// `analyze_range`; `summaries` are its effects (`RangeResult::effects`).
 pub fn region_facts(
     id: &LocatedId,
     snapshots: &BTreeMap<usize, FnSnapshots>,
@@ -252,7 +258,7 @@ pub fn region_facts(
     let length_32 = ConstSet::from([32]);
     // The argument memory a call compares: `sol_memcmp_`'s, or a comparing function's.
     let compared_at = |site: &usize| -> Vec<ArgMemory> {
-        effects::compared(effects::at_call(calls, summaries, *site)).collect()
+        effects::compared(at_call(calls, summaries, *site)).collect()
     };
 
     // The 32-byte entry at frame offset `k` given what a call is given: Some(Some(words)) when
@@ -309,7 +315,7 @@ pub fn region_facts(
         Len::Unbounded => false,
     };
     let is_compared = |at: &AtCall, c: ArgMemory| {
-        compares_32(c, &at.regs) && effects::keys_at(at, c, regions).contains(&id_bytes)
+        compares_32(c, &at.regs) && keys_at(at, c, regions).contains(&id_bytes)
     };
 
     // Each kind of evidence holds where some path shows it: facts about a call hold where some
@@ -528,11 +534,21 @@ pub fn confidence(v: &IdVerdict, sysvar_compared: bool) -> Option<Confidence> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::constprop::{RawCall, Val};
-    use crate::effects::{MayEffect, Memory};
-    use crate::offset::Offset;
-    use crate::pointers::Pointers;
-    use crate::registers::*;
+    use sbpf_analysis::sbpf::registers::*;
+    use sbpf_analysis::{
+        domain::{closed::Val, offset::Offset, pointers::Pointers, value::ConstSet},
+        effects::{
+            Effects, MayEffect,
+            memory::{ArgMemory, Len, Memory, keys_at},
+        },
+        interpret::{
+            range::analyze_range,
+            snapshot::{AtCall, FnSnapshots, RawCall},
+        },
+        program::regions::DataRegion,
+        sbpf::{self, Call, Calls, Code, RelocCalls, classify_calls, syscalls::hash_table},
+        testing::{LDXDW, STXDW, call_to, exit, instr, lddw, memcmp_in_a_loop, mov},
+    };
 
     const ED25519: usize = 0;
     const SYSVAR: usize = 4;
@@ -797,7 +813,7 @@ mod tests {
             offset: Offset::at(offset),
             len: Len::Fixed(32),
         };
-        let keys = |m| effects::keys_at(call, m, &regions);
+        let keys = |m| keys_at(call, m, &regions);
         assert_eq!(keys(at(R1, 0)), [key].into());
         assert_eq!(keys(at(R2, 0)), [key].into());
         // 8 bytes on, neither is the key; in data, 8 bytes before it is not.
@@ -1112,5 +1128,68 @@ mod tests {
             all.len(),
             "duplicate chunk: {out:?}"
         );
+    }
+
+    #[test]
+    fn an_id_returned_through_a_pointer_and_compared_in_a_loop_is_compared() {
+        // `id()` (at 11) writes the secp256k1 program ID through r1; the caller compares a key not
+        // known here with it as byte slices (`ne` at 24, memcmp at 39).
+        let chunks = [
+            0xf0cc50f020fcc604_u64 as i64,
+            0xf58c9f1c21d78455_u64 as i64,
+            0x1e6a16bb8547c19e,
+            0x2012e83028,
+        ];
+        let mut prog = vec![
+            instr(sbpf::OP_MOV64_REG, 6, 10, 0, 0),  // 0: r6 = r10
+            instr(sbpf::OP_ADD64_IMM, 6, 0, 0, -32), // 1
+            instr(sbpf::OP_MOV64_REG, 1, 6, 0, 0),   // 2: r1 = r6
+            call_to(3, 11),                          // 3: id()
+            instr(LDXDW, 1, 7, 0, 0),                // 4: r1 = *r7, the key
+            mov(2, 32),                              // 5
+            instr(sbpf::OP_MOV64_REG, 3, 6, 0, 0),   // 6: r3 = the ID
+            mov(4, 32),                              // 7
+            call_to(8, 24),                          // 8: ne
+            exit(),                                  // 9
+            exit(),                                  // 10
+        ];
+        for (n, c) in chunks.iter().enumerate() {
+            prog.extend(lddw(2, *c)); // 11 + 3n
+            prog.push(instr(STXDW, 1, 2, 8 * n as i16, 0));
+        }
+        prog.push(exit()); // 23
+        prog.extend([
+            instr(sbpf::OP_MOV64_REG, 5, 2, 0, 0), // 24: r5 = r2
+            mov(0, 1),
+            instr(0x5d, 5, 4, 9, 0), // if r5 != r4 goto 36
+            mov(0, 0),
+            instr(0x1d, 1, 3, 7, 0), // if r1 == r3 goto 36
+            instr(sbpf::OP_MOV64_REG, 2, 3, 0, 0),
+            instr(sbpf::OP_MOV64_REG, 3, 5, 0, 0),
+            call_to(31, 39), // memcmp
+            instr(sbpf::OP_MOV64_REG, 1, 0, 0, 0),
+            mov(0, 1),
+            instr(0x55, 1, 0, 1, 0),
+            mov(0, 0),
+            instr(0x57, 0, 0, 0, 1), // 36: r0 &= 1
+            exit(),
+            exit(),
+        ]);
+        prog.extend(memcmp_in_a_loop()); // 39
+        let text: Vec<u8> = prog.concat();
+        let mut code = Code::decode(&text, 0, 0);
+        code.model_alu = true;
+        let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
+        let r = analyze_range(&code, &calls, &[0].into());
+        let id = LocatedId {
+            r: &REFS[1],
+            addresses: BTreeSet::new(),
+            chunks,
+            in_file: false,
+        };
+        assert_eq!(id.r.name, RefName::Secp256k1Precompile);
+        let facts = region_facts(&id, &r.snapshots, &calls, &r.effects, &[]);
+        assert_eq!(facts.compared_sites, 1);
+        assert_eq!(rule_for(&facts, 0), Rule::IdCompared);
     }
 }

@@ -133,14 +133,13 @@ impl<T: Default + PartialEq + fmt::Debug> fmt::Debug for Regs<T> {
 }
 
 /// Registers holding the default value but for those named: `regs![R1 => v1, R3 => v3]`.
-#[allow(unused_macros)] // So far used only by tests.
+#[macro_export]
 macro_rules! regs {
     ($($r:ident => $v:expr),* $(,)?) => {
-        $crate::registers::Regs::default()$(.with($crate::registers::$r, $v))*
+        $crate::sbpf::registers::Regs::default()$(.with($crate::sbpf::registers::$r, $v))*
     };
 }
-#[allow(unused_imports)]
-pub(crate) use regs;
+pub use crate::regs;
 
 #[cfg(test)]
 mod tests {

@@ -8,31 +8,16 @@
 //!       --rpc https://api.mainnet.solana.com --labels labels.csv --sort-by authority_flagged_programs
 
 mod address;
-mod blocks;
-mod callgraph;
-mod constprop;
-mod cpi;
-mod effects;
-mod elf;
 mod fetch;
-mod hashchain;
 mod identity;
-mod join;
-mod keys;
-mod loops;
-mod offset;
-mod pda;
-mod pointers;
-mod pqtables;
-mod precompile;
 mod profile;
-mod regions;
-mod registers;
-mod sbpf;
-mod symbolic;
-mod syscalls;
-mod zone;
+mod report;
+mod rules;
 
+use crate::{
+    report::{ElfReport, scan_elf},
+    rules::{hashchain, precompile, syscalls},
+};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use indicatif::{ParallelProgressIterator, ProgressBar, ProgressStyle};
@@ -42,13 +27,19 @@ use pqready_schema::{
 use precompile::RefName;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
+use sbpf_analysis::{
+    domain::closed::Val,
+    program::elf,
+    sbpf::syscalls::{hash_table, is_known},
+    solana::{cpi, keys},
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 use std::{
     fs,
     path::{Path, PathBuf},
 };
-use syscalls::{Indication, Syscall};
+use syscalls::Indication;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -258,9 +249,9 @@ fn print_invokes(invokes: &[cpi::Invoke]) {
 
 fn scan_one(path: &Path) -> Result<()> {
     let bytes = fs::read(path).with_context(|| path.display().to_string())?;
-    let table = syscalls::hash_table();
+    let table = hash_table();
     let refs = precompile::decoded_refs();
-    let r = elf::scan_elf(&bytes, &table, &refs)?;
+    let r = scan_elf(&bytes, &table, &refs)?;
     // The row builders take a program; outside a scan, the file stem stands in for its ID.
     let program_id = path
         .file_stem()
@@ -371,7 +362,7 @@ fn scan_one(path: &Path) -> Result<()> {
     let irrelevant: Vec<&str> = r
         .syscalls
         .keys()
-        .filter(|n| syscalls::by_name(n).is_some_and(|s| s.indicates.is_none()))
+        .filter(|n| is_known(n) && syscalls::by_name(n).is_none())
         .map(|n| n.as_str())
         .collect();
     if !irrelevant.is_empty() {
@@ -428,7 +419,7 @@ fn with_identity((s, vs, ps, cs): &Scan, p: &fetch::ProgramRow) -> Scan {
 
 fn scan_all(raw: &Path, out: &Path) -> Result<()> {
     fs::create_dir_all(out)?;
-    let table = syscalls::hash_table();
+    let table = hash_table();
     let refs = precompile::decoded_refs();
 
     // Programs with a downloaded ELF (closed, retracted or skipped ones have none).
@@ -552,18 +543,13 @@ fn hex_list(values: &[i64]) -> String {
 
 /// Rows for vulnerable.csv: syscalls, precompile IDs, and inline pieces of IDs
 /// without a dependency row.
-fn vulnerable_rows(program_id: &str, r: &elf::ElfReport) -> Vec<VulnerableRow> {
+fn vulnerable_rows(program_id: &str, r: &ElfReport) -> Vec<VulnerableRow> {
     let mut rows = Vec::new();
 
     for (name, hit) in &r.syscalls {
         let (class, indication) = match syscalls::by_name(name) {
-            Some(Syscall {
-                indicates: None, ..
-            }) => continue,
-            Some(Syscall {
-                indicates: Some(ci),
-                ..
-            }) => *ci,
+            Some(syscall) => syscall.indicates,
+            None if is_known(name) => continue,
             None => (Class::Unknown, Indication::Ambiguous),
         };
         if hit.count == 0 && hit.off_curve_pda_checks > 0 {
@@ -641,7 +627,7 @@ fn vulnerable_rows(program_id: &str, r: &elf::ElfReport) -> Vec<VulnerableRow> {
 /// cpi.csv rows: one per place an invoked program's ID is read, and one per ID where several are
 /// read there.
 fn cpi_rows(program_id: &str, invokes: &[cpi::Invoke]) -> Vec<CpiRow> {
-    let joined = |vals: &[constprop::Val]| {
+    let joined = |vals: &[Val]| {
         vals.iter()
             .map(|v| format!("{v:?}"))
             .collect::<Vec<_>>()
@@ -680,7 +666,7 @@ fn cpi_rows(program_id: &str, invokes: &[cpi::Invoke]) -> Vec<CpiRow> {
     rows
 }
 
-fn pq_rows(program_id: &str, r: &elf::ElfReport) -> Vec<PqRow> {
+fn pq_rows(program_id: &str, r: &ElfReport) -> Vec<PqRow> {
     let base = |kind, scheme: &str, confidence| PqRow {
         program_id: program_id.to_string(),
         kind,
@@ -729,7 +715,7 @@ fn pq_rows(program_id: &str, r: &elf::ElfReport) -> Vec<PqRow> {
 fn scan_program(
     p: &fetch::ProgramRow,
     raw: &Path,
-    table: &FxHashMap<u32, &'static syscalls::Syscall>,
+    table: &FxHashMap<u32, &'static str>,
     refs: &[precompile::RefBytes],
 ) -> Scan {
     let mut s = SummaryRow {
@@ -761,7 +747,7 @@ fn scan_program(
             return (s, Vec::new(), Vec::new(), Vec::new());
         }
     };
-    let r = match elf::scan_elf(&bytes, table, refs) {
+    let r = match scan_elf(&bytes, table, refs) {
         Ok(r) => r,
         Err(e) => {
             s.error = format!("{e:#}");
@@ -810,11 +796,11 @@ fn scan_program(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::constprop::Val;
-    use crate::effects::{ArgMemory, Len};
-    use crate::offset::Offset;
-    use crate::pointers::Pointers;
-    use crate::registers::R1;
+    use sbpf_analysis::{
+        domain::{closed::Val, offset::Offset, pointers::Pointers},
+        effects::memory::{ArgMemory, Len},
+        sbpf::registers::R1,
+    };
 
     #[test]
     fn cpi_rows_give_one_row_per_id_and_spell_out_the_rest() {

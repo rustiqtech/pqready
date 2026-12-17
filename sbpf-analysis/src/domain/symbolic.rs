@@ -13,7 +13,7 @@
 //! variable (Allen, Cocke and Kennedy, "Reduction of Operator Strength", 1981). The numbers
 //! identities name are compared in a zone (`zone::Zone`).
 
-use crate::{pointers::Pointers, registers::Reg};
+use crate::{domain::pointers::Pointers, sbpf::registers::Reg};
 
 /// A location a function's state follows: a register, or the 8-byte slot of its own frame at this
 /// offset.
@@ -400,7 +400,8 @@ impl Ident {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::registers::*;
+    use crate::domain::pointers::Pointers;
+    use crate::sbpf::registers::*;
 
     fn sym(loc: Loc) -> Sym {
         Sym {

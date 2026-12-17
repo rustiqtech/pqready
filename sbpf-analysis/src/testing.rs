@@ -1,0 +1,98 @@
+//! Programs built instruction by instruction, for tests of this crate and of the rules built on
+//! it.
+
+use crate::sbpf::{self, syscalls::syscall_hash};
+
+/// One instruction: its opcode, registers, offset and immediate, as SBPF encodes them.
+pub fn instr(opc: u8, dst: u8, src: u8, off: i16, imm: i32) -> [u8; 8] {
+    let mut b = [0u8; 8];
+    b[0] = opc;
+    b[1] = (src << 4) | (dst & 0x0f);
+    b[2..4].copy_from_slice(&off.to_le_bytes());
+    b[4..8].copy_from_slice(&imm.to_le_bytes());
+    b
+}
+
+/// `mov64 dst, imm`.
+pub fn mov(dst: u8, imm: i32) -> [u8; 8] {
+    instr(sbpf::OP_MOV64_IMM, dst, 0, 0, imm)
+}
+
+/// A static call to the syscall `name`, by its hash.
+pub fn syscall(name: &str) -> [u8; 8] {
+    instr(sbpf::OP_CALL, 0, 0, 0, syscall_hash(name) as i32)
+}
+
+/// Internal call (src = 1) from `slot` to `target`.
+pub fn call_to(slot: usize, target: usize) -> [u8; 8] {
+    instr(sbpf::OP_CALL, 0, 1, 0, target as i32 - slot as i32 - 1)
+}
+
+/// `exit`.
+pub fn exit() -> [u8; 8] {
+    instr(sbpf::OP_EXIT, 0, 0, 0, 0)
+}
+
+/// `lddw dst, v` as its two slots.
+pub fn lddw(dst: u8, v: i64) -> [[u8; 8]; 2] {
+    let mut hi = [0u8; 8];
+    hi[4..8].copy_from_slice(&((v >> 32) as i32).to_le_bytes());
+    [instr(sbpf::OP_LDDW, dst, 0, 0, v as i32), hi]
+}
+
+/// `stxdw`: an 8-byte store from a register.
+pub const STXDW: u8 = 0x7b;
+
+/// `ldxdw`: an 8-byte load into a register.
+pub const LDXDW: u8 = 0x79;
+
+/// compiler-builtins' `memcmp(r1, r2, r3)`: 8 bytes at a time while at least 8 remain (0 to
+/// 26), then a byte at a time (27 to 40). The difference is returned at 41 to 43.
+pub fn memcmp_in_a_loop() -> Vec<[u8; 8]> {
+    vec![
+        mov(0, 0),                              // 0
+        instr(sbpf::OP_MOV64_REG, 4, 3, 0, 0),  // 1: r4 = r3
+        instr(sbpf::OP_ADD64_IMM, 4, 0, 0, 7),  // 2
+        mov(6, 15),                             // 3
+        mov(5, 0),                              // 4
+        instr(0x2d, 6, 4, 0x17, 0),             // 5: if r6 > r4 goto 29
+        mov(5, 0),                              // 6
+        mov(4, 8),                              // 7
+        instr(0x6d, 4, 3, 0x12, 0),             // 8: if r4 s> r3 goto 27
+        instr(sbpf::OP_MOV64_REG, 5, 3, 0, 0),  // 9: r5 = r3
+        instr(0xc7, 5, 0, 0, 0x3f),             // 10: r5 s>>= 63
+        instr(0x77, 5, 0, 0, 0x3d),             // 11: r5 >>= 61
+        instr(sbpf::OP_MOV64_REG, 0, 3, 0, 0),  // 12: r0 = r3
+        instr(sbpf::OP_ADD64_REG, 0, 5, 0, 0),  // 13: r0 += r5
+        instr(0xc7, 0, 0, 0, 3),                // 14: r0 s>>= 3, the words to compare
+        mov(6, 0),                              // 15
+        instr(sbpf::OP_MOV64_REG, 7, 2, 0, 0),  // 16: r7 = r2
+        instr(sbpf::OP_MOV64_REG, 8, 1, 0, 0),  // 17: r8 = r1
+        instr(LDXDW, 9, 7, 0, 0),               // 18: r9 = *r7
+        instr(LDXDW, 4, 8, 0, 0),               // 19: r4 = *r8
+        instr(sbpf::OP_MOV64_REG, 5, 6, 0, 0),  // 20: r5 = r6
+        instr(0x5d, 4, 9, 5, 0),                // 21: if r4 != r9 goto 27
+        instr(sbpf::OP_ADD64_IMM, 7, 0, 0, 8),  // 22
+        instr(sbpf::OP_ADD64_IMM, 8, 0, 0, 8),  // 23
+        instr(sbpf::OP_ADD64_IMM, 6, 0, 0, 1),  // 24
+        instr(sbpf::OP_MOV64_REG, 5, 0, 0, 0),  // 25: r5 = r0
+        instr(0x5d, 0, 6, -9, 0),               // 26: if r0 != r6 goto 18
+        instr(0x67, 5, 0, 0, 3),                // 27: r5 <<= 3
+        mov(0, 0),                              // 28
+        instr(0x7d, 5, 3, 0xd, 0),              // 29: if r5 s>= r3 goto 43
+        instr(sbpf::OP_ADD64_REG, 1, 5, 0, 0),  // 30: r1 += r5
+        instr(sbpf::OP_ADD64_REG, 2, 5, 0, 0),  // 31: r2 += r5
+        instr(0x1f, 3, 5, 0, 0),                // 32: r3 -= r5
+        instr(sbpf::OP_JA, 0, 0, 4, 0),         // 33: goto 38
+        instr(sbpf::OP_ADD64_IMM, 1, 0, 0, 1),  // 34
+        instr(sbpf::OP_ADD64_IMM, 2, 0, 0, 1),  // 35
+        instr(sbpf::OP_ADD64_IMM, 3, 0, 0, -1), // 36
+        instr(0x15, 3, 0, 5, 0),                // 37: if r3 == 0 goto 43
+        instr(0x71, 4, 2, 0, 0),                // 38: w4 = *(u8 *)r2
+        instr(0x71, 5, 1, 0, 0),                // 39: w5 = *(u8 *)r1
+        instr(0x1d, 5, 4, -7, 0),               // 40: if r5 == r4 goto 34
+        instr(sbpf::OP_MOV64_REG, 0, 5, 0, 0),  // 41: r0 = r5
+        instr(0x1f, 0, 4, 0, 0),                // 42: r0 -= r4
+        exit(),                                 // 43
+    ]
+}

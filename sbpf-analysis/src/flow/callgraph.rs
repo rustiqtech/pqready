@@ -10,7 +10,7 @@
 //! point, from no function returning.
 
 use crate::{
-    effects,
+    effects::{self, syscalls::syscall_effects},
     sbpf::{self, Call, Calls, Code, Stops},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -56,10 +56,10 @@ pub fn of_code(code: &Code, calls: &Calls, entries: &BTreeSet<usize>) -> CallGra
 }
 
 /// Whether a call other than to an internal function returns, by its effects: a syscall's
-/// (`effects::syscall_effects`), and for anything not known, that it does.
+/// (`syscall_effects`), and for anything not known, that it does.
 fn returns(call: &Call) -> bool {
     let effects = match call {
-        Call::Syscall { name, .. } => effects::syscall_effects(name),
+        Call::Syscall { name, .. } => syscall_effects(name),
         _ => effects::unknown(),
     };
     effects.must().returns().is_some()
@@ -258,8 +258,10 @@ pub fn components(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sbpf::{RelocCalls, classify_calls};
-    use crate::syscalls::{hash_table, syscall_hash};
+    use crate::sbpf::{
+        self, Code, RelocCalls, classify_calls,
+        syscalls::{hash_table, syscall_hash},
+    };
 
     #[test]
     fn components_come_callee_first() {

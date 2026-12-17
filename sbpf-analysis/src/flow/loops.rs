@@ -130,6 +130,7 @@ fn immediate_dominators(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sbpf::{self, Code, Stops};
 
     fn instr(opc: u8, dst: u8, off: i16, imm: i32) -> [u8; 8] {
         let mut b = [0u8; 8];

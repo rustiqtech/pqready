@@ -917,6 +917,7 @@ dependencies = [
  "rayon",
  "reqwest",
  "rustc-hash",
+ "sbpf-analysis",
  "serde",
  "serde_json",
  "sha2",
@@ -1196,6 +1197,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "96b02de82ddbe1b636e6170c21be622223aea188ef2e139be0a5b219ec215323"
 dependencies = [
  "bytemuck",
+]
+
+[[package]]
+name = "sbpf-analysis"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bs58",
+ "goblin",
+ "imbl",
+ "rayon",
+ "rustc-hash",
+ "smallvec",
 ]
 
 [[package]]

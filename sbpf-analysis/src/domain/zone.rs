@@ -11,7 +11,10 @@
 //! Abstract Domain", 2002): where it first appears, it is given the symbol's bounds against zero,
 //! and against each symbol whose multiple by the same factor is there, times the factor.
 
-use crate::symbolic::Var;
+use crate::domain::{
+    symbolic::{Affine, Base, Var},
+    value::bounds_past_base,
+};
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -325,11 +328,33 @@ impl Zone {
     }
 }
 
+/// `a - b ≤ c`, for numbers or addresses from one base, as `zone` bounds them.
+pub(crate) fn proves(zone: &Zone, a: Affine, b: Affine, c: i64) -> bool {
+    let Some((x, y, k)) = Affine::difference(a, b) else {
+        return false;
+    };
+    let Some(c) = c.checked_sub(k) else {
+        return false;
+    };
+    match (x, y) {
+        (Var::Zero, Var::Zero) => c >= 0,
+        (x, y) => zone.proves(x, y, c),
+    }
+}
+
+/// The lowest and highest number `a` may be, as `zone` bounds it.
+pub(crate) fn hull(zone: &Zone, a: Affine) -> (Option<i64>, Option<i64>) {
+    if a.base != Base::Zero {
+        return (None, None);
+    }
+    bounds_past_base(a, zone)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::registers::*;
-    use crate::symbolic::{Def, Loc, Sym};
+    use crate::domain::symbolic::{Def, Loc, Sym, Var};
+    use crate::sbpf::registers::*;
 
     fn sym(n: u32) -> Sym {
         Sym {

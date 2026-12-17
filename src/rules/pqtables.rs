@@ -29,8 +29,8 @@
 //! reachable `lddw` values pointing into the matched table. As with the
 //! precompile IDs, presence is not use.
 
-use crate::regions::DataRegion;
 use memchr::memmem;
+use sbpf_analysis::program::regions::DataRegion;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const WINDOW: usize = 8;
@@ -368,6 +368,7 @@ pub fn weak_signals(imm32s: impl Iterator<Item = i32>, lddw_values: &[i64]) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sbpf_analysis::program::regions::DataRegion;
     use sha2::{Digest, Sha256};
 
     fn sha(vals: &[i64], width: usize, signed: bool) -> String {

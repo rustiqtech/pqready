@@ -1,0 +1,283 @@
+//! What a location holds as a function's state follows it (`Value`): its identity, the constants it
+//! may be, or those it is not, and the values equal where it is zero; with the arithmetic on values
+//! the interpreter follows.
+
+use crate::domain::{
+    closed::{Place, Val, consts},
+    offset::Offset,
+    symbolic::{Affine, Base, Ident, Sym, Term, Var},
+    zone::Zone,
+};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+/// Larger constant sets collapse to unknown.
+pub const MAX_SET: usize = 16;
+
+pub type ConstSet = BTreeSet<i64>;
+
+/// What a location holds, as a function's state follows it: which value it is (`symbolic::Ident`),
+/// where known, and the constants it may be, where they are few (`MAX_SET`), or else those it is
+/// not (`excluded`), as a call's result is where it is none of its cases' (`called`); and, for a
+/// value an exclusive or and an or of values compute, the values equal where it is zero
+/// (`equal_when_zero`), as an unrolled comparison tests them. A zone bounds the numbers identities
+/// name (`zone::Zone`); what the rules see of a value is its closed form, a `Val`
+/// (`Value::closed`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Value {
+    pub(crate) ident: Option<Ident>,
+    pub(crate) consts: Option<ConstSet>,
+    pub(crate) excluded: Option<ConstSet>,
+    pub(crate) equal_when_zero: Equalities,
+}
+
+/// Pairs of values, each equal to the other where a value is zero (`Value::equal_when_zero`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Equalities(pub(crate) Option<Arc<[(Ident, Ident)]>>);
+
+impl Equalities {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &(Ident, Ident)> {
+        self.0.iter().flat_map(|pairs| pairs.iter())
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+}
+
+impl FromIterator<(Ident, Ident)> for Equalities {
+    fn from_iter<I: IntoIterator<Item = (Ident, Ident)>>(pairs: I) -> Equalities {
+        let pairs: Vec<(Ident, Ident)> = pairs.into_iter().collect();
+        Equalities((!pairs.is_empty()).then(|| pairs.into()))
+    }
+}
+
+impl Value {
+    /// The constant `k`.
+    pub(crate) fn number(k: i64) -> Value {
+        Value {
+            ident: Some(Ident::Affine(Affine::number(k))),
+            consts: Some(ConstSet::from([k])),
+            ..Value::default()
+        }
+    }
+
+    /// The value with identity `ident`: a constant where it is one; else no constants known.
+    pub(crate) fn of(ident: Ident) -> Value {
+        match ident {
+            Ident::Affine(a) if let Some(k) = a.constant() => Value::number(k),
+            _ => Value {
+                ident: Some(ident),
+                ..Value::default()
+            },
+        }
+    }
+
+    /// One of the constants `set`, which value not known beyond that unless it is one.
+    pub(crate) fn one_of(set: ConstSet) -> Value {
+        Value {
+            ident: (set.len() == 1)
+                .then(|| set.first().map(|&k| Ident::Affine(Affine::number(k))))
+                .flatten(),
+            consts: Some(set),
+            ..Value::default()
+        }
+    }
+
+    /// What a load of `width` bytes reads where this value is stored in them: the low `width`
+    /// bytes, its constants cut to them, and its identity where it fits, as a value loaded from as
+    /// many bytes or fewer does.
+    pub(crate) fn truncated(&self, width: u8) -> Value {
+        if width >= 8 {
+            return self.clone();
+        }
+        let fits = matches!(self.ident, Some(Ident::Loaded(_, n)) if n <= width);
+        let consts = self.consts.as_ref().map(|set| fitting(set, width));
+        match (fits, consts) {
+            (true, consts) => Value {
+                ident: self.ident,
+                consts,
+                ..Value::default()
+            },
+            (false, Some(set)) => Value::one_of(set),
+            (false, None) => Value::default(),
+        }
+    }
+
+    /// The symbols it names: its identity's, and those of the values equal where it is zero.
+    pub(crate) fn named(&self) -> impl Iterator<Item = Sym> + '_ {
+        let pairs = self.equal_when_zero.iter().flat_map(|&(a, b)| [a, b]);
+        self.ident.into_iter().chain(pairs).filter_map(Ident::named)
+    }
+
+    /// Its identity, where it is an affine form.
+    pub(crate) fn affine(&self) -> Option<Affine> {
+        match self.ident {
+            Some(Ident::Affine(a)) => Some(a),
+            _ => None,
+        }
+    }
+
+    /// The address this value is, used as one (`Ident::as_address`).
+    pub(crate) fn address(&self) -> Option<Affine> {
+        self.ident?.as_address()
+    }
+
+    /// Whether anything is known of it.
+    pub(crate) fn is_known(&self) -> bool {
+        self.ident.is_some() || self.consts.is_some() || self.excluded.is_some()
+    }
+
+    /// This value plus `k`.
+    pub(crate) fn plus(&self, k: i64) -> Value {
+        if k == 0 {
+            return self.clone();
+        }
+        Value {
+            ident: self
+                .affine()
+                .and_then(|a| a.plus(k))
+                .map(Ident::Affine)
+                .or_else(|| self.address().and_then(|a| a.plus(k)).map(Ident::Affine)),
+            consts: self
+                .consts
+                .as_ref()
+                .map(|set| set.iter().map(|&c| c.wrapping_add(k)).collect()),
+            ..Value::default()
+        }
+    }
+
+    /// What the rules see of this value (`Val`), its offsets bounded by `zone`: its constants; an
+    /// address in the frame, or in memory reached from a register on entry; or a value loaded from
+    /// a place.
+    pub(crate) fn closed(&self, zone: &Zone) -> Val {
+        if let Some(c) = &self.consts {
+            return Val::Consts(c.clone());
+        }
+        match self.ident {
+            Some(Ident::Affine(a)) => match a.base {
+                Base::Frame => Val::Stack(offset_in(a, zone)),
+                Base::Arg { reg, pointers } => Val::Entry(reg, pointers, offset_in(a, zone)),
+                Base::Zero if a.term == Term::None => consts(a.k),
+                _ => Val::Unknown,
+            },
+            Some(Ident::Loaded(a, size)) => {
+                place_in(a, zone).map_or(Val::Unknown, |p| Val::Loaded(p, size))
+            }
+            None => Val::Unknown,
+        }
+    }
+}
+
+/// The least and greatest number `a` may be past its base, as `zone` bounds its term.
+pub(crate) fn bounds_past_base(a: Affine, zone: &Zone) -> (Option<i64>, Option<i64>) {
+    let Some((x, y, k)) = Affine::difference(a.past_base(), Affine::number(0)) else {
+        return (None, None);
+    };
+    let add = |b: Option<i64>| b.and_then(|b| k.checked_add(b));
+    let sub = |b: Option<i64>| b.and_then(|b| k.checked_sub(b));
+    match (x, y) {
+        (Var::Zero, Var::Zero) => (Some(k), Some(k)),
+        (x, Var::Zero) => (sub(zone.bound(Var::Zero, x)), add(zone.bound(x, Var::Zero))),
+        (Var::Zero, y) => (sub(zone.bound(y, Var::Zero)), add(zone.bound(Var::Zero, y))),
+        _ => (None, None),
+    }
+}
+
+/// The offset `a` is past its base, as far as `zone` bounds its term.
+pub(crate) fn offset_in(a: Affine, zone: &Zone) -> Offset {
+    match a.term {
+        Term::None => Offset::at(a.k),
+        _ => {
+            let (lo, hi) = bounds_past_base(a, zone);
+            Offset::between(lo, hi).unwrap_or(Offset::ANY)
+        }
+    }
+}
+
+/// The place address `a` is, as far as `zone` bounds it: none for a constant address.
+pub(crate) fn place_in(a: Affine, zone: &Zone) -> Option<Place> {
+    let offset = offset_in(a, zone);
+    match a.base {
+        Base::Frame => Some(Place::Frame(offset)),
+        Base::Arg { reg, pointers } => Some(Place::Arg {
+            reg,
+            pointers,
+            offset,
+        }),
+        Base::Zero => None,
+    }
+}
+
+/// `a + b`: constants pairwise (unknown past `MAX_SET`); identities as affine forms add
+/// (`Affine::added`); an address and a number not affine, the address plus a number not known, as
+/// an index into its memory; a number and a pointer read from memory, an address behind it.
+pub(crate) fn added(a: &Value, b: &Value) -> Value {
+    let consts = match (&a.consts, &b.consts) {
+        (Some(x), Some(y)) if x.len() * y.len() <= MAX_SET => Some(
+            x.iter()
+                .flat_map(|&p| y.iter().map(move |&q| p.wrapping_add(q)))
+                .collect(),
+        ),
+        _ => None,
+    };
+    let ident = match (a.affine(), b.affine()) {
+        (Some(x), Some(y)) => Affine::added(x, y),
+        (Some(x), None) | (None, Some(x)) => {
+            let other = if a.affine().is_some() { b } else { a };
+            if x.base != Base::Zero {
+                Some(Affine {
+                    term: Term::Unknown,
+                    k: 0,
+                    ..x
+                })
+            } else {
+                other.address().and_then(|p| Affine::added(p, x))
+            }
+        }
+        (None, None) => None,
+    };
+    Value {
+        ident: ident.map(Ident::Affine),
+        consts,
+        ..Value::default()
+    }
+}
+
+/// What two paths' values `a` and `b`, joined, are not, where their constants joined (`consts`)
+/// are not known: what each is not, by its exclusions, or as it is none but its constants.
+pub(crate) fn joined_excluded(a: &Value, b: &Value, consts: &Option<ConstSet>) -> Option<ConstSet> {
+    if consts.is_some() {
+        return None;
+    }
+    let set = match ((&a.excluded, &a.consts), (&b.excluded, &b.consts)) {
+        ((Some(x), _), (Some(y), _)) => x & y,
+        ((Some(x), _), (None, Some(c))) | ((None, Some(c)), (Some(x), _)) => x - c,
+        _ => return None,
+    };
+    Some(set).filter(|set| !set.is_empty())
+}
+
+/// The constants in `set` cut to their low `width` bytes, as a load of that many bytes reads them
+/// (zero-extended).
+pub(crate) fn fitting(set: &ConstSet, width: u8) -> ConstSet {
+    match width {
+        8.. => set.clone(),
+        w => set.iter().map(|&c| c & ((1_i64 << (8 * w)) - 1)).collect(),
+    }
+}
+
+/// The constants a load of `size` bytes reads `from` bytes into `width` bytes each holding one of
+/// `set`, little-endian: none past them.
+pub(crate) fn part_of(set: &ConstSet, width: u8, from: i64, size: u8) -> Option<ConstSet> {
+    let fits = from >= 0 && from + i64::from(size) <= i64::from(width);
+    fits.then(|| fitting(&set.iter().map(|&c| c >> (8 * from)).collect(), size))
+}
+
+/// Whether `ident` names one value: not an address or a value loaded from one at an offset not
+/// known (`Term::Unknown`), which may be any of many.
+pub(crate) fn names_one(ident: Ident) -> bool {
+    match ident {
+        Ident::Affine(a) | Ident::Loaded(a, _) => a.term != Term::Unknown,
+    }
+}
