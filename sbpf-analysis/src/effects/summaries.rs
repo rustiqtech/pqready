@@ -260,7 +260,7 @@ pub fn settle(effects: &mut Effects) {
         let changed: Vec<ArgMemory> = memory
             .iter()
             .filter(|(m, c)| match **c {
-                Contents::Constant { .. } | Contents::Within(_) => false,
+                Contents::Constant { .. } | Contents::Word(_) => false,
                 Contents::CopyOf(from) => writes_over(&effects.may, from.memory(m.len)),
             })
             .map(|(m, _)| *m)

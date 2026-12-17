@@ -1,11 +1,13 @@
 //! What memory a function is given holds when it returns, run by run (`PartialStore`): constants,
-//! a word's numbers, or copies of memory it is given; met over its returns.
+//! a word as its callers can read it, or copies of memory it is given; met over its returns.
 
 use crate::{
     domain::{const_set::ConstSet, offset::Offset, value::MAX_SET, wrapped::Wrapped},
     effects::memory::{ArgMemory, ArgStart, Len},
+    sbpf::registers::Reg,
 };
 use imbl::OrdMap;
+use std::collections::BTreeSet;
 
 /// A partial store: what memory a function is given holds, as far as is known, in terms of its
 /// registers on entry: where, and what. Each run of bytes is at an exact offset, and holds one
@@ -21,19 +23,57 @@ pub enum Contents {
     /// Each `width` bytes (1, 2, 4 or 8) hold one of these constants (at most `MAX_SET`), each the
     /// value a load of that width reads: the run is of whole `width`-byte units.
     Constant { width: u8, values: ConstSet },
-    /// 8 bytes, one of these numbers, read unsigned, as an address a callee stores there is where
-    /// nothing more is known of it (`runs::Held::Within`).
-    Within(Wrapped),
+    /// 8 bytes, a word as its callers can read it (`Word`).
+    Word(Word),
     /// What the same number of bytes from here held on entry.
     CopyOf(ArgStart),
 }
 
-impl Contents {
-    /// The numbers a word holding this may be, read unsigned, where it is one word of numbers.
-    fn word_bounds(&self) -> Option<Wrapped> {
-        match self {
-            Contents::Within(within) => Some(*within),
-            Contents::Constant { width: 8, values } => Wrapped::holding(values.iter().copied()),
+/// An 8-byte word a function leaves in memory, as its callers can read it: one of `numbers`, read
+/// unsigned, or what one of `given`'s registers holds on entry plus an offset, as an address a
+/// function stores there may be one it allocated or one it was given. None of `numbers`: only
+/// those. At most `MAX_SET` of `given`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Word {
+    pub numbers: Option<Wrapped>,
+    pub given: BTreeSet<(Reg, i64)>,
+}
+
+impl Word {
+    /// One of `numbers`.
+    pub fn numbers(numbers: Wrapped) -> Word {
+        Word {
+            numbers: Some(numbers),
+            given: BTreeSet::new(),
+        }
+    }
+
+    /// What `reg` holds on entry, plus `offset`.
+    pub fn given(reg: Reg, offset: i64) -> Word {
+        Word {
+            numbers: None,
+            given: [(reg, offset)].into(),
+        }
+    }
+
+    /// What a word holding this or `other` holds: the smallest arc holding either's numbers, and
+    /// either's registers; None past `MAX_SET` of those.
+    pub fn either(&self, other: &Word) -> Option<Word> {
+        let numbers = match (self.numbers, other.numbers) {
+            (Some(a), Some(b)) => Some(a.hull(b)),
+            (a, b) => a.or(b),
+        };
+        let given: BTreeSet<(Reg, i64)> = self.given.union(&other.given).copied().collect();
+        (given.len() <= MAX_SET).then_some(Word { numbers, given })
+    }
+
+    /// The word a run of contents `c` holds, as one: a word's, or 8 bytes of one of constants.
+    pub fn of_contents(c: &Contents) -> Option<Word> {
+        match c {
+            Contents::Word(word) => Some(word.clone()),
+            Contents::Constant { width: 8, values } => {
+                Wrapped::holding(values.iter().copied()).map(Word::numbers)
+            }
             _ => None,
         }
     }
@@ -96,8 +136,8 @@ pub(super) fn going_on(
 }
 
 /// The strongest partial store both `a` and `b` imply: on the bytes runs of both cover, constants at
-/// the same alignment, one of either's (up to `MAX_SET`), a word's numbers, the smallest arc
-/// holding either's, or copies of the same memory at the same distance from it. A run of a length taken from a register meets only the same run.
+/// the same alignment, one of either's (up to `MAX_SET`), a word either holds (`Word::either`), or
+/// copies of the same memory at the same distance from it. A run of a length taken from a register meets only the same run.
 pub fn met(a: &PartialStore, b: &PartialStore) -> PartialStore {
     if a.ptr_eq(b) || a == b {
         return a.clone();
@@ -146,7 +186,7 @@ pub(super) fn overlap(
             };
             (constants, lo + (end - lo) / w * w)
         }
-        (Contents::Within(_), _) | (_, Contents::Within(_)) => {
+        (Contents::Word(_), _) | (_, Contents::Word(_)) => {
             // One word, where each run holds it whole.
             let word = |start: i64, len: i64| start <= lo && lo + 8 <= start + len;
             let aligned = |c: &Contents, start: i64| match c {
@@ -155,8 +195,8 @@ pub(super) fn overlap(
             };
             let whole = word(start_a, len_a) && word(start_b, len_b);
             (whole && aligned(ca, start_a) && aligned(cb, start_b)).then_some(())?;
-            let either = ca.word_bounds()?.hull(cb.word_bounds()?);
-            (Contents::Within(either), lo + 8)
+            let either = Word::of_contents(ca)?.either(&Word::of_contents(cb)?)?;
+            (Contents::Word(either), lo + 8)
         }
         (Contents::CopyOf(fa), Contents::CopyOf(fb))
             if (fa.reg, fa.pointers) == (fb.reg, fb.pointers)

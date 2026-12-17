@@ -16,7 +16,7 @@ use crate::{
         Effect, Effects, MayEffect, MustEffect,
         memory::{ArgMemory, ArgStart, Len, Memory},
         returns::{ResultAt, Returns},
-        store::{Contents, PartialStore},
+        store::{Contents, PartialStore, Word},
     },
     interpret::{
         function::{FnInfo, analyze_function, block_states, effects_at, entry_state},
@@ -2112,8 +2112,8 @@ fn a_comparison_wrapped_as_slice_inequality_is_recognised() {
     // memcmp's comparisons in the caller's terms: r2 bytes.
     let mut returning = compared([R1, R3], Len::Reg(R2));
     returning.insert(MustEffect::Returns(Returns::Always(PartialStore::new())));
-    // r0 is not bounded: an and is not followed.
-    returning.insert(MustEffect::R0Within(Wrapped::ALL));
+    // r0 is 0 or 1 at its exits: an and with 1.
+    returning.insert(MustEffect::R0Within(Wrapped::from_to(0, 1)));
     assert_eq!(r.effects[&0], returning);
 }
 
@@ -2885,7 +2885,104 @@ fn an_address_a_callee_stores_keeps_its_bounds_at_the_caller() {
     let Some(Returns::Always(returned)) = r.summaries[&builder].must().returns() else {
         panic!("one store at every return");
     };
-    assert_eq!(returned.get(&word), Some(&Contents::Within(heap)));
+    assert_eq!(
+        returned.get(&word),
+        Some(&Contents::Word(Word::numbers(heap)))
+    );
     let curve = one(&r.snapshots[&0].calls[&at_slot(&code, 5)]);
     assert_eq!(curve.raw[R1], Val::Within(heap));
+}
+
+#[test]
+fn a_word_a_callee_was_given_is_what_its_caller_passed() {
+    // The root gives the callee (6) its frame at r10 - 8 and 1 in r2; the callee stores its r2 at
+    // its r1.
+    let prog = [
+        instr(sbpf::OP_MOV64_REG, 1, 10, 0, 0), // 0
+        instr(sbpf::OP_ADD64_IMM, 1, 0, 0, -8),
+        mov(2, 1),
+        call_to(3, 7),
+        instr(LDXDW, 1, 10, -8, 0), // 4
+        syscall(CURVE),
+        exit(),
+        instr(STXDW, 1, 2, 0, 0), // 7: *r1 = r2
+        exit(),
+    ];
+    let (code, r) = snaps(&prog, &[0], true);
+    let Some(Returns::Always(returned)) = r.summaries[&at_slot(&code, 7)].must().returns() else {
+        panic!("one store at every return");
+    };
+    let word = ArgMemory::word(R1, Pointers::NONE, 0);
+    assert_eq!(
+        returned.get(&word),
+        Some(&Contents::Word(Word::given(R2, 0)))
+    );
+    let curve = one(&r.snapshots[&0].calls[&at_slot(&code, 5)]);
+    assert_eq!(curve.raw[R1], consts(1));
+}
+
+#[test]
+fn a_word_allocated_or_given_is_either_at_the_caller() {
+    // The callee stores the allocator's address on one path and its r2 on the other.
+    let mut prog = vec![
+        instr(sbpf::OP_MOV64_REG, 1, 10, 0, 0), // 0
+        instr(sbpf::OP_ADD64_IMM, 1, 0, 0, -8),
+        instr(0x7a, 10, 0, -8, 0),
+        mov(2, 1),
+        call_to(4, 8),
+        instr(LDXDW, 1, 10, -8, 0), // 5
+        syscall(CURVE),
+        exit(),
+        instr(sbpf::OP_MOV64_REG, 6, 1, 0, 0), // 8: r6 = r1
+        instr(sbpf::OP_MOV64_REG, 7, 2, 0, 0), // r7 = r2
+        call_to(10, 16),
+        instr(0x15, 0, 0, 2, 0),  // 11: if r0 == 0 goto 14
+        instr(STXDW, 6, 0, 0, 0), // *r6 = r0
+        exit(),
+        instr(STXDW, 6, 7, 0, 0), // 14: *r6 = r7
+        exit(),
+    ];
+    prog.extend(allocator());
+    let (code, r) = snaps(&prog, &[0], true);
+    let callee = at_slot(&code, 8);
+    let word = ArgMemory::word(R1, Pointers::NONE, 0);
+    let heap = Wrapped::from_to(0x3_0000_0008, 0);
+    // Its returns told apart by r0: where it is zero, r2 or the address, which may be zero too;
+    // where it is not, the address.
+    let Some(Returns::By {
+        cases, otherwise, ..
+    }) = r.summaries[&callee].must().returns()
+    else {
+        panic!("returns by result");
+    };
+    let either = Word::numbers(heap).either(&Word::given(R2, 0)).unwrap();
+    assert_eq!(cases[&0].get(&word), Some(&Contents::Word(either)));
+    let allocated = Contents::Word(Word::numbers(heap));
+    assert_eq!(
+        otherwise.as_ref().and_then(|s| s.get(&word)),
+        Some(&allocated)
+    );
+    // At the root, on the one path the address or 1, on the other the address.
+    let mut read: Vec<Val> = r.snapshots[&0].calls[&at_slot(&code, 6)]
+        .iter()
+        .map(|c| c.raw[R1].clone())
+        .collect();
+    read.sort_by_key(|v| format!("{v:?}"));
+    let or_one = Wrapped::from_to(0x3_0000_0008, 1);
+    assert_eq!(read, [Val::Within(heap), Val::Within(or_one)]);
+}
+
+#[test]
+fn an_and_or_a_shift_right_by_a_constant_bounds_the_result() {
+    // r0 = r1 & 0xff, or r0 = r1 >> 60: at most 0xff, or 15.
+    let returned = |op: [u8; 8]| {
+        let prog = [instr(sbpf::OP_MOV64_REG, 0, 1, 0, 0), op, exit()];
+        let (_, r) = snaps(&prog, &[0], true);
+        r.summaries[&0].must().r0_within()
+    };
+    assert_eq!(
+        returned(instr(0x57, 0, 0, 0, 0xff)),
+        Wrapped::from_to(0, 0xff)
+    );
+    assert_eq!(returned(instr(0x77, 0, 0, 0, 60)), Wrapped::from_to(0, 15));
 }

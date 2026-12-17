@@ -11,18 +11,19 @@ use crate::{
         runs::{Held, Run, Runs, forget_bytes, held_by, insert_run},
         symbolic::{Affine, Base, Def, Ident, Loc, Sym, Term},
         value::{Equalities, Value, added, names_one, offset_in},
+        wrapped::Wrapped,
     },
     effects::{
         Effects, MayEffect,
         memory::{Len, Memory},
         returns::{ResultAt, Returns},
-        store::{Contents, PartialStore},
+        store::{Contents, PartialStore, Word},
     },
     interpret::state::{PerState, Slot, State, forget_from},
     program::regions::ReadOnly,
     sbpf::{
-        self, Call, Code, Instr, OP_LSH64_IMM, OP_MUL64_IMM, OP_OR64_REG, OP_SUB64_REG,
-        OP_XOR64_IMM, OP_XOR64_REG, load_size,
+        self, Call, Code, Instr, OP_AND64_IMM, OP_LSH64_IMM, OP_MUL64_IMM, OP_OR64_REG,
+        OP_RSH64_IMM, OP_SUB64_REG, OP_XOR64_IMM, OP_XOR64_REG, load_size,
         registers::{R0, R10, Reg},
         store_size,
     },
@@ -125,10 +126,10 @@ pub(super) struct Returned {
 /// registers (`caller_address`); its length, fixed, or what the register it is taken from holds
 /// at the call; a copy's source likewise, the value on entry to the callee being the caller's at
 /// the call. In the caller's frame, unit by unit and of a known length: constants, each unit a
-/// slot, a word's numbers, or what a load of the memory copied reads (`State::load`), word by word;
-/// slots past the VM's stack (`STACK_SIZE`) cannot be.
-/// In memory the caller is given, a run of its own: constants, a word's numbers, a copy of its
-/// frame word by word, or of memory
+/// slot, a word as the caller reads it (`word_at_call`), or what a load of the memory copied reads
+/// (`State::load`), word by word; slots past the VM's stack (`STACK_SIZE`) cannot be.
+/// In memory the caller is given, a run of its own: constants, a word, a copy of its frame word by
+/// word, or of memory
 /// it is given where its own runs say nothing of that memory (a copy of what they say is read
 /// word by word). A copy of data the VM maps read-only (`read_only`) is what the data holds there,
 /// unit by unit, in the frame and in memory the caller is given alike (`loaded`). Elsewhere,
@@ -172,7 +173,7 @@ pub(super) fn returned_with(
                 (source, 8)
             }
             Contents::Constant { width, .. } => (None, width),
-            Contents::Within(_) => (None, 8),
+            Contents::Word(_) => (None, 8),
         };
         let w = i64::from(width);
         let units = len
@@ -182,10 +183,7 @@ pub(super) fn returned_with(
         let unit = |j: i64| -> Option<Value> {
             match contents {
                 Contents::Constant { values, .. } => Some(Value::one_of(values.clone())),
-                Contents::Within(within) => Some(Value {
-                    within: *within,
-                    ..Value::default()
-                }),
+                Contents::Word(word) => Some(word_at_call(word, st)),
                 Contents::CopyOf(_) => Some(loaded(st, read_only, source?.plus(j)?, 8)),
             }
         };
@@ -207,11 +205,15 @@ pub(super) fn returned_with(
                         values: values.clone(),
                     },
                 }),
-                (Contents::Within(within), _) => out.runs.push(Run {
-                    start: to,
-                    len,
-                    held: Held::Within(*within),
-                }),
+                (Contents::Word(word), _) => {
+                    if let Some(held) = held_by(&word_at_call(word, st), 8) {
+                        out.runs.push(Run {
+                            start: to,
+                            len,
+                            held,
+                        });
+                    }
+                }
                 (Contents::CopyOf(_), Some(from))
                     if from.base == Base::Frame
                         || fixed(from)
@@ -241,6 +243,30 @@ pub(super) fn returned_with(
         }
     }
     out
+}
+
+/// The value word `word`, a callee's, is in its caller, whose state just before the call is `st`:
+/// what the caller passed in the register it names, plus the offset, where it names one and no
+/// numbers; else one of the numbers, or of those the registers it names may be plus the offsets.
+fn word_at_call(word: &Word, st: &State) -> Value {
+    let given = |&(reg, k): &(Reg, i64)| st.regs[reg].plus(k);
+    let only = word.given.iter().next().filter(|_| word.given.len() == 1);
+    match (word.numbers, only) {
+        (None, Some(one)) => given(one),
+        (numbers, _) => {
+            let within = word
+                .given
+                .iter()
+                .map(|g| given(g).bounds())
+                .chain(numbers)
+                .reduce(Wrapped::hull)
+                .unwrap_or(Wrapped::ALL);
+            Value {
+                within,
+                ..Value::default()
+            }
+        }
+    }
 }
 
 /// What a load of `size` bytes at address `a` reads, in `st`: at a constant address in data the VM
@@ -425,7 +451,8 @@ pub(super) fn transfer(
         // modelled): a difference of affine values, and a number times a constant, by
         // multiplication or a shift left, are followed; an xor of two values loaded compares them,
         // as an unrolled comparison does, and is zero where they are equal (`equal_when_zero`), as
-        // an or of such values is where all are.
+        // an or of such values is where all are. An and with a constant is at most the constant,
+        // and a shift right by a constant below 2^(64 - shift), read unsigned (`within`).
         opc if writable && model_alu && matches!(opc & 0x07, 0x04 | 0x07) => {
             if opc == OP_XOR64_REG {
                 out.compare(&st.regs[d], &value(i.src));
@@ -438,6 +465,11 @@ pub(super) fn transfer(
                 OP_XOR64_REG | OP_XOR64_IMM => xored(&st.regs[d], &other),
                 OP_OR64_REG => ored(&st.regs[d], &other),
                 _ => Equalities::default(),
+            };
+            let within = match opc {
+                OP_AND64_IMM => Wrapped::from_to(0, i64::from(i.imm) as u64),
+                OP_RSH64_IMM if (1..64).contains(&i.imm) => Wrapped::from_to(0, u64::MAX >> i.imm),
+                _ => Wrapped::ALL,
             };
             let factor = match opc {
                 OP_MUL64_IMM => Some(i64::from(i.imm)),
@@ -466,6 +498,7 @@ pub(super) fn transfer(
                 },
                 _ => Value {
                     equal_when_zero,
+                    within,
                     ..Value::default()
                 },
             };

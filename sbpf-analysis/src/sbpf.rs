@@ -281,6 +281,12 @@ pub const OP_XOR64_REG: u8 = 0xaf;
 /// `or64` with a register.
 pub const OP_OR64_REG: u8 = 0x4f;
 
+/// `and64` with an immediate.
+pub const OP_AND64_IMM: u8 = 0x57;
+
+/// `rsh64` (logical) by an immediate.
+pub const OP_RSH64_IMM: u8 = 0x77;
+
 /// Size in bytes of a plain load from memory (LDX, BPF_MEM mode), or None.  0x61 w, 0x69 h, 0x71 b,
 /// 0x79 dw.
 pub fn load_size(opc: u8) -> Option<u8> {
