@@ -120,8 +120,12 @@ pub(crate) type Runs = Arc<Vec<Run>>;
 
 /// `run` added to `runs`, joined with a run it goes on from, and with one going on from it
 /// (`Run::joined`, as `zone` proves), in whichever order they come, as unrolled stores and
-/// comparisons may.
+/// comparisons may. Nothing where `runs` has it already: one whose length `zone` does not bound
+/// is not proven to go on from itself.
 pub(crate) fn insert_run(runs: &mut Vec<Run>, mut run: Run, zone: &Zone) {
+    if runs.contains(&run) {
+        return;
+    }
     if let Some((i, joined)) = runs
         .iter()
         .enumerate()

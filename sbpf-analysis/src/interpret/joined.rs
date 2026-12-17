@@ -110,15 +110,30 @@ pub(super) fn joined_runs(
     if Arc::ptr_eq(mine, theirs) {
         return mine.clone();
     }
-    let mut joined = Vec::new();
+    // Each run once: runs held on both paths, or joined as the same, would otherwise be kept again
+    // at every join after, doubling along a chain of them.
+    let mut joined: Vec<Run> = Vec::new();
+    let mut keep = |run: Run| {
+        if !joined.contains(&run) {
+            joined.push(run);
+        }
+    };
     let mut matched = vec![false; theirs.len()];
     for run in mine.iter() {
-        // `mine` names no symbol from the visit before, so neither does a run holding the same.
-        let other = theirs.iter().enumerate().find_map(|(i, r)| {
-            let held = (r.start == run.start)
-                .then(|| run.held.joined(&r.held))
-                .flatten()?;
-            Some((i, held))
+        // The same run on the other path, if it is there; else the first from the same start
+        // holding what joins. `mine` names no symbol from the visit before, so neither does a run
+        // holding the same.
+        let same = theirs
+            .iter()
+            .position(|r| r == run)
+            .map(|i| (i, run.held.clone()));
+        let other = same.or_else(|| {
+            theirs.iter().enumerate().find_map(|(i, r)| {
+                let held = (r.start == run.start)
+                    .then(|| run.held.joined(&r.held))
+                    .flatten()?;
+                Some((i, held))
+            })
         });
         if let Some((i, _)) = other {
             matched[i] = true;
@@ -127,18 +142,20 @@ pub(super) fn joined_runs(
         let len = joined_len(run.start, lens, joined_affines, zones);
         let len = len.filter(|&len| how == Merge::Join || len == run.len);
         let held = other.map_or_else(|| run.held.clone(), |(_, held)| held);
-        joined.extend(len.map(|len| Run {
-            start: run.start,
-            len,
-            held,
-        }));
+        if let Some(len) = len {
+            keep(Run {
+                start: run.start,
+                len,
+                held,
+            });
+        }
     }
     for (run, _) in theirs.iter().zip(matched).filter(|(_, m)| !m) {
         let fresh = !run.start.is_earlier() && run.held.address().is_none_or(|a| !a.is_earlier());
         let len =
             fresh.then(|| joined_len(run.start, [None, Some(run.len)], joined_affines, zones));
         if let Some(Some(len)) = len {
-            joined.push(Run { len, ..run.clone() });
+            keep(Run { len, ..run.clone() });
         }
     }
     Arc::new(joined)

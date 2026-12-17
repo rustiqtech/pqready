@@ -19,7 +19,7 @@ use crate::{
     },
     interpret::{
         function::{FnInfo, analyze_function, block_states, effects_at, entry_state},
-        joined::derived,
+        joined::{derived, joined_runs},
         range::{Summaries, analyze_range},
         state::{MAX_STATES, PerState, Slot, State, States, one},
         transfer::{refined, transfer},
@@ -2004,6 +2004,39 @@ fn a_run_starting_within_another_cuts_it_where_it_starts() {
     let mut runs = vec![words.clone()];
     insert_run(&mut runs, byte, &zone);
     assert_eq!(runs, vec![words]);
+}
+
+/// A run of zeros from r1 + 1, as many bytes as `s` less 8: a length no zone here bounds.
+fn zeros_to(s: Sym) -> Run {
+    Run {
+        start: Affine::of(Base::entry(R1)).plus(1).unwrap(),
+        len: Affine::sym(s).plus(-8).unwrap(),
+        held: Held::Constant {
+            width: 1,
+            values: [0].into(),
+        },
+    }
+}
+
+#[test]
+fn a_run_already_there_is_not_added_again() {
+    let run = zeros_to(joined(2, R5));
+    let mut runs = vec![run.clone()];
+    insert_run(&mut runs, run.clone(), &Zone::default());
+    assert_eq!(runs, vec![run]);
+}
+
+#[test]
+fn runs_both_paths_hold_are_kept_once_however_many_joins_follow() {
+    // Once, along a chain of joins: kept twice, a run doubles at each join after.
+    let run = zeros_to(joined(2, R5));
+    let zone = Zone::default();
+    let mut runs: Runs = Arc::new(vec![run.clone(), run.clone()]);
+    for _ in 0..8 {
+        let other: Runs = Arc::new((*runs).clone());
+        runs = joined_runs([&runs, &other], &[], [&zone, &zone], Merge::Join);
+    }
+    assert_eq!(*runs, vec![run]);
 }
 
 /// The effects a one-function program's body shows.
