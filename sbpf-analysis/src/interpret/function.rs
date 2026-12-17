@@ -198,7 +198,7 @@ pub fn analyze_function<'a, O: Observer>(
     FnInfo {
         facts: observer.finish(),
         calls: calls_given,
-        loops: loops::natural_loops(code, stops, entry, &cfg.reached),
+        loops: loops::natural_loops(&cfg),
         // By the result that tells exits apart, if one does (`effects::Returns::of_exits`).
         returns: Returns::of_exits(&exits),
         body_effects: body_effects(&compared, &written, code.model_alu),

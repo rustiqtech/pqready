@@ -1,36 +1,24 @@
 //! Loops in a function's control flow: natural loops, found from dominators.
 
-use crate::sbpf::{self, Code, Stops};
+use crate::flow::blocks::Blocks;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The natural loops of the function at `entry`, among its `reached` instructions, execution not
-/// going on after the calls in `stops`: each loop's header and body. Backward edges to one header
-/// form one loop. A cycle that can be entered at more than one point (irreducible control flow)
-/// has no header and is not a loop here.
-pub fn natural_loops(
-    code: &Code,
-    stops: &Stops,
-    entry: usize,
-    reached: &BTreeSet<usize>,
-) -> BTreeMap<usize, BTreeSet<usize>> {
-    let mut succs: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
-    let mut out = Vec::new();
-    for &i in reached {
-        sbpf::successors(code, stops, i, &mut out);
-        succs.insert(
-            i,
-            out.iter()
-                .copied()
-                .filter(|n| reached.contains(n))
-                .collect(),
-        );
-    }
-    let order = reverse_postorder(entry, &succs);
+/// The natural loops of a function, from its basic blocks (`cfg`): each loop's header and body, as
+/// instructions. Backward edges to one header form one loop. A cycle that can be entered at more
+/// than one point (irreducible control flow) has no header and is not a loop here.
+///
+/// Worked out over blocks rather than instructions, as it comes to the same: a header is where a
+/// block starts, as an instruction with one predecessor cannot dominate it, and a body holds whole
+/// blocks, each instruction in it reaching the backward edge through the rest of its block.
+pub fn natural_loops(cfg: &Blocks) -> BTreeMap<usize, BTreeSet<usize>> {
+    let blocks = &cfg.blocks;
+    // The blocks are in reverse postorder already.
+    let order: Vec<usize> = (0..blocks.len()).collect();
     let mut preds: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
-    for &i in &order {
-        for &n in &succs[&i] {
-            preds.entry(n).or_default().push(i);
+    for (b, block) in blocks.iter().enumerate() {
+        for &n in &block.succs {
+            preds.entry(n).or_default().push(b);
         }
     }
     let idom = immediate_dominators(&order, &preds);
@@ -44,9 +32,10 @@ pub fn natural_loops(
         }
     };
 
+    // By header block, the blocks of the body.
     let mut loops: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-    for &n in &order {
-        for &h in succs[&n].iter().filter(|&&h| dominates(h, n)) {
+    for n in order {
+        for &h in blocks[n].succs.iter().filter(|&&h| dominates(h, n)) {
             // The body: the header, and everything that reaches the backward edge without
             // passing through the header.
             let body = loops.entry(h).or_insert_with(|| BTreeSet::from([h]));
@@ -58,7 +47,11 @@ pub fn natural_loops(
             }
         }
     }
+    let instrs = |b: &usize| blocks[*b].instrs.iter().copied();
     loops
+        .into_iter()
+        .map(|(h, body)| (blocks[h].instrs[0], body.iter().flat_map(instrs).collect()))
+        .collect()
 }
 
 /// Nodes (instructions, or blocks by leading instruction) reachable from `entry`, each after all
@@ -87,7 +80,7 @@ pub fn reverse_postorder(entry: usize, succs: &FxHashMap<usize, Vec<usize>>) -> 
     post
 }
 
-/// Each instruction's immediate dominator, the entry being its own: Cooper, Harvey and Kennedy,
+/// Each node's immediate dominator, the entry being its own: Cooper, Harvey and Kennedy,
 /// "A Simple, Fast Dominance Algorithm" (2001).
 fn immediate_dominators(
     order: &[usize],
@@ -130,7 +123,10 @@ fn immediate_dominators(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sbpf::{self, Code, Stops};
+    use crate::{
+        flow::blocks,
+        sbpf::{self, Code, Stops},
+    };
 
     fn instr(opc: u8, dst: u8, off: i16, imm: i32) -> [u8; 8] {
         let mut b = [0u8; 8];
@@ -146,8 +142,7 @@ mod tests {
 
     fn loops_of(prog: &[[u8; 8]]) -> BTreeMap<usize, BTreeSet<usize>> {
         let code = Code::decode(&prog.concat(), 0, 0);
-        let all: BTreeSet<usize> = (0..code.instrs.len()).collect();
-        natural_loops(&code, &Stops::default(), 0, &all)
+        natural_loops(&blocks::blocks(&code, &Stops::default(), &|_| false, 0))
     }
 
     fn body(idxs: &[usize]) -> BTreeSet<usize> {

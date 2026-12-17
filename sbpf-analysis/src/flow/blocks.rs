@@ -21,12 +21,10 @@ pub struct Block {
     pub entered_backward: bool,
 }
 
-/// One function's basic blocks.
+/// One function's basic blocks: those reached from the entry.
 pub struct Blocks {
     /// The blocks by position, in reverse postorder: the entry's first.
     pub blocks: Vec<Block>,
-    /// The instructions reached from the entry.
-    pub reached: BTreeSet<usize>,
 }
 
 /// The basic blocks of the function entered at `entry`, execution not going on after the calls in
@@ -97,10 +95,7 @@ pub fn blocks(
     for n in backward {
         blocks[n].entered_backward = true;
     }
-    Blocks {
-        blocks,
-        reached: succs.into_keys().collect(),
-    }
+    Blocks { blocks }
 }
 
 #[cfg(test)]
@@ -147,7 +142,6 @@ mod tests {
             &code(&[(MOV, 0), (JEQ, 2), (MOV, 0), (JA, -4), (EXIT, 0)]),
             0,
         );
-        assert_eq!(b.reached, (0..5).collect());
         // The loop header 0..=1 first, then either branch; the back edge is the only edge to an
         // earlier block.
         assert_eq!(instrs(&b)[0], [0, 1]);
@@ -178,7 +172,6 @@ mod tests {
         // 0 ja +1 → 2; 1 exit (not reached); 2 exit.
         let b = blocks_of(&code(&[(JA, 1), (EXIT, 0), (EXIT, 0)]), 0);
         assert_eq!(instrs(&b), [vec![0, 2]]);
-        assert_eq!(b.reached, [0, 2].into());
     }
 
     #[test]
