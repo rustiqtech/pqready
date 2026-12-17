@@ -5,10 +5,10 @@
 use crate::{
     domain::{
         closed::{Place, RawCall, Val},
+        const_set::ConstSet,
         join::{Join, Merge},
         offset::Offset,
         pointers::Pointers,
-        value::ConstSet,
     },
     observe::snapshots::AtCall,
     program::regions::{self, DataRegion},

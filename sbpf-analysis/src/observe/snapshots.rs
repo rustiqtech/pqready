@@ -6,8 +6,8 @@
 use crate::{
     domain::{
         closed::{Place, RawCall, Val, consts},
+        const_set::ConstSet,
         offset::Offset,
-        value::ConstSet,
     },
     effects::{Effects, summaries::at_call},
     interpret::{

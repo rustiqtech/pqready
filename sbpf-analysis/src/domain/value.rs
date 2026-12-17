@@ -4,17 +4,15 @@
 
 use crate::domain::{
     closed::{Place, Val, consts},
+    const_set::ConstSet,
     offset::Offset,
     symbolic::{Affine, Base, Ident, Sym, Term, Var},
     zone::Zone,
 };
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// Larger constant sets collapse to unknown.
 pub const MAX_SET: usize = 16;
-
-pub type ConstSet = BTreeSet<i64>;
 
 /// What a location holds, as a function's state follows it: which value it is (`symbolic::Ident`),
 /// where known, and the constants it may be, where they are few (`MAX_SET`), or else those it is

@@ -143,9 +143,9 @@ mod tests {
     use crate::{
         domain::{
             closed::{Place, RawCall, Val},
+            const_set::ConstSet,
             offset::Offset,
             pointers::Pointers,
-            value::ConstSet,
         },
         effects::{
             memory::{ArgMemory, Len},

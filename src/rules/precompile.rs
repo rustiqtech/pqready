@@ -3,7 +3,7 @@
 use memchr::memmem;
 use pqready_schema::Confidence;
 use sbpf_analysis::{
-    domain::{closed::Place, offset::Offset, value::ConstSet},
+    domain::{closed::Place, const_set::ConstSet, offset::Offset},
     effects::{
         self,
         memory::{ArgMemory, Len, Memory, keys_at},
@@ -328,7 +328,7 @@ pub fn region_facts(id: &LocatedId, range: &RangeSnapshots, regions: &[DataRegio
             .count();
 
         let operands = fs.jumps.values().chain(fs.xors.values()).flatten();
-        let seen_chunks: BTreeSet<i64> = operands
+        let seen_chunks: ConstSet = operands
             .filter_map(|[a, b]| match (a, b) {
                 (Some(c), None) | (None, Some(c)) => Some(c),
                 _ => None,
@@ -359,7 +359,7 @@ pub fn region_facts(id: &LocatedId, range: &RangeSnapshots, regions: &[DataRegio
         referencing.extend(
             fs.lddws
                 .iter()
-                .filter(|(_, a)| addresses.contains(*a))
+                .filter(|(_, a)| addresses.contains(a))
                 .map(|(i, _)| *i),
         );
         referencing.extend(
@@ -533,9 +533,9 @@ mod tests {
     use sbpf_analysis::{
         domain::{
             closed::{RawCall, Val},
+            const_set::ConstSet,
             offset::Offset,
             pointers::Pointers,
-            value::ConstSet,
         },
         effects::{
             Effects, MayEffect,

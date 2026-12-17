@@ -4,11 +4,12 @@
 
 use crate::{
     domain::{
+        const_set::ConstSet,
         offset::Offset,
         pointers::Pointers,
         runs::{Held, Run, Runs, forget_bytes, held_by, insert_run},
         symbolic::{Affine, Base, Def, Ident, Loc, Sym, Term, Var},
-        value::{ConstSet, Equalities, Value, added, names_one, offset_in},
+        value::{Equalities, Value, added, names_one, offset_in},
     },
     effects::{
         Effects,
@@ -249,9 +250,11 @@ pub(super) fn called(
     call_forgets(&mut forgotten, callee, st);
     match call {
         Some(Call::Syscall { .. }) => {}
-        _ => Reg::changed_by_internal_call().for_each(|r| forgotten.regs[r] = Value::default()),
+        _ => {
+            Reg::changed_by_internal_call().for_each(|r| forgotten.regs_mut()[r] = Value::default())
+        }
     }
-    forgotten.regs[R0] = Value {
+    forgotten.regs_mut()[R0] = Value {
         ident: computed(at, R0),
         ..Value::default()
     };
@@ -282,8 +285,8 @@ pub(super) fn called(
                 },
             };
             match result {
-                Some(ResultAt::R0) if constant.is_some() => out.regs[R0] = held,
-                Some(ResultAt::R0) => out.regs[R0].excluded = held.excluded,
+                Some(ResultAt::R0) if constant.is_some() => out.regs_mut()[R0] = held,
+                Some(ResultAt::R0) => out.regs_mut()[R0].excluded = held.excluded,
                 Some(ResultAt::Memory(m)) => {
                     let to = m
                         .offset
@@ -327,12 +330,14 @@ pub(super) fn transfer(
         None => (R0, false, false),
     };
     match i.opc {
-        sbpf::OP_LDDW if writable => out.regs[d] = Value::number(i.imm64),
-        sbpf::OP_MOV64_IMM if writable => out.regs[d] = Value::number(i64::from(i.imm)),
-        sbpf::OP_MOV32_IMM if writable => out.regs[d] = Value::number(i64::from(i.imm as u32)),
-        sbpf::OP_MOV64_REG if writable => out.regs[d] = value(i.src),
+        sbpf::OP_LDDW if writable => out.regs_mut()[d] = Value::number(i.imm64),
+        sbpf::OP_MOV64_IMM if writable => out.regs_mut()[d] = Value::number(i64::from(i.imm)),
+        sbpf::OP_MOV32_IMM if writable => {
+            out.regs_mut()[d] = Value::number(i64::from(i.imm as u32))
+        }
+        sbpf::OP_MOV64_REG if writable => out.regs_mut()[d] = value(i.src),
         sbpf::OP_MOV32_REG if writable => {
-            out.regs[d] = match value(i.src).consts {
+            out.regs_mut()[d] = match value(i.src).consts {
                 Some(set) => Value::one_of(set.iter().map(|&c| i64::from(c as u32)).collect()),
                 None => Value::default(),
             }
@@ -341,20 +346,20 @@ pub(super) fn transfer(
         // 64-bit add/sub; the 32-bit immediate is sign-extended (sbpf interpreter: `i.imm as
         // u64` with a sign-extended imm).
         sbpf::OP_ADD64_IMM if writable && model_alu => {
-            out.regs[d] = st.regs[d].plus(i64::from(i.imm))
+            out.regs_mut()[d] = st.regs[d].plus(i64::from(i.imm))
         }
         // r10 too: with dynamic stack frames (SBPF V1 and V2 only, SIMD-0166), a function moves its
         // own frame pointer. Source: sbpf `program.rs`, `manual_stack_frame_bump`.
         sbpf::OP_ADD64_IMM if fp && model_alu => {
-            out.regs[R10] = st.regs[R10].plus(i64::from(i.imm))
+            out.regs_mut()[R10] = st.regs[R10].plus(i64::from(i.imm))
         }
         sbpf::OP_SUB64_IMM if writable && model_alu => {
-            out.regs[d] = st.regs[d].plus(-i64::from(i.imm))
+            out.regs_mut()[d] = st.regs[d].plus(-i64::from(i.imm))
         }
         // Not modelled (V2): stack offsets after this would be wrong, so drop the frame pointer.
-        sbpf::OP_ADD64_IMM if fp => out.regs[R10] = Value::default(),
+        sbpf::OP_ADD64_IMM if fp => out.regs_mut()[R10] = Value::default(),
         sbpf::OP_ADD64_REG if writable && model_alu => {
-            out.regs[d] = added(&st.regs[d], &value(i.src))
+            out.regs_mut()[d] = added(&st.regs[d], &value(i.src))
         }
         // A comparison of two values loaded (see `State::compare`).
         opc if sbpf::is_cond_jump(opc) => {
@@ -386,7 +391,7 @@ pub(super) fn transfer(
                 OP_LSH64_IMM => (0..63).contains(&i.imm).then(|| 1_i64 << i.imm),
                 _ => None,
             };
-            out.regs[d] = match (opc, factor) {
+            out.regs_mut()[d] = match (opc, factor) {
                 (OP_SUB64_REG, _) => Value {
                     ident: st.regs[d]
                         .affine()
@@ -433,15 +438,15 @@ pub(super) fn transfer(
             let at = value(i.src)
                 .address()
                 .and_then(|a| a.plus(i64::from(i.off)));
-            out.regs[d] = at.map_or(Value::default(), |a| st.load(a, size));
+            out.regs_mut()[d] = at.map_or(Value::default(), |a| st.load(a, size));
         }
-        _ if writable => out.regs[d] = Value::default(),
+        _ if writable => out.regs_mut()[d] = Value::default(),
         _ => {}
     }
     // Every class but stores and jumps sets its destination.
     let sets_register = model_alu && matches!(i.opc & 0x07, 0x00 | 0x01 | 0x04 | 0x07);
     if writable && sets_register && out.regs[d].ident.is_none() {
-        out.regs[d].ident = computed(d);
+        out.regs_mut()[d].ident = computed(d);
     }
     smallvec::smallvec![out]
 }

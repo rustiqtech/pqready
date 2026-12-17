@@ -2,7 +2,7 @@
 //! function's own state resolved away; and what a call is given, so (`RawCall`).
 
 use crate::{
-    domain::{offset::Offset, pointers::Pointers, value::ConstSet},
+    domain::{const_set::ConstSet, offset::Offset, pointers::Pointers},
     sbpf::registers::{Reg, Regs},
 };
 use imbl::OrdMap;

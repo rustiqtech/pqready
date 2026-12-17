@@ -3,7 +3,7 @@
 //! constants a register holds at a call, resolved through them (`Analysis::constants_at_call`).
 
 use crate::{
-    domain::value::ConstSet,
+    domain::const_set::ConstSet,
     effects::{
         Effects, MustEffect,
         returns::Returns,

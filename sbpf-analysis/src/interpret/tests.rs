@@ -2,12 +2,13 @@ use crate::sbpf::registers::*;
 use crate::{
     domain::{
         closed::{Place, Slots, Val, consts},
+        const_set::ConstSet,
         join::Merge,
         offset::Offset,
         pointers::Pointers,
         runs::{Held, Run, Runs, forget_write, insert_run},
         symbolic::{Affine, Base, Def, Ident, Loc, Sym, Term, Var},
-        value::{ConstSet, Value},
+        value::Value,
         zone::Zone,
     },
     effects::{
@@ -1519,7 +1520,7 @@ fn value(v: &Val) -> Value {
 /// A state with `regs` set (register, value), the rest unknown, and `slots` known.
 fn state(regs: &[(Reg, Val)], slots: &[(i64, Val)]) -> State {
     let mut st = State {
-        regs: Regs::default(),
+        regs: Arc::default(),
         frame: slots
             .iter()
             .map(|&(offset, ref v)| (Slot { offset, width: 8 }, value(v)))
@@ -1529,7 +1530,7 @@ fn state(regs: &[(Reg, Val)], slots: &[(i64, Val)]) -> State {
         zone: Zone::default(),
     };
     for (reg, v) in regs {
-        st.regs[*reg] = value(v);
+        st.regs_mut()[*reg] = value(v);
     }
     st
 }
@@ -1706,8 +1707,8 @@ fn a_state_coming_back_to_a_block_drops_what_names_its_symbols() {
     // A state reaching block 3 again: r2 is 1 past r1's value when it last came there.
     let here = joined(3, R1);
     let mut st = state(&[], &[]);
-    st.regs[R2] = Value::of(Ident::Affine(Affine::sym(here).plus(1).unwrap()));
-    st.regs[R4] = Value::number(7);
+    st.regs_mut()[R2] = Value::of(Ident::Affine(Affine::sym(here).plus(1).unwrap()));
+    st.regs_mut()[R4] = Value::number(7);
     st.zone.add(Var::Sym(here), Var::Zero, 9);
     let mut states = States::default();
     assert!(states.add(&st, Merge::Join, 3));
@@ -1777,9 +1778,9 @@ fn a_value_computed_and_bounded_on_no_path_gets_no_symbol() {
         Value::of(Ident::Affine(Affine::sym(sym)))
     };
     let mut one = state(&[], &[]);
-    one.regs[R3] = computed(10);
+    one.regs_mut()[R3] = computed(10);
     let mut other = state(&[], &[]);
-    other.regs[R3] = computed(20);
+    other.regs_mut()[R3] = computed(20);
     assert!(one.merge(&other, Merge::Join, 6));
     assert_eq!(one.regs[R3], Value::default());
 }

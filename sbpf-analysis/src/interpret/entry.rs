@@ -3,10 +3,7 @@
 
 use crate::{
     domain::{
-        closed::Val,
-        offset::Offset,
-        pointers::Pointers,
-        value::{ConstSet, MAX_SET},
+        closed::Val, const_set::ConstSet, offset::Offset, pointers::Pointers, value::MAX_SET,
     },
     interpret::function::FnInfo,
     sbpf::{

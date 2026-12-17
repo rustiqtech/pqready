@@ -4,6 +4,7 @@
 
 use crate::{
     domain::{
+        const_set::ConstSet,
         join::Merge,
         offset::Offset,
         runs::{
@@ -11,9 +12,7 @@ use crate::{
             trimmed,
         },
         symbolic::{Affine, Base, Def, Ident, Loc, Sym, Term, Var},
-        value::{
-            ConstSet, Equalities, MAX_SET, Value, joined_excluded, names_one, offset_in, part_of,
-        },
+        value::{Equalities, MAX_SET, Value, joined_excluded, names_one, offset_in, part_of},
         zone::{Zone, proves},
     },
     effects::{
@@ -57,9 +56,12 @@ pub(crate) fn push_new<T: PartialEq>(seen: &mut PerState<T>, x: T) {
 /// A write through one base forgets every run through another (`forget_write`), as the bases may
 /// be one memory; what an equality proves is no write, and keeps them (`State::learn`), so the
 /// store's runs may be through several bases, each saying what its memory holds.
+///
+/// The registers are shared, as the runs are: a state is cloned and moved at every step, and most
+/// steps write one register or none.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct State {
-    pub(crate) regs: Regs<Value>,
+    pub(crate) regs: Arc<Regs<Value>>,
     pub(crate) frame: Frame,
     pub(super) store: Runs,
     pub(super) compared: Runs,
@@ -90,6 +92,11 @@ pub(super) fn slot_at(a: Affine, width: u8) -> Option<Slot> {
 }
 
 impl State {
+    /// The registers, to write: copied first where another state shares them.
+    pub(super) fn regs_mut(&mut self) -> &mut Regs<Value> {
+        Arc::make_mut(&mut self.regs)
+    }
+
     /// The value in the 8-byte frame slot at address `a`, if it is one at a known offset.
     pub(super) fn slot(&self, a: Affine) -> Option<&Value> {
         self.frame.get(&slot_at(a, 8)?)
@@ -240,7 +247,7 @@ impl State {
             };
             for r in Reg::all() {
                 if same(&self.regs[r]) || holding.contains(&r) {
-                    narrowed(&mut self.regs[r])?;
+                    narrowed(&mut self.regs_mut()[r])?;
                 }
             }
             let slots: Vec<Slot> = self
@@ -346,12 +353,8 @@ impl State {
                     .collect(),
             )
         };
-        let mut regs = self.regs.clone();
-        for r in Reg::all() {
-            regs[r] = earlier(&self.regs[r]);
-        }
         Cow::Owned(State {
-            regs,
+            regs: Arc::new(self.regs.map(earlier)),
             frame: self.frame.iter().map(|(&k, v)| (k, earlier(v))).collect(),
             store: runs(&self.store),
             compared: runs(&self.compared),
@@ -375,8 +378,12 @@ impl State {
                 v.equal_when_zero = Equalities::default();
             }
         };
+        let stale =
+            |v: &Value| v.ident.is_some_and(Ident::is_earlier) || v.named().any(|s| s.earlier);
         for r in Reg::all() {
-            fresh(&mut self.regs[r]);
+            if stale(&self.regs[r]) {
+                fresh(&mut self.regs_mut()[r]);
+            }
         }
         let earlier: Vec<Slot> = self
             .frame
@@ -580,7 +587,7 @@ impl State {
             Merge::Widen => mine.widened(&mine.join(&theirs)),
         };
         let merged = State {
-            regs,
+            regs: Arc::new(regs),
             frame,
             store,
             compared,

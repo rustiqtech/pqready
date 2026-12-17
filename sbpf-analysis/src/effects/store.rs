@@ -2,10 +2,7 @@
 //! or copies of memory it is given; met over its returns.
 
 use crate::{
-    domain::{
-        offset::Offset,
-        value::{ConstSet, MAX_SET},
-    },
+    domain::{const_set::ConstSet, offset::Offset, value::MAX_SET},
     effects::memory::{ArgMemory, ArgStart, Len},
 };
 use imbl::OrdMap;

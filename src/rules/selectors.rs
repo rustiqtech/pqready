@@ -5,7 +5,7 @@
 //! any path yields a non-constant value, the site's selector is unknown.
 
 use crate::rules::syscalls::by_name;
-use sbpf_analysis::{domain::value::ConstSet, interpret::range::Analysis, sbpf::registers::R1};
+use sbpf_analysis::{domain::const_set::ConstSet, interpret::range::Analysis, sbpf::registers::R1};
 
 /// Whether a call to the syscall `name` is given a selector.
 pub fn takes_selector(name: &str) -> bool {

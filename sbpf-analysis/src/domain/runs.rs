@@ -4,9 +4,10 @@
 
 use crate::{
     domain::{
+        const_set::ConstSet,
         offset::Offset,
         symbolic::{Affine, Base, Ident, Sym, Term},
-        value::{ConstSet, MAX_SET, Value, part_of},
+        value::{MAX_SET, Value, part_of},
         zone::{Zone, hull, proves},
     },
     effects::memory::{ArgMemory, ArgStart, Len},

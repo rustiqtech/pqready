@@ -2,7 +2,7 @@
 //! that tells its returns apart.
 
 use crate::{
-    domain::value::{ConstSet, MAX_SET},
+    domain::{const_set::ConstSet, value::MAX_SET},
     effects::{
         memory::{ArgMemory, Len},
         store::{Contents, PartialStore, met},

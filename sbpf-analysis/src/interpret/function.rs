@@ -33,6 +33,7 @@ use crate::{
 use imbl::OrdMap;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// One function analysed: what its observer recorded (`facts`), and what the analysis keeps.
 #[derive(Debug)]
@@ -63,7 +64,7 @@ pub(super) fn entry_state() -> State {
     }
     regs[R10] = Value::of(Ident::Affine(Affine::of(Base::Frame)));
     State {
-        regs,
+        regs: Arc::new(regs),
         frame: OrdMap::new(),
         store: Runs::default(),
         compared: Runs::default(),

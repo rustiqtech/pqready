@@ -3,9 +3,9 @@ use crate::sbpf::registers::*;
 use crate::{
     domain::{
         closed::{Place, Val},
+        const_set::ConstSet,
         offset::Offset,
         pointers::Pointers,
-        value::ConstSet,
     },
     effects::{
         memory::{ArgStart, Len},
