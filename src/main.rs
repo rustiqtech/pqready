@@ -79,8 +79,7 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
         /// MiB the programs being scanned may be expected to need together (see
-        /// `schedule::EXPECTED_BYTES_PER_ELF_BYTE`); by default, three quarters of the memory
-        /// available at the start.
+        /// `schedule::EXPECTED_BYTES_PER_ELF_BYTE`); by default, the memory available at the start.
         #[arg(long)]
         memory: Option<u64>,
     },
@@ -466,7 +465,7 @@ fn scan_all(raw: &Path, out: &Path, memory_mib: Option<u64>) -> Result<()> {
     unique.sort_by_key(|&(i, size)| (std::cmp::Reverse(size), i));
     let budget = match memory_mib {
         Some(mib) => mib << 20,
-        None => schedule::available_memory()? / 4 * 3,
+        None => schedule::available_memory()?,
     };
     let workers = rayon::current_num_threads();
     eprintln!(
