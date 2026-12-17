@@ -12,13 +12,20 @@ use crate::{
         returns::{Exit, ResultAt},
         store::{Contents, merged_runs, met},
         summaries::{grown, settle, settle_writes},
-        syscalls::syscall_effects,
     },
-    interpret::snapshot::{AtCall, FnSnapshots},
+    observe::snapshots::{AtCall, FnSnapshots},
     sbpf::{Call, Calls},
+    semantics::Semantics,
 };
 use Val::Entry;
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
+
+/// A syscall's effects, by Agave's semantics.
+fn syscall_effects(name: &str) -> &'static Effects {
+    static AGAVE: LazyLock<Semantics> = LazyLock::new(Semantics::agave_default);
+    AGAVE.syscall(name)
+}
 
 impl Returns {
     /// What memory holds at every return, where it is the same whatever the result.

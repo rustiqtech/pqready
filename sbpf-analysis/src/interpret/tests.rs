@@ -17,24 +17,88 @@ use crate::{
         store::{Contents, PartialStore},
     },
     interpret::{
-        function::{analyze_function, block_states, effects_at, entry_state},
+        function::{FnInfo, analyze_function, block_states, effects_at, entry_state},
         joined::derived,
-        range::{RangeResult, analyze_range},
-        snapshot::{PerState, Store, one},
-        state::{MAX_STATES, Slot, State, States},
+        range::{Summaries, analyze_range},
+        state::{MAX_STATES, PerState, Slot, State, States, one},
         transfer::{refined, transfer},
     },
+    observe::snapshots::{FnSnapshots, RangeSnapshots, RawSnapshots, Snapshots, Store},
     sbpf::{
-        self, Code, OP_OR64_REG, OP_XOR64_REG, RelocCalls, Stops, classify_calls,
+        self, Call, Calls, Code, OP_OR64_REG, OP_XOR64_REG, RelocCalls, Stops, classify_calls,
         syscalls::{hash_table, syscall_hash},
     },
+    semantics::Semantics,
     testing::{LDXDW, STXDW, call_to, exit, instr, lddw, memcmp_in_a_loop, mov, syscall},
 };
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 const CURVE: &str = "sol_curve_group_op";
+
+/// Agave's syscalls, as the scan takes them.
+static AGAVE: LazyLock<Semantics> = LazyLock::new(Semantics::agave_default);
+
+/// A syscall call site, as the analysis finds it.
+#[derive(Debug)]
+struct Site {
+    name: String,
+    /// Whether a function reachable from the roots reaches it.
+    reachable: bool,
+    /// The constants r1 holds there (`Analysis::constants_at_call`).
+    r1: Option<ConstSet>,
+}
+
+/// An executable range analysed with `Snapshots`, as these tests read it.
+struct RangeResult {
+    snapshots: BTreeMap<usize, FnSnapshots>,
+    effects: BTreeMap<usize, Effects>,
+    summaries: Summaries,
+    /// Every syscall call site, in code order.
+    sites: Vec<Site>,
+}
+
+/// `code`, whose calls are `calls`, analysed from `roots` with `Snapshots`.
+fn analyzed(code: &Code, calls: &Calls, roots: &BTreeSet<usize>) -> RangeResult {
+    let analysis = analyze_range(code, calls, roots, &AGAVE, &|| Snapshots::new(code, calls));
+    let syscalls: BTreeMap<usize, &String> = calls
+        .iter()
+        .filter_map(|(&idx, call)| match call {
+            Call::Syscall { name, .. } => Some((idx, name)),
+            _ => None,
+        })
+        .collect();
+    let sites = syscalls
+        .into_iter()
+        .map(|(idx, name)| Site {
+            name: name.clone(),
+            reachable: analysis.reaches_call(idx),
+            r1: analysis.constants_at_call(idx, R1),
+        })
+        .collect();
+    let range = RangeSnapshots::of(code, calls, &AGAVE, &analysis);
+    RangeResult {
+        snapshots: range.snapshots,
+        effects: range.effects,
+        summaries: analysis.summaries,
+        sites,
+    }
+}
+
+/// The function entered at 0 in `code`, analysed alone with `Snapshots`, no callee's effects known.
+fn function(code: &Code, calls: &Calls) -> FnInfo<RawSnapshots> {
+    let observer = Snapshots::new(code, calls);
+    analyze_function(
+        code,
+        calls,
+        &Stops::default(),
+        0,
+        &AGAVE,
+        &|_| None,
+        observer,
+    )
+}
 
 fn run(prog: &[[u8; 8]], root_slots: &[usize]) -> RangeResult {
     let text: Vec<u8> = prog.concat();
@@ -45,14 +109,14 @@ fn run(prog: &[[u8; 8]], root_slots: &[usize]) -> RangeResult {
         .iter()
         .map(|s| code.idx_at_slot(*s as i64).unwrap())
         .collect();
-    analyze_range(&code, &calls, &roots)
+    analyzed(&code, &calls, &roots)
 }
 
 fn selectors_of(r: &RangeResult) -> Vec<Option<Vec<i64>>> {
     r.sites
         .iter()
         .filter(|s| s.name == CURVE)
-        .map(|s| s.selectors.as_ref().map(|x| x.iter().copied().collect()))
+        .map(|s| s.r1.as_ref().map(|x| x.iter().copied().collect()))
         .collect()
 }
 
@@ -175,7 +239,7 @@ fn unreachable_site_is_flagged() {
     let r = run(&prog, &[0]);
     let site = r.sites.iter().find(|s| s.name == CURVE).unwrap();
     assert!(!site.reachable);
-    assert_eq!(site.selectors, None);
+    assert_eq!(site.r1, None);
 }
 
 #[test]
@@ -197,13 +261,13 @@ fn lddw_is_two_slots_and_jump_targets_count_them() {
     let code = Code::decode(&text, 0, 0);
     assert_eq!(code.instrs.len(), 6);
     let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
-    let r = analyze_range(&code, &calls, &BTreeSet::from([0]));
+    let r = analyzed(&code, &calls, &BTreeSet::from([0]));
     // jump from slot 2 skips slot 3 and lands on slot 4 (r1 = 2): both paths give 2
     assert_eq!(selectors_of(&r), vec![Some(vec![2])]);
 }
 
 #[test]
-fn unknown_hash_and_indirect_calls_are_counted() {
+fn unknown_hash_and_indirect_calls_are_told_apart() {
     let prog = [
         instr(
             sbpf::OP_CALL,
@@ -215,9 +279,11 @@ fn unknown_hash_and_indirect_calls_are_counted() {
         instr(sbpf::OP_CALLX, 0, 2, 0, 0),
         exit(),
     ];
-    let r = run(&prog, &[0]);
-    assert_eq!(r.unresolved.len(), 1);
-    assert_eq!(r.indirect_calls, 1);
+    let code = Code::decode(&prog.concat(), 0, 0);
+    let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
+    let hash = syscall_hash("sol_future_syscall");
+    assert_eq!(calls[&0], Call::Unresolved(hash));
+    assert_eq!(calls[&1], Call::Indirect);
 }
 
 /// r1 at a curve call appended after `prog`, with add/sub modelled or not.
@@ -228,11 +294,8 @@ fn r1_with(prog: &[[u8; 8]], model_alu: bool) -> Option<Vec<i64>> {
     let mut code = Code::decode(&text, 0, 0);
     code.model_alu = model_alu;
     let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
-    let r = analyze_range(&code, &calls, &BTreeSet::from([0]));
-    r.sites[0]
-        .selectors
-        .as_ref()
-        .map(|s| s.iter().copied().collect())
+    let r = analyzed(&code, &calls, &BTreeSet::from([0]));
+    r.sites[0].r1.as_ref().map(|s| s.iter().copied().collect())
 }
 
 /// A typical synthetic address (section 4, offset 0x100): above 32 bits.
@@ -312,8 +375,8 @@ fn r1_behind_jmp32(jmp32: bool) -> Option<Val> {
     code.model_alu = true;
     code.jmp32 = jmp32;
     let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
-    let info = analyze_function(&code, &calls, &Stops::default(), 0, &|_| None);
-    info.raw.calls.get(&3).map(|c| one(c).regs[R1].clone())
+    let info = function(&code, &calls);
+    info.calls.get(&3).map(|c| one(c).regs[R1].clone())
 }
 
 #[test]
@@ -334,7 +397,7 @@ fn snaps(prog: &[[u8; 8]], root_slots: &[usize], model_alu: bool) -> (Code, Rang
         .iter()
         .map(|s| code.idx_at_slot(*s as i64).unwrap())
         .collect();
-    let r = analyze_range(&code, &calls, &roots);
+    let r = analyzed(&code, &calls, &roots);
     (code, r)
 }
 
@@ -552,9 +615,9 @@ fn raw_states_before_last(prog: &[[u8; 8]], reg: Reg) -> Vec<Val> {
     let mut code = Code::decode(&text, 0, 0);
     code.model_alu = true;
     let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
-    let info = analyze_function(&code, &calls, &Stops::default(), 0, &|_| None);
+    let info = function(&code, &calls);
     let last = code.instrs.len() - 1;
-    info.raw.calls[&last]
+    info.calls[&last]
         .iter()
         .map(|c| c.regs[reg].clone())
         .collect()
@@ -603,8 +666,8 @@ fn unmodelled_frame_pointer_move_loses_stack_addresses() {
     let mut code = Code::decode(&text, 0, 0);
     code.model_alu = false;
     let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
-    let info = analyze_function(&code, &calls, &Stops::default(), 0, &|_| None);
-    assert_eq!(one(&info.raw.calls[&2]).regs[R1], Val::Unknown);
+    let info = function(&code, &calls);
+    assert_eq!(one(&info.calls[&2]).regs[R1], Val::Unknown);
 }
 
 #[test]
@@ -632,9 +695,9 @@ fn stores_to_the_stack_record_stack_addresses() {
     let mut code = Code::decode(&text, 0, 0);
     code.model_alu = true;
     let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
-    let info = analyze_function(&code, &calls, &Stops::default(), 0, &|_| None);
+    let info = function(&code, &calls);
     assert_eq!(
-        *one(&info.raw.stores[&2]),
+        *one(&info.facts.stores[&2]),
         (Val::Stack(Offset::at(-48)), Val::Stack(Offset::at(-32)), 8)
     );
 }
@@ -664,9 +727,7 @@ fn values_loaded_from_places_are_stored_as_loaded() {
     let mut code = Code::decode(&prog.concat(), 0, 0);
     code.model_alu = true;
     let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
-    let stores = analyze_function(&code, &calls, &Stops::default(), 0, &|_| None)
-        .raw
-        .stores;
+    let stores = function(&code, &calls).facts.stores;
     assert_eq!(
         *one(&stores[&1]),
         (
@@ -702,9 +763,7 @@ fn stores_take_register_or_immediate_by_class() {
     let mut code = Code::decode(&prog.concat(), 0, 0);
     code.model_alu = true;
     let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
-    let stores = analyze_function(&code, &calls, &Stops::default(), 0, &|_| None)
-        .raw
-        .stores;
+    let stores = function(&code, &calls).facts.stores;
     let values: Vec<Val> = (1..=4).map(|i| one(&stores[&i]).1.clone()).collect();
     assert_eq!(values, [consts(7), consts(7), consts(5), consts(6)]);
 }
@@ -714,9 +773,9 @@ fn at_last_call(prog: &[[u8; 8]]) -> (Regs<Val>, Slots) {
     let mut code = Code::decode(&prog.concat(), 0, 0);
     code.model_alu = true;
     let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
-    let raw = analyze_function(&code, &calls, &Stops::default(), 0, &|_| None).raw;
+    let info = function(&code, &calls);
     let last = code.instrs.len() - 1;
-    let call = one(&raw.calls[&last]).clone();
+    let call = one(&info.calls[&last]).clone();
     (call.regs, call.slots)
 }
 
@@ -816,8 +875,8 @@ fn a_call_with_unknown_writes_forgets_the_stack_it_is_passed() {
     let mut code = Code::decode(&prog.concat(), 0, 0);
     code.model_alu = true;
     let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
-    let raw = analyze_function(&code, &calls, &Stops::default(), 0, &|_| None).raw;
-    let site = &one(&raw.calls[&8]).regs;
+    let info = function(&code, &calls);
+    let site = &one(&info.calls[&8]).regs;
     assert_eq!(
         [&site[R1], &site[R2]],
         [&consts(7), &Val::Loaded(Place::Frame(Offset::at(-16)), 8)]
@@ -1479,7 +1538,14 @@ fn states_before(prog: &[[u8; 8]], idx: usize) -> Vec<State> {
     let none = |_: usize| None;
     let step = |i: usize, st: &State| {
         let call = calls.get(&i);
-        transfer(i, &code.instrs[i], st, &code, call, effects_at(call, &none))
+        transfer(
+            i,
+            &code.instrs[i],
+            st,
+            &code,
+            call,
+            effects_at(call, &AGAVE, &none),
+        )
     };
     let (cfg, state) = block_states(&code, &Stops::default(), &|_| false, 0, &step);
     let mut out = Vec::new();
@@ -1989,7 +2055,7 @@ fn a_comparison_wrapped_as_slice_inequality_is_recognised() {
     let mut code = Code::decode(&text, 0, 0);
     code.model_alu = true;
     let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
-    let r = analyze_range(&code, &calls, &[0].into());
+    let r = analyzed(&code, &calls, &[0].into());
     // memcmp's comparisons in the caller's terms: r2 bytes.
     let mut returning = compared([R1, R3], Len::Reg(R2));
     returning.insert(MustEffect::Returns(Returns::Always(PartialStore::new())));

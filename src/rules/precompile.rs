@@ -5,20 +5,19 @@ use pqready_schema::Confidence;
 use sbpf_analysis::{
     domain::{closed::Place, offset::Offset, value::ConstSet},
     effects::{
-        self, Effects,
+        self,
         memory::{ArgMemory, Len, Memory, keys_at},
-        summaries::at_call,
     },
-    interpret::snapshot::{AtCall, FnSnapshots},
+    observe::snapshots::{AtCall, FnSnapshots, RangeSnapshots},
     program::regions::DataRegion,
     sbpf::{
-        Call, Calls,
+        Call,
         registers::{R1, R2, R3, Reg, Regs},
     },
     solana::keys,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 const MIN_KEY_LIST_RUN: usize = 20;
 /// Built-in keys besides the ID in a key list on the stack (see `region_facts`). More than code
@@ -233,15 +232,12 @@ impl IdFacts {
     }
 }
 
-/// Facts for `id` in one code region. Called in `report::scan_elf`'s range loop, after
-/// `analyze_range`; `summaries` are its effects (`RangeResult::effects`).
-pub fn region_facts(
-    id: &LocatedId,
-    snapshots: &BTreeMap<usize, FnSnapshots>,
-    calls: &Calls,
-    summaries: &BTreeMap<usize, Effects>,
-    regions: &[DataRegion],
-) -> IdFacts {
+/// Facts for `id` in one code region (`range`). Called in `report::scan_elf`'s range loop, after
+/// `analyze_range`.
+pub fn region_facts(id: &LocatedId, range: &RangeSnapshots, regions: &[DataRegion]) -> IdFacts {
+    let RangeSnapshots {
+        calls, snapshots, ..
+    } = range;
     const REGISTER_PAIRS: [(Reg, Reg); 6] =
         [(R1, R2), (R1, R3), (R2, R1), (R2, R3), (R3, R1), (R3, R2)];
 
@@ -257,9 +253,8 @@ pub fn region_facts(
     let id_bytes = id.bytes();
     let length_32 = ConstSet::from([32]);
     // The argument memory a call compares: `sol_memcmp_`'s, or a comparing function's.
-    let compared_at = |site: &usize| -> Vec<ArgMemory> {
-        effects::compared(at_call(calls, summaries, *site)).collect()
-    };
+    let compared_at =
+        |site: &usize| -> Vec<ArgMemory> { effects::compared(range.effects_at(*site)).collect() };
 
     // The 32-byte entry at frame offset `k` given what a call is given: Some(Some(words)) when
     // all four 8-byte slots hold one known constant, Some(None) when only some do, None when none
@@ -536,19 +531,25 @@ mod tests {
     use super::*;
     use sbpf_analysis::sbpf::registers::*;
     use sbpf_analysis::{
-        domain::{closed::Val, offset::Offset, pointers::Pointers, value::ConstSet},
+        domain::{
+            closed::{RawCall, Val},
+            offset::Offset,
+            pointers::Pointers,
+            value::ConstSet,
+        },
         effects::{
             Effects, MayEffect,
             memory::{ArgMemory, Len, Memory, keys_at},
         },
-        interpret::{
-            range::analyze_range,
-            snapshot::{AtCall, FnSnapshots, RawCall},
-        },
+        interpret::range::analyze_range,
+        observe::snapshots::{AtCall, FnSnapshots, Snapshots},
         program::regions::DataRegion,
         sbpf::{self, Call, Calls, Code, RelocCalls, classify_calls, syscalls::hash_table},
+        semantics::Semantics,
         testing::{LDXDW, STXDW, call_to, exit, instr, lddw, memcmp_in_a_loop, mov},
     };
+
+    use std::collections::BTreeMap;
 
     const ED25519: usize = 0;
     const SYSVAR: usize = 4;
@@ -615,13 +616,15 @@ mod tests {
         compares_at_100: Effects,
     ) -> IdFacts {
         let ids = locate_ids(&[], &[], &decoded_refs());
-        region_facts(
-            &ids[which],
-            &region.0,
-            &region.1,
-            &[(100, compares_at_100)].into(),
-            &[],
-        )
+        let (code, semantics) = (Code::decode(&[], 0, 0), Semantics::agave_default());
+        let range = RangeSnapshots {
+            code: &code,
+            calls: &region.1,
+            semantics: &semantics,
+            snapshots: region.0.clone(),
+            effects: [(100, compares_at_100)].into(),
+        };
+        region_facts(&ids[which], &range, &[])
     }
 
     /// A function comparing the memory of its r1 and r2 over `len` bytes, or the memory behind the
@@ -1180,7 +1183,10 @@ mod tests {
         let mut code = Code::decode(&text, 0, 0);
         code.model_alu = true;
         let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
-        let r = analyze_range(&code, &calls, &[0].into());
+        let semantics = Semantics::agave_default();
+        let snapshots = || Snapshots::new(&code, &calls);
+        let analysis = analyze_range(&code, &calls, &[0].into(), &semantics, &snapshots);
+        let range = RangeSnapshots::of(&code, &calls, &semantics, &analysis);
         let id = LocatedId {
             r: &REFS[1],
             addresses: BTreeSet::new(),
@@ -1188,7 +1194,7 @@ mod tests {
             in_file: false,
         };
         assert_eq!(id.r.name, RefName::Secp256k1Precompile);
-        let facts = region_facts(&id, &r.snapshots, &calls, &r.effects, &[]);
+        let facts = region_facts(&id, &range, &[]);
         assert_eq!(facts.compared_sites, 1);
         assert_eq!(rule_for(&facts, 0), Rule::IdCompared);
     }

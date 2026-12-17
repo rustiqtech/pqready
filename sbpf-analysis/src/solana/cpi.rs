@@ -2,7 +2,7 @@
 //! ID comes from.
 //!
 //! An invoke syscall reads the ID from memory its instruction argument points to (see
-//! `syscall_effects`). A function that passes such memory on from its own arguments has
+//! `semantics`). A function that passes such memory on from its own arguments has
 //! the invocation among its effects, so the ID is read where the memory stops being an argument:
 //! at the call in the function that holds it. Where it is still an argument of a function no call
 //! reaches, the ID comes from outside the code: from the program's input, where that function is
@@ -14,15 +14,14 @@ use crate::{
         offset::Offset,
     },
     effects::{
-        self, Effects,
+        self,
         memory::{ArgMemory, Memory, Start, keys_at, start_at},
-        summaries::at_call,
     },
-    interpret::snapshot::{AtCall, FnSnapshots},
+    observe::snapshots::{AtCall, RangeSnapshots},
     program::regions::DataRegion,
-    sbpf::{Call, Calls, Code, registers::R1},
+    sbpf::{Call, registers::R1},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 /// Where an invoked program's ID comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,19 +51,23 @@ pub struct Invoke {
     pub target: Target,
 }
 
-/// Every place in this code region an invoked program's ID is read: each call whose callee
-/// invokes a program through memory the calling function holds, and each function in `roots`, or
-/// that no call reaches, with an invocation through its arguments among its `summaries`.
+/// Every place in this code region (`range`) an invoked program's ID is read: each call whose
+/// callee invokes a program through memory the calling function holds, and each function in
+/// `roots`, or that no call reaches, with an invocation through its arguments among its effects.
 /// `entrypoint`: the program's entrypoint, where it is in this code region.
 pub fn invokes(
-    code: &Code,
-    snapshots: &BTreeMap<usize, FnSnapshots>,
-    calls: &Calls,
-    summaries: &BTreeMap<usize, Effects>,
+    range: &RangeSnapshots,
     roots: &BTreeSet<usize>,
     entrypoint: Option<usize>,
     regions: &[DataRegion],
 ) -> Vec<Invoke> {
+    let RangeSnapshots {
+        code,
+        calls,
+        snapshots,
+        effects: summaries,
+        ..
+    } = range;
     let address = |idx: usize| code.vaddr_base + 8 * code.instrs[idx].slot as u64;
     let called: BTreeSet<usize> = snapshots
         .values()
@@ -77,8 +80,7 @@ pub fn invokes(
     let mut out = Vec::new();
     for (&entry, fs) in snapshots {
         for (&site, states) in &fs.calls {
-            let invoked: Vec<ArgMemory> =
-                effects::invoked(at_call(calls, summaries, site)).collect();
+            let invoked: Vec<ArgMemory> = effects::invoked(range.effects_at(site)).collect();
             // Each set of paths on which the memory is not passed up to the calling function's
             // callers: it is the caller's own, or the caller cannot tell it apart, which a callee
             // reports as not told apart from there on.
@@ -140,7 +142,7 @@ mod tests {
     use crate::sbpf::registers::*;
     use crate::{
         domain::{
-            closed::{Place, Val},
+            closed::{Place, RawCall, Val},
             offset::Offset,
             pointers::Pointers,
             value::ConstSet,
@@ -149,16 +151,16 @@ mod tests {
             memory::{ArgMemory, Len},
             summaries::summaries,
         },
-        interpret::{
-            range::analyze_range,
-            snapshot::{AtCall, FnSnapshots, RawCall},
-        },
+        interpret::range::analyze_range,
+        observe::snapshots::{FnSnapshots, Snapshots},
         program::regions::DataRegion,
         sbpf::{
             self, Call, Calls, Code, RelocCalls, classify_calls,
             syscalls::{hash_table, syscall_hash},
         },
+        semantics::Semantics,
     };
+    use std::collections::BTreeMap;
 
     const TOKEN: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 
@@ -224,9 +226,28 @@ mod tests {
             bytes: &data,
             address: 0x2000,
         }];
-        let summaries = summaries(&s, &c);
+        let effects = summaries(&s, &c);
         let roots = roots.iter().copied().collect();
-        invokes(&code(), &s, &c, &summaries, &roots, entrypoint, &regions)
+        let (code, semantics) = (code(), Semantics::agave_default());
+        let range = RangeSnapshots {
+            code: &code,
+            calls: &c,
+            semantics: &semantics,
+            snapshots: s,
+            effects,
+        };
+        invokes(&range, &roots, entrypoint, &regions)
+    }
+
+    /// The invocations found in `code`, entered at 0, the program's entry.
+    fn analysed(code: &Code) -> Vec<Invoke> {
+        let calls = classify_calls(code, &RelocCalls::default(), &hash_table());
+        let (roots, semantics) = ([0].into(), Semantics::agave_default());
+        let analysis = analyze_range(code, &calls, &roots, &semantics, &|| {
+            Snapshots::new(code, &calls)
+        });
+        let range = RangeSnapshots::of(code, &calls, &semantics, &analysis);
+        invokes(&range, &roots, Some(0), &[])
     }
 
     fn consts(v: i64) -> Val {
@@ -474,18 +495,7 @@ mod tests {
         prog.push(instr(sbpf::OP_EXIT, 0, 0, 0, 0));
         let mut code = Code::decode(&prog.concat(), 0, 0x1000);
         code.model_alu = true;
-        let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
-        let roots = [0].into();
-        let r = analyze_range(&code, &calls, &roots);
-        let found = invokes(
-            &code,
-            &r.snapshots,
-            &calls,
-            &r.effects,
-            &roots,
-            Some(0),
-            &[],
-        );
+        let found = analysed(&code);
         assert_eq!(found, [keys(0x1000 + 8 * 14)]);
     }
 
@@ -526,18 +536,7 @@ mod tests {
         prog.push(instr(sbpf::OP_EXIT, 0, 0, 0, 0));
         let mut code = Code::decode(&prog.concat(), 0, 0x1000);
         code.model_alu = true;
-        let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
-        let roots = [0].into();
-        let r = analyze_range(&code, &calls, &roots);
-        let found = invokes(
-            &code,
-            &r.snapshots,
-            &calls,
-            &r.effects,
-            &roots,
-            Some(0),
-            &[],
-        );
+        let found = analysed(&code);
         assert_eq!(found, [keys(0x1000 + 8 * 13)]);
     }
 }

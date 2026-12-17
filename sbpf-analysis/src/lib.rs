@@ -1,6 +1,6 @@
 //! Abstract interpretation of Solana SBPF programs: what each function does with the registers,
 //! its stack frame and the memory its registers point to, summarised for its callers as its
-//! effects, and recorded for rules to read.
+//! effects, and shown to rules as it goes.
 //!
 //! The layers, each built on those before it:
 //!
@@ -10,16 +10,22 @@
 //! - `domain`: the abstract domains: what is known of values and memory;
 //! - `interpret`: the abstract interpreter, function by function, callees first;
 //! - `effects`: what a function does, as its callers see it;
+//! - `semantics`: what the runtime's syscalls do, given to the analysis;
+//! - `observe`: what rules see: each state before each instruction, through an observer;
 //! - `solana`: facts about Solana programs over these: the programs a program invokes.
 //!
-//! Rules built on the crate read its facts: the snapshots `interpret` records, and the effects.
+//! Rules built on the crate analyse a range (`interpret::range::analyze_range`) with an observer
+//! of their own, or the ready-made one (`observe::snapshots`), and read what it records, with the
+//! functions' effects.
 
 pub mod domain;
 pub mod effects;
 pub mod flow;
 pub mod interpret;
+pub mod observe;
 pub mod program;
 pub mod sbpf;
+pub mod semantics;
 pub mod solana;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;

@@ -1,51 +1,77 @@
-//! The effects of the syscalls whose effects are known (`syscall_effects`).
+//! What the runtime does that a program's code does not show: the effects of its syscalls
+//! (`Semantics`). A value the analysis is given, not built into it, so that a tool can describe
+//! another runtime release, or a syscall the table lacks, without changing the crate.
 
 use crate::{
     domain::{offset::Offset, pointers::Pointers},
     effects::{
-        Digest, Effects, HashFunction, MayEffect, MustEffect, UNKNOWN, WRITES_UNKNOWN,
+        Digest, Effects, HashFunction, MayEffect, MustEffect, WRITES_UNKNOWN,
         memory::{ArgMemory, ArgStart, Len, Memory},
         returns::{ResultAt, Returns},
         store::{Contents, PartialStore},
         summaries::settle,
+        unknown,
     },
     sbpf::registers::{R1, R2, R3, R4},
 };
 use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
-use std::sync::LazyLock;
 
 /// The memory holding the ID of the program an invoke syscall invokes. `sol_invoke_signed_rust`
 /// takes a `StableInstruction` (`repr(C)`: two 24-byte vectors, then the ID itself) at r1; the C
 /// ABI calls take a `SolInstruction`, whose first field points to the ID.
-pub(super) const RUST_INSTRUCTION_ID: ArgMemory = ArgMemory {
+const RUST_INSTRUCTION_ID: ArgMemory = ArgMemory {
     reg: R1,
     pointers: Pointers::NONE,
     offset: Offset::at(48),
     len: Len::Fixed(32),
 };
 
-pub(super) const C_INSTRUCTION_ID: ArgMemory = ArgMemory {
+const C_INSTRUCTION_ID: ArgMemory = ArgMemory {
     reg: R1,
     pointers: Pointers::at(0),
     offset: Offset::ZERO,
     len: Len::Fixed(32),
 };
 
-/// A syscall's effects: those listed in `SYSCALLS`, and for any other, that it may write memory
-/// not told apart.
-pub fn syscall_effects(name: &str) -> &'static Effects {
-    SYSCALLS.get(name).unwrap_or(&UNKNOWN)
+/// The runtime as the analysis sees it: each syscall's effects, by name.
+#[derive(Debug, Clone)]
+pub struct Semantics {
+    syscalls: FxHashMap<String, Effects>,
 }
 
-/// The syscalls whose effects are known: `sol_memcmp_` compares r1 and r2 over r3 bytes and writes
+impl Semantics {
+    /// Agave's syscalls whose effects are known (`agave_syscalls`).
+    pub fn agave_default() -> Semantics {
+        Semantics {
+            syscalls: agave_syscalls(),
+        }
+    }
+
+    /// These semantics, with the syscall `name` having `effects`, settled (`summaries::settle`),
+    /// in place of any it had. A syscall that is called by its hash must also be in the table
+    /// calls are classified with (`sbpf::classify_calls`).
+    pub fn with_syscall(mut self, name: &str, mut effects: Effects) -> Semantics {
+        settle(&mut effects);
+        self.syscalls.insert(name.to_string(), effects);
+        self
+    }
+
+    /// A syscall's effects: those known, and for any other, that it may write memory not told
+    /// apart (`effects::unknown`).
+    pub fn syscall(&self, name: &str) -> &Effects {
+        self.syscalls.get(name).unwrap_or_else(|| unknown())
+    }
+}
+
+/// Agave's syscalls whose effects are known: `sol_memcmp_` compares r1 and r2 over r3 bytes and writes
 /// its result at r4, as 4 bytes, 0 where r1's memory holds what r2's does; the memory syscalls
 /// write r1's memory over r3 bytes, `sol_memcpy_` and `sol_memmove_` returning with what r2's held
 /// there; the hash syscalls hash r2 slices described at r1 into r3; logging writes nothing. The
 /// invoke syscalls invoke the program whose ID their instruction holds, and may write memory not
 /// told apart, as the program invoked may. Each returns, but `abort` and `sol_panic_`, which do
 /// nothing else.
-pub(super) static SYSCALLS: LazyLock<FxHashMap<&'static str, Effects>> = LazyLock::new(|| {
+fn agave_syscalls() -> FxHashMap<String, Effects> {
     let from_start = |reg, len| ArgMemory {
         reg,
         pointers: Pointers::NONE,
@@ -133,7 +159,7 @@ pub(super) static SYSCALLS: LazyLock<FxHashMap<&'static str, Effects>> = LazyLoc
         .chain(stopping)
         .map(|(name, mut effects)| {
             settle(&mut effects);
-            (name, effects)
+            (name.to_string(), effects)
         })
         .collect()
-});
+}

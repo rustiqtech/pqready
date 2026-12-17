@@ -3,19 +3,22 @@
 //! widened where a cycle closes, and settled.
 
 use crate::{
-    domain::{closed::Val, offset::Offset, pointers::Pointers},
+    domain::{
+        closed::{RawCall, Val},
+        offset::Offset,
+        pointers::Pointers,
+    },
     effects::{
         Effects, MayEffect, WRITES_UNKNOWN,
         memory::{ArgMemory, Len, Memory, arg_or_unknown, behind},
         store::Contents,
-        syscalls::syscall_effects,
         unknown, writes_over,
     },
-    interpret::snapshot::{RawCall, RawSnapshots},
     sbpf::{Call, Calls, registers::Reg},
+    semantics::Semantics,
 };
 #[cfg(test)]
-use crate::{flow::callgraph, interpret::snapshot::FnSnapshots};
+use crate::{flow::callgraph, observe::snapshots::FnSnapshots};
 #[cfg(test)]
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,14 +32,15 @@ pub struct Function<'a> {
 }
 
 /// The effects of the functions of one component of the call graph (see `callgraph::walk`),
-/// given those of the functions it calls (`done`): each one's own body's, and its calls' on any
-/// path, translated through what each call is given (`MayEffect::through_call`), the memory written
-/// settled (`settle_writes`). The functions of a cycle are worked out again until none changes,
+/// given those of the functions it calls (`done`) and of the syscalls (`semantics`): each one's own
+/// body's, and its calls' on any path, translated through what each call is given
+/// (`MayEffect::through_call`), the memory written settled (`settle_writes`). The functions of a cycle are worked out again until none changes,
 /// each pass adding to what the last found (`grown`).
 pub fn of_component<'a>(
     functions: &[Function],
     cyclic: bool,
     calls: &Calls,
+    semantics: &'a Semantics,
     done: &dyn Fn(usize) -> Option<&'a Effects>,
 ) -> BTreeMap<usize, Effects> {
     let mut found: BTreeMap<usize, Effects> = BTreeMap::new();
@@ -44,7 +48,7 @@ pub fn of_component<'a>(
         let mut changed = false;
         for f in functions {
             let callee = |t: usize| found.get(&t).or_else(|| done(t));
-            let mut effects = own_and_passed(f, calls, &callee);
+            let mut effects = own_and_passed(f, calls, semantics, &callee);
             if cyclic && let Some(last) = found.get(&f.entry) {
                 effects = grown(last, effects, pass > functions.len());
             }
@@ -60,8 +64,8 @@ pub fn of_component<'a>(
     found
 }
 
-/// Every function's effects, worked out callee first as `interpret` does, from snapshots: for
-/// tests that make up their functions.
+/// Every function's effects, worked out callee first as `interpret` does, from snapshots, with
+/// Agave's syscalls: for tests that make up their functions.
 #[cfg(test)]
 pub fn summaries(
     snapshots: &BTreeMap<usize, FnSnapshots>,
@@ -99,7 +103,8 @@ pub fn summaries(
                 }
             })
             .collect();
-        let component = of_component(&functions, cyclic, calls, &|t| found.get(&t));
+        let semantics = Semantics::agave_default();
+        let component = of_component(&functions, cyclic, calls, &semantics, &|t| found.get(&t));
         found.extend(component);
     }
     found
@@ -146,41 +151,44 @@ pub(super) fn widen_into(summary: &mut Effects, effects: Effects) {
     }
 }
 
-/// The effects of the call at `site`, in the callee's terms: a syscall's, or an internal
-/// function's from `summaries`.
+/// The effects of the call at `site`, in the callee's terms: a syscall's, by `semantics`, or an
+/// internal function's from `summaries`.
 pub fn at_call<'a>(
+    semantics: &'a Semantics,
     calls: &Calls,
     summaries: &'a BTreeMap<usize, Effects>,
     site: usize,
 ) -> &'a Effects {
-    callee_effects(calls, site, &|t| summaries.get(&t))
+    callee_effects(calls, site, semantics, &|t| summaries.get(&t))
 }
 
-/// The effects of the call at `site`, in the callee's terms: a syscall's, or an internal
-/// function's from `callee`; for any other call, that it may write memory not told apart.
+/// The effects of the call at `site`, in the callee's terms: a syscall's, by `semantics`, or an
+/// internal function's from `callee`; for any other call, that it may write memory not told apart.
 pub(super) fn callee_effects<'a>(
     calls: &Calls,
     site: usize,
+    semantics: &'a Semantics,
     callee: &dyn Fn(usize) -> Option<&'a Effects>,
 ) -> &'a Effects {
     static NONE: Effects = Effects::new();
     match calls.get(&site) {
-        Some(Call::Syscall { name, .. }) => syscall_effects(name),
+        Some(Call::Syscall { name, .. }) => semantics.syscall(name),
         Some(Call::Internal(i)) => callee(*i).unwrap_or(&NONE),
         _ => unknown(),
     }
 }
 
-/// A function's effects: its body's, and its calls' on any path, in its own terms; `callee` gives
-/// callees'.
+/// A function's effects: its body's, and its calls' on any path, in its own terms; `semantics`
+/// gives syscalls', and `callee` internal callees'.
 pub(super) fn own_and_passed<'a>(
     f: &Function,
     calls: &Calls,
+    semantics: &'a Semantics,
     callee: &dyn Fn(usize) -> Option<&'a Effects>,
 ) -> Effects {
     let mut effects = f.body.clone();
     for &(site, c) in &f.calls {
-        let passed = callee_effects(calls, site, callee);
+        let passed = callee_effects(calls, site, semantics, callee);
         effects.extend(passed.may().filter_map(|e| e.through_call(c)));
     }
     settle(&mut effects);
@@ -344,13 +352,13 @@ pub(super) fn widen_writes(last: &Effects, next: &mut Effects) {
     }
 }
 
-/// The effects a function's own body shows: the memory it compares (`compared`, as constant
-/// propagation finds it: words or runs of bytes loaded from two memories and compared, closed at
-/// its returns); and what its stores write (see `stores_written`), or memory not told apart where
-/// `stores_seen` is false and its stores are not recorded.
+/// The effects a function's own body shows: the memory it compares (`compared`, as the
+/// interpreter finds it: words or runs of bytes loaded from two memories and compared, closed at
+/// its returns); and what its stores write (`written`, see `written_by_store`), or memory not told
+/// apart where `stores_seen` is false and its stores are not recorded.
 pub fn body_effects(
-    raw: &RawSnapshots,
     compared: &BTreeSet<ArgMemory>,
+    written: &BTreeSet<MayEffect>,
     stores_seen: bool,
 ) -> Effects {
     let mut effects: Effects = compared
@@ -358,22 +366,23 @@ pub fn body_effects(
         .map(|&m| MayEffect::Compares(Memory::Arg(m)))
         .collect();
     if stores_seen {
-        effects.extend(stores_written(raw));
+        effects.extend(written.iter().cloned());
     } else {
         effects.insert(WRITES_UNKNOWN);
     }
     effects
 }
 
-/// What a function's own stores write: memory it reaches from its registers (`behind`), none in its
-/// own frame or at a constant address, and memory not told apart through any other address.
-pub(super) fn stores_written(raw: &RawSnapshots) -> impl Iterator<Item = MayEffect> + '_ {
-    raw.stores
-        .values()
-        .flatten()
-        .filter(|(addr, _, _)| !matches!(addr, Val::Stack(_) | Val::Consts(_)))
-        .map(|(addr, _, size)| {
-            let reached = behind(addr, Pointers::NONE, Offset::ZERO);
-            MayEffect::Writes(arg_or_unknown(reached, Len::Fixed(i64::from(*size))))
-        })
+/// What a store of `size` bytes at `addr` writes: memory the function reaches from its registers
+/// (`behind`), none in its own frame or at a constant address, and memory not told apart through
+/// any other address.
+pub fn written_by_store(addr: &Val, size: u8) -> Option<MayEffect> {
+    if matches!(addr, Val::Stack(_) | Val::Consts(_)) {
+        return None;
+    }
+    let reached = behind(addr, Pointers::NONE, Offset::ZERO);
+    Some(MayEffect::Writes(arg_or_unknown(
+        reached,
+        Len::Fixed(i64::from(size)),
+    )))
 }

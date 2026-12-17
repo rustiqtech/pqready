@@ -1,9 +1,10 @@
 //! One function analysed: the states entering its blocks, to a fixpoint (`block_states`), then each
-//! block walked once more, recording what each instruction sees (`analyze_function`).
+//! block walked once more, showing each instruction's states to an observer, and recording what
+//! the analysis keeps of them (`analyze_function`).
 
 use crate::{
     domain::{
-        closed::Val,
+        closed::{RawCall, Val},
         join::Merge,
         runs::Runs,
         symbolic::{Affine, Base, Ident},
@@ -11,33 +12,38 @@ use crate::{
         zone::Zone,
     },
     effects::{
-        self, Effects, memory::ArgMemory, returns::Returns, summaries::body_effects,
-        syscalls::syscall_effects,
+        self, Effects,
+        memory::ArgMemory,
+        returns::Returns,
+        summaries::{body_effects, written_by_store},
     },
     flow::{blocks, loops},
     interpret::{
-        snapshot::{PerState, RawSnapshots, record},
-        state::{State, States},
+        state::{PerState, State, States, push_new},
         transfer::{refined, transfer},
     },
+    observe::{Observer, StateView},
     sbpf::{
         self, Call, Calls, Code, Stops,
         registers::{R10, Reg, Regs},
+        store_size,
     },
+    semantics::Semantics,
 };
 use imbl::OrdMap;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub struct FnInfo {
-    pub reached: BTreeSet<usize>,
+/// One function analysed: what its observer recorded (`facts`), and what the analysis keeps.
+#[derive(Debug)]
+pub struct FnInfo<F> {
+    /// What the observer recorded.
+    pub facts: F,
+    /// What each call is given, once per state reaching it, still in terms of this function's
+    /// parameters (resolved across callers by `interpret::entry`).
+    pub calls: BTreeMap<usize, PerState<RawCall>>,
     /// Natural loops: header and body.
     pub loops: BTreeMap<usize, BTreeSet<usize>>,
-    /// (call instruction, callee entry, registers at the call), once per state reaching the call
-    pub call_args: Vec<(usize, usize, Regs<Val>)>,
-    /// Register values just before selected instructions, still in terms of this function's
-    /// parameters (resolved across callers in `analyze_range`).
-    pub raw: RawSnapshots,
     /// What memory it is given holds at its exits, by the result it returns where that tells them
     /// apart (see `effects::Returns`); none where it has none.
     pub returns: Option<Returns>,
@@ -118,15 +124,18 @@ pub(super) fn block_states(
     (cfg, state)
 }
 
-/// Analyse the function entered at `entry`, execution not going on after the calls in `stops`.
-/// `internal` gives what an internal callee writes through its arguments, where known.
-pub fn analyze_function<'a>(
+/// Analyse the function entered at `entry`, execution not going on after the calls in `stops`,
+/// showing `observer` the states before each instruction. `semantics` gives what a syscall does,
+/// and `internal` what an internal callee does, where known.
+pub fn analyze_function<'a, O: Observer>(
     code: &Code,
     calls: &Calls,
     stops: &Stops,
     entry: usize,
+    semantics: &'a Semantics,
     internal: &dyn Fn(usize) -> Option<&'a Effects>,
-) -> FnInfo {
+    mut observer: O,
+) -> FnInfo<O::Facts> {
     let step = |idx: usize, st: &State| {
         let call = calls.get(&idx);
         transfer(
@@ -135,50 +144,48 @@ pub fn analyze_function<'a>(
             st,
             code,
             call,
-            effects_at(call, internal),
+            effects_at(call, semantics, internal),
         )
     };
     // A call returning by cases ends a block, as its states are kept apart as a jump's edges are.
     let branching = |idx: usize| {
         let returns = calls
             .get(&idx)
-            .map(|c| effects_at(Some(c), internal).must().returns());
+            .map(|c| effects_at(Some(c), semantics, internal).must().returns());
         matches!(returns, Some(Some(Returns::By { .. })))
     };
     let (cfg, state) = block_states(code, stops, &branching, entry, &step);
 
-    let mut info = FnInfo {
-        reached: BTreeSet::new(),
-        loops: BTreeMap::new(),
-        call_args: Vec::new(),
-        raw: Default::default(),
-        returns: None,
-        compared: BTreeSet::new(),
-        body_effects: Effects::new(),
-    };
-    // Each block once more from each of its entry states, recording the state before each
-    // instruction.
+    // Each block once more from each of its entry states, showing the observer the state before
+    // each instruction, and keeping what each call is given and what each store writes.
+    let mut calls_given: BTreeMap<usize, PerState<RawCall>> = BTreeMap::new();
+    let mut written = BTreeSet::new();
+    let mut compared = BTreeSet::new();
     let mut exits = Vec::new();
     for (b, block) in cfg.blocks.iter().enumerate() {
         let instrs = &block.instrs;
         for start in state[b].0.iter() {
             let mut sts = PerState::from_elem(start.clone(), 1);
             for (n, &idx) in instrs.iter().enumerate() {
+                let i = &code.instrs[idx];
                 for st in &sts {
-                    record(code, calls, idx, st, &mut info.raw);
-                    if let Some(Call::Internal(t)) = calls.get(&idx) {
-                        let mut regs = Regs::default();
-                        for r in Reg::all() {
-                            regs[r] = st.regs[r].closed(&st.zone);
-                        }
-                        info.call_args.push((idx, *t, regs));
+                    let view = StateView::of(st);
+                    observer.before(idx, &view);
+                    if calls.contains_key(&idx) {
+                        push_new(calls_given.entry(idx).or_default(), view.call());
+                    } else if code.model_alu
+                        && let Some(size) = store_size(i.opc)
+                    {
+                        let at = |r| view.reg_plus(r, i64::from(i.off));
+                        let addr = Reg::new(i.dst).map_or(Val::Unknown, at);
+                        written.extend(written_by_store(&addr, size));
                     }
-                    let returns = matches!(code.instrs[idx].opc, sbpf::OP_EXIT | sbpf::OP_RETURN);
+                    let returns = matches!(i.opc, sbpf::OP_EXIT | sbpf::OP_RETURN);
                     if returns {
                         exits.push(st.exit());
                     }
                     if returns || stops.contains(&idx) {
-                        info.compared.extend(st.compared_memory());
+                        compared.extend(st.compared_memory());
                     }
                 }
                 if n + 1 < instrs.len() {
@@ -187,23 +194,27 @@ pub fn analyze_function<'a>(
             }
         }
     }
-    // By the result that tells exits apart, if one does (`effects::Returns::of_exits`).
-    info.returns = Returns::of_exits(&exits);
-    info.reached = cfg.reached;
-    info.loops = loops::natural_loops(code, stops, entry, &info.reached);
-    info.body_effects = body_effects(&info.raw, &info.compared, code.model_alu);
-    info
+    FnInfo {
+        facts: observer.finish(),
+        calls: calls_given,
+        loops: loops::natural_loops(code, stops, entry, &cfg.reached),
+        // By the result that tells exits apart, if one does (`effects::Returns::of_exits`).
+        returns: Returns::of_exits(&exits),
+        body_effects: body_effects(&compared, &written, code.model_alu),
+        compared,
+    }
 }
 
-/// The effects of the call `call`: a syscall's (`syscall_effects`), an internal callee's
-/// from `internal`, and for a callee not analysed, an indirect or an unresolved call, that it may
-/// write memory not told apart (`effects::unknown`).
+/// The effects of the call `call`: a syscall's, by `semantics`, an internal callee's from
+/// `internal`, and for a callee not analysed, an indirect or an unresolved call, that it may write
+/// memory not told apart (`effects::unknown`).
 pub(super) fn effects_at<'a>(
     call: Option<&Call>,
+    semantics: &'a Semantics,
     internal: &dyn Fn(usize) -> Option<&'a Effects>,
 ) -> &'a Effects {
     match call {
-        Some(Call::Syscall { name, .. }) => syscall_effects(name),
+        Some(Call::Syscall { name, .. }) => semantics.syscall(name),
         Some(Call::Internal(t)) => internal(*t).unwrap_or(effects::unknown()),
         _ => effects::unknown(),
     }

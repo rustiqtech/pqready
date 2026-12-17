@@ -31,6 +31,7 @@ use sbpf_analysis::{
     domain::closed::Val,
     program::elf,
     sbpf::syscalls::{hash_table, is_known},
+    semantics::Semantics,
     solana::{cpi, keys},
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -249,9 +250,9 @@ fn print_invokes(invokes: &[cpi::Invoke]) {
 
 fn scan_one(path: &Path) -> Result<()> {
     let bytes = fs::read(path).with_context(|| path.display().to_string())?;
-    let table = hash_table();
+    let (table, semantics) = (hash_table(), Semantics::agave_default());
     let refs = precompile::decoded_refs();
-    let r = scan_elf(&bytes, &table, &refs)?;
+    let r = scan_elf(&bytes, &table, &semantics, &refs)?;
     // The row builders take a program; outside a scan, the file stem stands in for its ID.
     let program_id = path
         .file_stem()
@@ -419,7 +420,7 @@ fn with_identity((s, vs, ps, cs): &Scan, p: &fetch::ProgramRow) -> Scan {
 
 fn scan_all(raw: &Path, out: &Path) -> Result<()> {
     fs::create_dir_all(out)?;
-    let table = hash_table();
+    let (table, semantics) = (hash_table(), Semantics::agave_default());
     let refs = precompile::decoded_refs();
 
     // Programs with a downloaded ELF (closed, retracted or skipped ones have none).
@@ -455,7 +456,12 @@ fn scan_all(raw: &Path, out: &Path) -> Result<()> {
     let scanned: HashMap<_, _> = unique
         .par_iter()
         .progress_with(bar)
-        .map(|&i| (i, scan_program(&programs[i], raw, &table, &refs)))
+        .map(|&i| {
+            (
+                i,
+                scan_program(&programs[i], raw, &table, &semantics, &refs),
+            )
+        })
         .collect();
     let elapsed = started.elapsed();
     let results: Vec<_> = programs
@@ -716,6 +722,7 @@ fn scan_program(
     p: &fetch::ProgramRow,
     raw: &Path,
     table: &FxHashMap<u32, &'static str>,
+    semantics: &Semantics,
     refs: &[precompile::RefBytes],
 ) -> Scan {
     let mut s = SummaryRow {
@@ -747,7 +754,7 @@ fn scan_program(
             return (s, Vec::new(), Vec::new(), Vec::new());
         }
     };
-    let r = match scan_elf(&bytes, table, refs) {
+    let r = match scan_elf(&bytes, table, semantics, refs) {
         Ok(r) => r,
         Err(e) => {
             s.error = format!("{e:#}");

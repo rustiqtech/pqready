@@ -1,10 +1,6 @@
 //! What pqready reports of one ELF (`ElfReport`): the program loaded (`program::elf`), each
-//! executable range analysed (`interpret`), and the rules run over the analysis.
-//!
-//! For sol_curve_* and sol_alt_bn128_*, register r1 holds a selector (curve id or operation). The
-//! analysis reports, per call site, the set of constant values r1 can hold on every path into the
-//! call, following values through non-inlined wrapper functions to their direct callers. Where any
-//! path yields a non-constant value, the site is counted as unknown instead.
+//! executable range analysed (`interpret`) with the ready-made observer (`observe::snapshots`),
+//! and the rules run over what it records (`rules`).
 //!
 //! A syscall site not reachable from any root through direct calls is counted separately as
 //! possible dead code.
@@ -12,16 +8,18 @@
 use crate::rules::{
     hashchain, pda, pqtables,
     precompile::{self, IdFacts, IdVerdict, LocatedId, RefBytes, RefName, Rule},
-    syscalls::by_name,
+    selectors,
 };
 use anyhow::Result;
 use rustc_hash::FxHashMap;
 #[cfg(test)]
-use sbpf_analysis::interpret::snapshot::FnSnapshots;
+use sbpf_analysis::observe::snapshots::FnSnapshots;
 use sbpf_analysis::{
     interpret::range::analyze_range,
+    observe::snapshots::{RangeSnapshots, Snapshots},
     program::elf::{Evidence, Program},
-    sbpf::classify_calls,
+    sbpf::{Call, classify_calls},
+    semantics::Semantics,
     solana::cpi,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -80,9 +78,12 @@ pub struct ElfReport {
     pub invokes: Vec<cpi::Invoke>,
 }
 
+/// What pqready reports of the ELF `bytes`: its syscalls called by hash named by `table`, what
+/// they do by `semantics`, and the precompile IDs `rbs` located in it.
 pub fn scan_elf(
     bytes: &[u8],
     table: &FxHashMap<u32, &'static str>,
+    semantics: &Semantics,
     rbs: &[RefBytes],
 ) -> Result<ElfReport> {
     let program = Program::load(bytes)?;
@@ -112,65 +113,61 @@ pub fn scan_elf(
         }
         report.roots_found |= roots_found;
 
-        let res = analyze_range(code, &calls, &roots);
+        let snapshots = || Snapshots::new(code, &calls);
+        let analysis = analyze_range(code, &calls, &roots, semantics, &snapshots);
+        let range = RangeSnapshots::of(code, &calls, semantics, &analysis);
         for (id, f) in report.located_ids.iter().zip(facts.iter_mut()) {
-            f.merge(&precompile::region_facts(
-                id,
-                &res.snapshots,
-                &calls,
-                &res.effects,
-                regions,
-            ));
+            f.merge(&precompile::region_facts(id, &range, regions));
         }
         report.invokes.extend(cpi::invokes(
-            code,
-            &res.snapshots,
-            &calls,
-            &res.effects,
+            &range,
             &roots,
             program.entry_vaddr.and_then(|v| code.idx_at_vaddr(v)),
             regions,
         ));
-        report.chain_steps.extend(hashchain::chain_steps(
-            code,
-            &res.snapshots,
-            &calls,
-            &res.effects,
-        ));
+        report.chain_steps.extend(hashchain::chain_steps(&range));
 
         #[cfg(test)]
-        report.snapshots.push(res.snapshots.clone());
+        report.snapshots.push(range.snapshots.clone());
 
         reachable_lddws.extend(
-            res.snapshots
+            range
+                .snapshots
                 .values()
                 .flat_map(|f| f.lddws.values().copied()),
         );
-        report.indirect_calls += res.indirect_calls;
-        report.functions += res.functions;
-        for (h, n) in res.unresolved {
-            *report.unresolved_static_hashes.entry(h).or_default() += n;
-        }
-        let pda_checks = pda::off_curve_checks(&res.snapshots, &calls, regions);
+        report.functions += analysis.functions.len();
+        let pda_checks = pda::off_curve_checks(&range, regions);
 
-        for site in res.sites {
-            let wants_selector = by_name(&site.name).is_some_and(|s| !s.r1_meaning.is_empty());
-            let hit = report.syscalls.entry(site.name).or_default();
-            hit.evidence.insert(if site.via_reloc {
+        for (&idx, call) in &calls {
+            let (name, via_reloc) = match call {
+                Call::Syscall { name, via_reloc } => (name, *via_reloc),
+                Call::Unresolved(h) => {
+                    *report.unresolved_static_hashes.entry(*h).or_default() += 1;
+                    continue;
+                }
+                Call::Indirect => {
+                    report.indirect_calls += 1;
+                    continue;
+                }
+                Call::Internal(_) | Call::Unknown => continue,
+            };
+            let hit = report.syscalls.entry(name.clone()).or_default();
+            hit.evidence.insert(if via_reloc {
                 Evidence::Relocation
             } else {
                 Evidence::StaticCall
             });
-            if pda_checks.contains(&site.idx) {
+            if pda_checks.contains(&idx) {
                 hit.off_curve_pda_checks += 1;
                 continue;
             }
             hit.count += 1;
-            if roots_found && !site.reachable {
+            if roots_found && !analysis.reaches_call(idx) {
                 hit.unreachable_sites += 1;
             }
-            if wants_selector {
-                match site.selectors {
+            if selectors::takes_selector(name) {
+                match selectors::selectors_at(&analysis, idx) {
                     Some(s) => hit.selectors.extend(s),
                     None => hit.unknown_selector_sites += 1,
                 }
@@ -233,7 +230,7 @@ mod tests {
 
     #[test]
     fn dynamic_tables_in_loaded_segment() {
-        let r = scan_elf(MAPPED, &hash_table(), &[]).unwrap();
+        let r = scan_elf(MAPPED, &hash_table(), &Semantics::agave_default(), &[]).unwrap();
         assert!(r.parse_note.is_empty());
         assert_eq!(curve_hit(&r).count, 1);
         assert_eq!(curve_hit(&r).selectors, BTreeSet::from([1]));
@@ -243,7 +240,7 @@ mod tests {
     fn dynamic_tables_outside_loaded_segments_fall_back_to_sections() {
         // goblin alone fails on this file (it reads the string table from offset 0).
         assert!(Elf::parse(UNMAPPED).is_err());
-        let r = scan_elf(UNMAPPED, &hash_table(), &[]).unwrap();
+        let r = scan_elf(UNMAPPED, &hash_table(), &Semantics::agave_default(), &[]).unwrap();
         assert!(r.parse_note.contains("section headers"));
         let hit = curve_hit(&r);
         assert!(hit.evidence.contains(&Evidence::Relocation));
@@ -260,7 +257,7 @@ mod tests {
         // loop is unrolled inside the loop over proofs. Depths per function, in code order.
         let mut bytes = include_bytes!("../tests/fixtures/chain.o").to_vec();
         bytes[0x30..0x34].copy_from_slice(&3u32.to_le_bytes()); // e_flags
-        let r = scan_elf(&bytes, &hash_table(), &[]).unwrap();
+        let r = scan_elf(&bytes, &hash_table(), &Semantics::agave_default(), &[]).unwrap();
         let depths: Vec<BTreeSet<usize>> = r
             .snapshots
             .iter()
@@ -276,7 +273,7 @@ mod tests {
         // eight hash calls of merkle_batch's unrolled proofs each take a sibling.
         let mut bytes = include_bytes!("../tests/fixtures/chain.o").to_vec();
         bytes[0x30..0x34].copy_from_slice(&3u32.to_le_bytes()); // e_flags
-        let r = scan_elf(&bytes, &hash_table(), &[]).unwrap();
+        let r = scan_elf(&bytes, &hash_table(), &Semantics::agave_default(), &[]).unwrap();
         let found: Vec<(&str, usize)> = r
             .chain_steps
             .iter()
@@ -298,6 +295,7 @@ mod tests {
         let r = scan_elf(
             include_bytes!("../tests/fixtures/winterwallet.so"),
             &hash_table(),
+            &Semantics::agave_default(),
             &[],
         )
         .unwrap();
@@ -316,7 +314,7 @@ mod tests {
     }
 
     fn curve_site(bytes: &[u8]) -> (usize, usize, BTreeSet<i64>) {
-        let r = scan_elf(bytes, &hash_table(), &[]).unwrap();
+        let r = scan_elf(bytes, &hash_table(), &Semantics::agave_default(), &[]).unwrap();
         let h = &r.syscalls["sol_curve_group_op"];
         (
             h.unreachable_sites,
@@ -356,7 +354,7 @@ mod tests {
         // tests/fixtures/memcmp_call.c with -fno-builtin: memcmp(key, ED25519_ID, 32).
         // ED25519_ID is at offset 0 of .rodata, section 4: address 4 << 32.
         let bytes = include_bytes!("../tests/fixtures/memcmp_call.o");
-        let r = scan_elf(bytes, &hash_table(), &[]).unwrap();
+        let r = scan_elf(bytes, &hash_table(), &Semantics::agave_default(), &[]).unwrap();
         let found = r
             .snapshots
             .iter()
@@ -374,7 +372,7 @@ mod tests {
         // Same source without -fno-builtin: clang inlines memcmp into four
         // 64-bit comparisons against lddw constants.
         let bytes = include_bytes!("../tests/fixtures/memcmp_inline.o");
-        let r = scan_elf(bytes, &hash_table(), &[]).unwrap();
+        let r = scan_elf(bytes, &hash_table(), &Semantics::agave_default(), &[]).unwrap();
         let id = ed25519();
         let chunks: Vec<i64> = (0..4)
             .map(|k| i64::from_le_bytes(id[8 * k..8 * k + 8].try_into().unwrap()))
@@ -401,7 +399,7 @@ mod tests {
 
     /// (scheme, form, windows matched, code refs) for each table found.
     fn tables(bytes: &[u8]) -> Vec<(&'static str, String, usize, usize)> {
-        let r = scan_elf(bytes, &hash_table(), &[]).unwrap();
+        let r = scan_elf(bytes, &hash_table(), &Semantics::agave_default(), &[]).unwrap();
         r.pq_tables
             .iter()
             .map(|t| (t.scheme, t.form.clone(), t.windows_matched, t.code_refs))
@@ -489,7 +487,7 @@ mod rule_fixture_tests {
     use sbpf_analysis::sbpf::registers::*;
     use sbpf_analysis::{
         domain::{closed::Val, offset::Offset, pointers::Pointers},
-        interpret::snapshot::FnSnapshots,
+        observe::snapshots::FnSnapshots,
         sbpf::syscalls::hash_table,
     };
 
@@ -501,7 +499,7 @@ mod rule_fixture_tests {
         memmem::find(bytes, &id).unwrap() as i64
     }
     fn fns(bytes: &[u8]) -> Vec<FnSnapshots> {
-        let r = scan_elf(bytes, &hash_table(), &[]).unwrap();
+        let r = scan_elf(bytes, &hash_table(), &Semantics::agave_default(), &[]).unwrap();
         r.snapshots
             .into_iter()
             .flat_map(|m| m.into_values())

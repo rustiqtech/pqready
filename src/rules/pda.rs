@@ -5,14 +5,14 @@
 
 use sbpf_analysis::{
     domain::closed::Place,
-    interpret::snapshot::{AtCall, FnSnapshots},
+    observe::snapshots::{AtCall, RangeSnapshots},
     program::regions::{self, DataRegion},
     sbpf::{
-        Call, Calls,
+        Call,
         registers::{R1, R2, R3},
     },
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 const PDA_MARKER: &[u8] = b"ProgramDerivedAddress";
 /// `sol_curve_validate_point`'s curve ID for Ed25519 (`CURVE25519_EDWARDS`).
@@ -20,12 +20,11 @@ const EDWARDS: i64 = 0;
 /// Seeds, bump, program ID and marker: no derivation hashes more slices.
 const MAX_SLICES: i64 = 16 + 3;
 
-/// The `sol_curve_validate_point` call sites in one code region that check a derived PDA.
-pub fn off_curve_checks(
-    snapshots: &BTreeMap<usize, FnSnapshots>,
-    calls: &Calls,
-    data: &[DataRegion],
-) -> BTreeSet<usize> {
+/// The `sol_curve_validate_point` call sites in one code region (`range`) that check a derived PDA.
+pub fn off_curve_checks(range: &RangeSnapshots, data: &[DataRegion]) -> BTreeSet<usize> {
+    let RangeSnapshots {
+        calls, snapshots, ..
+    } = range;
     let calls_syscall = |site: &usize, syscall: &str| matches!(calls.get(site), Some(Call::Syscall { name, .. }) if name == syscall);
     let mut checks = BTreeSet::new();
     for fs in snapshots.values() {

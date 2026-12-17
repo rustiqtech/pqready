@@ -10,12 +10,10 @@ use pqready_schema::Confidence;
 use sbpf_analysis::{
     domain::closed::{Place, Val},
     effects::{
-        self, Digest, Effects, HashFunction,
+        self, Digest, HashFunction,
         memory::{Memory, place_at},
-        summaries::at_call,
     },
-    interpret::snapshot::{AtCall, FnSnapshots},
-    sbpf::{Calls, Code},
+    observe::snapshots::{AtCall, FnSnapshots, RangeSnapshots},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,16 +33,12 @@ pub struct ChainStep {
     pub depth: usize,
 }
 
-/// The calls walking hash chains, one per call site: where a function's code is shared with
-/// another's, the most loops it is in. `summaries` are the functions' effects.
-pub fn chain_steps(
-    code: &Code,
-    snapshots: &BTreeMap<usize, FnSnapshots>,
-    calls: &Calls,
-    summaries: &BTreeMap<usize, Effects>,
-) -> Vec<ChainStep> {
+/// The calls in `range` walking hash chains, one per call site: where a function's code is shared
+/// with another's, the most loops it is in.
+pub fn chain_steps(range: &RangeSnapshots) -> Vec<ChainStep> {
+    let code = range.code;
     let mut steps: BTreeMap<u64, ChainStep> = BTreeMap::new();
-    for fs in snapshots.values() {
+    for fs in range.snapshots.values() {
         for (&site, states) in &fs.calls {
             // The innermost loop around the call: the smallest body containing it.
             let Some(body) = fs
@@ -55,8 +49,7 @@ pub fn chain_steps(
             else {
                 continue;
             };
-            let effects = at_call(calls, summaries, site);
-            let Some(function) = effects::hashed(effects)
+            let Some(function) = effects::hashed(range.effects_at(site))
                 .find(|&d| states.iter().any(|c| feeds_back_alone(fs, c, body, d)))
                 .map(|d| d.function)
             else {
@@ -182,16 +175,18 @@ mod tests {
     use sbpf_analysis::{
         domain::{
             closed::{
-                Place,
+                Place, RawCall,
                 Val::{self, Entry},
             },
             offset::Offset,
             pointers::Pointers,
             value::ConstSet,
         },
-        effects::{Effects, HashFunction, syscalls::syscall_effects},
-        interpret::snapshot::{AtCall, FnSnapshots, PerState, RawCall, Store},
+        effects::{Effects, HashFunction},
+        interpret::state::PerState,
+        observe::snapshots::{AtCall, FnSnapshots, Store},
         sbpf::{Call, Calls, Code},
+        semantics::Semantics,
     };
     use std::collections::BTreeSet;
 
@@ -231,6 +226,24 @@ mod tests {
         (code, [(0, fs)].into(), [(5, callee)].into_iter().collect())
     }
 
+    /// The chain steps among functions `snapshots` of `code`, whose calls are `calls`, with
+    /// `effects`, and Agave's syscalls.
+    fn found(
+        code: &Code,
+        snapshots: BTreeMap<usize, FnSnapshots>,
+        calls: &Calls,
+        effects: BTreeMap<usize, Effects>,
+    ) -> Vec<ChainStep> {
+        let semantics = Semantics::agave_default();
+        chain_steps(&RangeSnapshots {
+            code,
+            calls,
+            semantics: &semantics,
+            snapshots,
+            effects,
+        })
+    }
+
     fn steps(
         callee: Call,
         regs: Regs<Val>,
@@ -239,7 +252,7 @@ mod tests {
         summaries: &BTreeMap<usize, Effects>,
     ) -> Vec<ChainStep> {
         let (code, s, c) = region(callee, regs, slots, loop_bodies);
-        chain_steps(&code, &s, &c, summaries)
+        found(&code, s, &c, summaries.clone())
     }
 
     /// r1 = slices at -48, r2 = `n`, r3 = output at -32.
@@ -341,7 +354,8 @@ mod tests {
     #[test]
     fn a_function_hashing_its_arguments_counts_as_the_hash() {
         // 20 hashes as sol_sha256 does, with its own r1..r3; 30 does nothing.
-        let summaries = [(20, syscall_effects("sol_sha256").clone())].into();
+        let sha256 = Semantics::agave_default().syscall("sol_sha256").clone();
+        let summaries = [(20, sha256)].into();
         let found = steps(
             Call::Internal(20),
             args(1),
@@ -372,7 +386,7 @@ mod tests {
         let mut shared = s[&0].clone();
         shared.loops.insert(0, (0..8).collect());
         s.insert(10, shared);
-        let found = chain_steps(&code, &s, &c, &BTreeMap::new());
+        let found = found(&code, s, &c, BTreeMap::new());
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].depth, 2);
     }
@@ -430,7 +444,7 @@ mod tests {
                 store_to(Place::Frame(Offset::at(*to)), value.clone(), 8),
             );
         }
-        chain_steps(&code, &s, &c, &BTreeMap::new()).len()
+        found(&code, s, &c, BTreeMap::new()).len()
     }
 
     #[test]
@@ -500,7 +514,7 @@ mod tests {
                 let value = Loaded(Place::Frame(Offset::at(-80 + k)), 8);
                 fs.stores.insert(idx, store_to(to, value, 8));
             }
-            chain_steps(&code, &s, &c, &BTreeMap::new()).len()
+            found(&code, s, &c, BTreeMap::new()).len()
         };
         assert_eq!(copies(R2), 1);
         // The same copies into another argument's memory are not feedback.

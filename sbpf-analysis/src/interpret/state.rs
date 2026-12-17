@@ -30,6 +30,24 @@ use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::sync::Arc;
 
+/// What an instruction shows on each set of paths reaching it, one per state there (see
+/// `MAX_STATES`), equal ones once. Inline for the usual single state.
+pub type PerState<T> = SmallVec<[T; 1]>;
+
+/// What an instruction shows where one state reaches it, for tests.
+#[cfg(test)]
+pub fn one<T: std::fmt::Debug>(states: &PerState<T>) -> &T {
+    assert_eq!(states.len(), 1, "one state expected: {states:?}");
+    &states[0]
+}
+
+/// Add `x` to `seen` unless it is there already.
+pub(crate) fn push_new<T: PartialEq>(seen: &mut PerState<T>, x: T) {
+    if !seen.contains(&x) {
+        seen.push(x);
+    }
+}
+
 /// The abstract state before an instruction: what each register and known frame slot holds
 /// (`Value`); runs of bytes in memory the function is given, what it holds as far as is
 /// known (`store`), which loads read and the function returns with, closed
@@ -40,24 +58,24 @@ use std::sync::Arc;
 /// be one memory; what an equality proves is no write, and keeps them (`State::learn`), so the
 /// store's runs may be through several bases, each saying what its memory holds.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct State {
-    pub(super) regs: Regs<Value>,
-    pub(super) frame: Frame,
+pub(crate) struct State {
+    pub(crate) regs: Regs<Value>,
+    pub(crate) frame: Frame,
     pub(super) store: Runs,
     pub(super) compared: Runs,
-    pub(super) zone: Zone,
+    pub(crate) zone: Zone,
 }
 
 /// Bytes of a function's own stack frame, from frame offset `offset`, as a load or store of `width`
 /// bytes (1, 2, 4 or 8) names them: what a frame slot is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) struct Slot {
-    pub(super) offset: i64,
-    pub(super) width: u8,
+pub(crate) struct Slot {
+    pub(crate) offset: i64,
+    pub(crate) width: u8,
 }
 
 /// What the known slots of a function's own frame hold, none overlapping another.
-pub(super) type Frame = OrdMap<Slot, Value>;
+pub(crate) type Frame = OrdMap<Slot, Value>;
 
 /// The slot of `width` bytes at frame address `a`, where its offset is known.
 pub(super) fn slot_at(a: Affine, width: u8) -> Option<Slot> {

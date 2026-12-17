@@ -10,8 +10,9 @@
 //! point, from no function returning.
 
 use crate::{
-    effects::{self, syscalls::syscall_effects},
+    effects,
     sbpf::{self, Call, Calls, Code, Stops},
+    semantics::Semantics,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeSet;
@@ -35,9 +36,14 @@ pub enum Step {
 }
 
 /// The call graph of the functions entered at `entries` in `code`: at each instruction, a call to
-/// an internal function, a call that never returns (`returns`), an exit, or a jump or the next
-/// instruction (`sbpf::successors`).
-pub fn of_code(code: &Code, calls: &Calls, entries: &BTreeSet<usize>) -> CallGraph {
+/// an internal function, a call that never returns (`returns`, by `semantics`), an exit, or a jump
+/// or the next instruction (`sbpf::successors`).
+pub fn of_code(
+    code: &Code,
+    calls: &Calls,
+    entries: &BTreeSet<usize>,
+    semantics: &Semantics,
+) -> CallGraph {
     let none_stop = Stops::default();
     walk(entries, &|_, idx, out| {
         if matches!(code.instrs[idx].opc, sbpf::OP_EXIT | sbpf::OP_RETURN) {
@@ -46,7 +52,7 @@ pub fn of_code(code: &Code, calls: &Calls, entries: &BTreeSet<usize>) -> CallGra
         sbpf::successors(code, &none_stop, idx, out);
         match calls.get(&idx) {
             Some(Call::Internal(t)) => Step::Call(*t),
-            Some(call) if !returns(call) => {
+            Some(call) if !returns(call, semantics) => {
                 out.clear();
                 Step::Next
             }
@@ -55,11 +61,11 @@ pub fn of_code(code: &Code, calls: &Calls, entries: &BTreeSet<usize>) -> CallGra
     })
 }
 
-/// Whether a call other than to an internal function returns, by its effects: a syscall's
-/// (`syscall_effects`), and for anything not known, that it does.
-fn returns(call: &Call) -> bool {
+/// Whether a call other than to an internal function returns, by its effects: a syscall's, by
+/// `semantics`, and for anything not known, that it does.
+fn returns(call: &Call, semantics: &Semantics) -> bool {
     let effects = match call {
-        Call::Syscall { name, .. } => syscall_effects(name),
+        Call::Syscall { name, .. } => semantics.syscall(name),
         _ => effects::unknown(),
     };
     effects.must().returns().is_some()
@@ -67,13 +73,13 @@ fn returns(call: &Call) -> bool {
 
 impl CallGraph {
     /// The call instructions among `calls` after which execution does not go on: calls whose callee
-    /// does not return.
-    pub fn stops(&self, calls: &Calls) -> Stops {
+    /// does not return, by `semantics` for those not to an internal function.
+    pub fn stops(&self, calls: &Calls, semantics: &Semantics) -> Stops {
         calls
             .iter()
             .filter(|(_, call)| match call {
                 Call::Internal(t) => !self.returning.contains(t),
-                call => !returns(call),
+                call => !returns(call, semantics),
             })
             .map(|(&idx, _)| idx)
             .collect()
@@ -306,8 +312,14 @@ mod tests {
     fn walked(prog: &[[u8; 8]], entries: &[usize]) -> (CallGraph, BTreeSet<usize>) {
         let code = Code::decode(&prog.concat(), 0, 0);
         let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
-        let graph = of_code(&code, &calls, &entries.iter().copied().collect());
-        let stops = graph.stops(&calls).into_iter().collect();
+        let semantics = Semantics::agave_default();
+        let graph = of_code(
+            &code,
+            &calls,
+            &entries.iter().copied().collect(),
+            &semantics,
+        );
+        let stops = graph.stops(&calls, &semantics).into_iter().collect();
         (graph, stops)
     }
 

@@ -1,8 +1,9 @@
 //! An executable range analysed (`analyze_range`): its functions, callees first, each summarised
-//! for its callers; and the selectors syscalls are given.
+//! for its callers, and observed; what its functions' parameters hold on entry; and the
+//! constants a register holds at a call, resolved through them (`Analysis::constants_at_call`).
 
 use crate::{
-    domain::{closed::Val, value::ConstSet},
+    domain::value::ConstSet,
     effects::{
         Effects, MustEffect,
         returns::Returns,
@@ -11,197 +12,126 @@ use crate::{
     },
     flow::callgraph::{self, CallGraph},
     interpret::{
+        entry::{EntryVals, entry_values, merge, resolve},
         function::{FnInfo, analyze_function},
-        snapshot::{AtCall, EntryVals, FnSnapshots, Store, each_state, merge, resolve},
     },
-    sbpf::{
-        Call, Calls, Code, Stops,
-        registers::{R1, Reg, Regs},
-    },
+    observe::Observer,
+    sbpf::{Call, Calls, Code, Stops, registers::Reg},
+    semantics::Semantics,
 };
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// An executable range analysed, with what an observer recorded in each function (`F`).
 #[derive(Debug)]
-pub struct SiteResult {
-    pub idx: usize,
-    pub name: String,
-    pub via_reloc: bool,
-    /// Reachable from a root through direct calls. False also covers code we
-    /// could not attribute to any function.
-    pub reachable: bool,
-    /// Possible r1 values at this call site; None = unknown on some path.
-    pub selectors: Option<ConstSet>,
-}
-
-#[derive(Debug, Default)]
-pub struct RangeResult {
-    pub sites: Vec<SiteResult>,
-    pub unresolved: BTreeMap<u32, usize>,
-    pub indirect_calls: usize,
-    pub functions: usize,
-    /// Recorded values per reachable function (keyed by its entry instruction).
-    pub snapshots: BTreeMap<usize, FnSnapshots>,
-    /// What each function's callers see of it (keyed by its entry instruction).
-    #[cfg(test)]
-    pub summaries: Summaries,
+pub struct Analysis<F> {
+    /// Every function analysed, by its entry instruction.
+    pub functions: BTreeMap<usize, FnInfo<F>>,
+    /// The functions reachable from the roots through direct calls.
+    pub reachable: BTreeSet<usize>,
+    /// What each function's parameters hold on entry (see `interpret::entry`).
+    pub entry_values: BTreeMap<usize, EntryVals>,
     /// What each reachable function does with the memory its registers point to, where it does
     /// anything (keyed by its entry instruction; see `effects`).
     pub effects: BTreeMap<usize, Effects>,
+    /// What each function's callers see of it (keyed by its entry instruction).
+    #[cfg(test)]
+    pub summaries: Summaries,
 }
 
-pub fn analyze_range(code: &Code, calls: &Calls, roots: &BTreeSet<usize>) -> RangeResult {
+impl<F> Analysis<F> {
+    /// The constants register `r` holds at the call at `site` on every path into it, parameters
+    /// resolved through every caller (`interpret::entry::resolve`). None where some path gives a
+    /// value that is not one of a few constants; where no function analysed reaches the call; and
+    /// where no caller gives a parameter a constant (e.g. a cycle of functions passing it around).
+    pub fn constants_at_call(&self, site: usize, r: Reg) -> Option<ConstSet> {
+        let mut found = Some(ConstSet::new());
+        for (f, info) in &self.functions {
+            for c in info.calls.get(&site).into_iter().flatten() {
+                found = merge(&found, &resolve(&c.regs[r], &self.entry_values[f]));
+            }
+        }
+        found.filter(|s| !s.is_empty())
+    }
+
+    /// Whether a function reachable from the roots reaches the call at `site`.
+    pub fn reaches_call(&self, site: usize) -> bool {
+        self.reachable
+            .iter()
+            .any(|f| self.functions[f].calls.contains_key(&site))
+    }
+}
+
+/// Analyse the functions of `code` reachable from `roots` and from the calls in it, `observer`
+/// giving the observer for each, and `semantics` what the syscalls do.
+pub fn analyze_range<O: Observer>(
+    code: &Code,
+    calls: &Calls,
+    roots: &BTreeSet<usize>,
+    semantics: &Semantics,
+    observer: &(dyn Fn() -> O + Sync),
+) -> Analysis<O::Facts> {
     let mut entries = roots.clone();
     entries.extend(calls.values().filter_map(|c| match c {
         Call::Internal(t) => Some(*t),
         _ => None,
     }));
-    let graph = callgraph::of_code(code, calls, &entries);
-    let (fns, summaries) = analyze_callees_first(code, calls, &graph);
+    let graph = callgraph::of_code(code, calls, &entries, semantics);
+    let (functions, summaries) = analyze_callees_first(code, calls, &graph, semantics, observer);
 
     // Functions reachable from the roots through direct calls.
-    let mut reachable_fns = BTreeSet::new();
+    let mut reachable = BTreeSet::new();
     let mut stack: Vec<usize> = roots.iter().copied().collect();
     while let Some(f) = stack.pop() {
-        if reachable_fns.insert(f) {
-            stack.extend(fns[&f].call_args.iter().map(|(_, callee, _)| *callee));
+        if reachable.insert(f) {
+            stack.extend(
+                functions[&f]
+                    .calls
+                    .keys()
+                    .filter_map(|site| match calls.get(site) {
+                        Some(Call::Internal(t)) => Some(*t),
+                        _ => None,
+                    }),
+            );
         }
     }
 
     // Parameter values across functions, to a fixpoint. Roots stay unknown.
-    let mut ev: BTreeMap<usize, EntryVals> = entries
-        .iter()
-        .map(|&e| {
-            (
-                e,
-                if roots.contains(&e) {
-                    Regs::default()
-                } else {
-                    Regs::filled(Some(ConstSet::new()))
-                },
-            )
-        })
-        .collect();
-    loop {
-        let mut updates: Vec<(usize, Reg, Option<ConstSet>)> = Vec::new();
-        for (f, info) in &fns {
-            for (_, callee, args) in &info.call_args {
-                if roots.contains(callee) {
-                    continue;
-                }
-                for r in Reg::inputs() {
-                    updates.push((*callee, r, resolve(&args[r], &ev[f])));
-                }
-            }
-        }
-        let mut changed = false;
-        for (callee, r, contrib) in updates {
-            let cur = &mut ev.get_mut(&callee).unwrap()[r];
-            let new = merge(cur, &contrib);
-            if new != *cur {
-                *cur = new;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
+    let entry_values = entry_values(&entries, roots, &functions, calls);
     let effects = summaries
         .iter()
-        .filter(|(f, s)| reachable_fns.contains(*f) && !s.is_empty())
+        .filter(|(f, s)| reachable.contains(*f) && !s.is_empty())
         .map(|(&f, s)| (f, s.clone()))
         .collect();
-    let mut out = RangeResult {
-        functions: fns.len(),
+    Analysis {
+        functions,
+        reachable,
+        entry_values,
         effects,
-        ..Default::default()
-    };
-    #[cfg(test)]
-    {
-        out.summaries = summaries;
+        #[cfg(test)]
+        summaries,
     }
-    // Snapshots of reachable functions, with parameters resolved through the values their callers
-    // pass. An empty set (no caller contributes) is unknown.
-    let res = |v: &Val, e: &EntryVals| resolve(v, e).filter(|s| !s.is_empty());
-    for f in &reachable_fns {
-        let (raw, e) = (&fns[f].raw, &ev[f]);
-        let operands = |[a, b]: &[Val; 2]| Some([res(a, e), res(b, e)]);
-        let snap = FnSnapshots {
-            calls: each_state(&raw.calls, |c| {
-                Some(AtCall {
-                    raw: c.clone(),
-                    regs: c.regs.map(|v| res(v, e)),
-                })
-            }),
-            jumps: each_state(&raw.jumps, operands),
-            xors: each_state(&raw.xors, operands),
-            stores: each_state(&raw.stores, |(a, v, size)| {
-                Some(Store {
-                    addr: res(a, e),
-                    value: res(v, e),
-                    size: *size,
-                    place: a.place().map(|p| (p, v.clone())),
-                })
-            }),
-            lddws: raw.lddws.clone(),
-            mem_loads: each_state(&raw.mem_loads, |a| Some(res(a, e))),
-            loops: fns[f].loops.clone(),
-            body_effects: fns[f].body_effects.clone(),
-        };
-        out.snapshots.insert(*f, snap);
-    }
-    for (&idx, call) in calls {
-        match call {
-            Call::Syscall { name, via_reloc } => {
-                let mut selectors: Option<ConstSet> = Some(ConstSet::new());
-                let (mut attributed, mut reachable) = (false, false);
-                for (f, info) in &fns {
-                    if let Some(states) = info.raw.calls.get(&idx) {
-                        attributed = true;
-                        reachable |= reachable_fns.contains(f);
-                        for c in states {
-                            selectors = merge(&selectors, &resolve(&c.regs[R1], &ev[f]));
-                        }
-                    }
-                }
-                // Unattributed code, or a parameter with no constant from any
-                // caller (e.g. a cycle of functions passing it around): unknown.
-                if !attributed || selectors.as_ref().is_some_and(|s| s.is_empty()) {
-                    selectors = None;
-                }
-                out.sites.push(SiteResult {
-                    idx,
-                    name: name.clone(),
-                    via_reloc: *via_reloc,
-                    reachable,
-                    selectors,
-                });
-            }
-            Call::Unresolved(h) => *out.unresolved.entry(*h).or_default() += 1,
-            Call::Indirect => out.indirect_calls += 1,
-            _ => {}
-        }
-    }
-    out.sites.sort_by_key(|s| s.idx);
-    out
 }
 
 /// What each function's callers see of it, its effects, keyed by its entry instruction.
 pub type Summaries = FxHashMap<usize, Effects>;
 
+/// A function analysed: its entry instruction, what was recorded in it, and its summary.
+type Analysed<F> = (usize, FnInfo<F>, Effects);
+
 /// Analyse every function callee first, along `graph`, so that each call forgets only what its
 /// callee writes and takes up its other effects (see `effects`), and execution goes on after it only
 /// where the callee returns. Components of the call graph at the same level (one above the highest
 /// component they call) do not depend on each other, and are analysed in parallel.
-pub(super) fn analyze_callees_first(
+fn analyze_callees_first<O: Observer>(
     code: &Code,
     calls: &Calls,
     graph: &CallGraph,
-) -> (BTreeMap<usize, FnInfo>, Summaries) {
-    let stops = graph.stops(calls);
+    semantics: &Semantics,
+    observer: &(dyn Fn() -> O + Sync),
+) -> (BTreeMap<usize, FnInfo<O::Facts>>, Summaries) {
+    let stops = graph.stops(calls, semantics);
     let (components, callees) = (&graph.components, &graph.callees);
     let mut component_of: FxHashMap<usize, usize> = FxHashMap::default();
     let mut level_of = vec![0; components.len()];
@@ -225,12 +155,18 @@ pub(super) fn analyze_callees_first(
     let mut fns = BTreeMap::new();
     let mut summaries = Summaries::default();
     for level in levels {
-        let done: Vec<Vec<(usize, FnInfo, Effects)>> = level
+        let done: Vec<Vec<Analysed<O::Facts>>> = level
             .par_iter()
             .map(|&c| {
                 let (members, cyclic) = &components[c];
-                let returning = &graph.returning;
-                analyze_component(code, calls, &stops, members, *cyclic, &summaries, returning)
+                let component = Component {
+                    members,
+                    cyclic: *cyclic,
+                    returning: &graph.returning,
+                };
+                analyze_component(
+                    code, calls, &stops, &component, semantics, &summaries, observer,
+                )
             })
             .collect();
         for (e, info, summary) in done.into_iter().flatten() {
@@ -241,24 +177,38 @@ pub(super) fn analyze_callees_first(
     (fns, summaries)
 }
 
+/// One component of the call graph: its functions, whether it is a cycle, and the functions of the
+/// call graph that return.
+struct Component<'a> {
+    members: &'a [usize],
+    cyclic: bool,
+    returning: &'a FxHashSet<usize>,
+}
+
 /// Analyse the functions of one component of the call graph, given the summaries of those it
-/// calls, and summarise them (`summarize`), those in `returning` returning. A cycle starts from
-/// doing nothing else, and is analysed again with what the last round found until its summaries
-/// stop changing, each round's joined with the last's (`grown`).
-pub(super) fn analyze_component(
+/// calls (`done`), and summarise them (`summarize`). A cycle starts from doing nothing else, and is
+/// analysed again with what the last round found until its summaries stop changing, each round's
+/// joined with the last's (`grown`). Each analysis of a function is shown to an observer of its
+/// own; the last is kept.
+fn analyze_component<O: Observer>(
     code: &Code,
     calls: &Calls,
     stops: &Stops,
-    members: &[usize],
-    cyclic: bool,
+    component: &Component,
+    semantics: &Semantics,
     done: &Summaries,
-    returning: &FxHashSet<usize>,
-) -> Vec<(usize, FnInfo, Effects)> {
-    let analyze = |own: &Summaries| -> Vec<FnInfo> {
+    observer: &(dyn Fn() -> O + Sync),
+) -> Vec<Analysed<O::Facts>> {
+    let Component {
+        members,
+        cyclic,
+        returning,
+    } = *component;
+    let analyze = |own: &Summaries| -> Vec<FnInfo<O::Facts>> {
         let lookup = |t: usize| own.get(&t).or_else(|| done.get(&t));
         members
             .iter()
-            .map(|&m| analyze_function(code, calls, stops, m, &lookup))
+            .map(|&m| analyze_function(code, calls, stops, m, semantics, &lookup, observer()))
             .collect()
     };
     let returns = |m: usize| returning.contains(&m);
@@ -274,7 +224,7 @@ pub(super) fn analyze_component(
     loop {
         round += 1;
         let infos = analyze(&own);
-        let mut found = summarize(members, &infos, cyclic, calls, done, &returns);
+        let mut found = summarize(members, &infos, cyclic, calls, semantics, done, &returns);
         if !cyclic {
             return with_summaries(members, infos, &found);
         }
@@ -298,14 +248,15 @@ pub(super) fn analyze_component(
 }
 
 /// The summaries of the functions `members` of one component of the call graph, from what was
-/// recorded in them (`infos`), given those of the functions it calls (`done`): their effects
-/// (`of_component`), and whether each returns (`returns`, settled by the call graph), with
-/// what memory it is given holds then (`FnInfo::returns`).
-pub(super) fn summarize(
+/// recorded in them (`infos`), given those of the functions it calls (`done`) and of the syscalls
+/// (`semantics`): their effects (`of_component`), and whether each returns (`returns`, settled by
+/// the call graph), with what memory it is given holds then (`FnInfo::returns`).
+fn summarize<F>(
     members: &[usize],
-    infos: &[FnInfo],
+    infos: &[FnInfo<F>],
     cyclic: bool,
     calls: &Calls,
+    semantics: &Semantics,
     done: &Summaries,
     returns: &dyn Fn(usize) -> bool,
 ) -> Summaries {
@@ -316,14 +267,13 @@ pub(super) fn summarize(
             entry,
             body: &info.body_effects,
             calls: info
-                .raw
                 .calls
                 .iter()
                 .flat_map(|(&site, states)| states.iter().map(move |c| (site, c)))
                 .collect(),
         })
         .collect();
-    let mut found = of_component(&functions, cyclic, calls, &|t| done.get(&t));
+    let mut found = of_component(&functions, cyclic, calls, semantics, &|t| done.get(&t));
     members
         .iter()
         .zip(infos)
@@ -341,11 +291,11 @@ pub(super) fn summarize(
 }
 
 /// Each of `members` with what was recorded in it and its summary.
-pub(super) fn with_summaries(
+fn with_summaries<F>(
     members: &[usize],
-    infos: Vec<FnInfo>,
+    infos: Vec<FnInfo<F>>,
     summaries: &Summaries,
-) -> Vec<(usize, FnInfo, Effects)> {
+) -> Vec<Analysed<F>> {
     members
         .iter()
         .copied()

@@ -16,10 +16,7 @@ use crate::{
         returns::{ResultAt, Returns},
         store::{Contents, PartialStore},
     },
-    interpret::{
-        snapshot::PerState,
-        state::{Slot, State, forget_from},
-    },
+    interpret::state::{PerState, Slot, State, forget_from},
     sbpf::{
         self, Call, Code, Instr, OP_LSH64_IMM, OP_MUL64_IMM, OP_OR64_REG, OP_SUB64_REG,
         OP_XOR64_IMM, OP_XOR64_REG, load_size,

@@ -1,7 +1,7 @@
 //! What functions do with the memory their registers point to, in terms of the registers they are
 //! given: their effects.
 //!
-//! A syscall's effects are known (`syscalls`). A function's own body adds those it shows, and each
+//! A syscall's effects are known (`semantics`). A function's own body adds those it shows, and each
 //! call passes its callee's effects up, translated through the registers at the call
 //! (`memory::ArgMemory::through_call`); `summaries` puts these together for the functions of one
 //! component of the call graph, as `interpret` analyses them callee first. `memory::keys_at` reads
@@ -20,18 +20,17 @@ pub mod memory;
 pub mod returns;
 pub mod store;
 pub mod summaries;
-pub mod syscalls;
 #[cfg(test)]
 mod tests;
 
 use crate::{
+    domain::closed::RawCall,
     effects::{
         memory::{ArgMemory, Memory},
         returns::Returns,
         store::PartialStore,
         summaries::covered,
     },
-    interpret::snapshot::RawCall,
 };
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
