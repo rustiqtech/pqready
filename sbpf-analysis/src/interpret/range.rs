@@ -224,7 +224,7 @@ fn analyze_component<O: Observer>(
     loop {
         round += 1;
         let infos = analyze(&own);
-        let mut found = summarize(members, &infos, cyclic, calls, semantics, done, &returns);
+        let mut found = summarize(component, &infos, calls, stops, semantics, done);
         if !cyclic {
             return with_summaries(members, infos, &found);
         }
@@ -247,19 +247,24 @@ fn analyze_component<O: Observer>(
     }
 }
 
-/// The summaries of the functions `members` of one component of the call graph, from what was
-/// recorded in them (`infos`), given those of the functions it calls (`done`) and of the syscalls
-/// (`semantics`): their effects (`of_component`), and whether each returns (`returns`, settled by
-/// the call graph), with what memory it is given holds then (`FnInfo::returns`).
+/// The summaries of the functions of one component of the call graph, from what was recorded in
+/// them (`infos`), given those of the functions it calls (`done`) and of the syscalls
+/// (`semantics`), and the calls that never return (`stops`): their effects (`of_component`), and
+/// whether each returns (`Component::returning`, settled by the call graph), with what memory it
+/// is given holds then (`FnInfo::returns`) and the numbers `r0` may be (`FnInfo::r0_within`).
 fn summarize<F>(
-    members: &[usize],
+    component: &Component,
     infos: &[FnInfo<F>],
-    cyclic: bool,
     calls: &Calls,
+    stops: &Stops,
     semantics: &Semantics,
     done: &Summaries,
-    returns: &dyn Fn(usize) -> bool,
 ) -> Summaries {
+    let Component {
+        members,
+        cyclic,
+        returning,
+    } = *component;
     let functions: Vec<Function> = members
         .iter()
         .zip(infos)
@@ -273,16 +278,19 @@ fn summarize<F>(
                 .collect(),
         })
         .collect();
-    let mut found = of_component(&functions, cyclic, calls, semantics, &|t| done.get(&t));
+    let mut found = of_component(&functions, cyclic, calls, stops, semantics, &|t| {
+        done.get(&t)
+    });
     members
         .iter()
         .zip(infos)
         .map(|(m, info)| {
             let mut effects = found.remove(m).unwrap_or_default();
-            if returns(*m) {
+            if returning.contains(m) {
                 let returned = info.returns.clone();
                 let returned = returned.unwrap_or_else(|| Returns::Always(PartialStore::new()));
                 effects.insert(MustEffect::Returns(returned));
+                effects.extend(info.r0_within.map(MustEffect::R0Within));
             }
             settle(&mut effects);
             (*m, effects)

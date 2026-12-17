@@ -26,7 +26,7 @@ pub fn resolve(v: &Val, ev: &EntryVals) -> Option<ConstSet> {
         // Left unresolved for now, so that existing results do not change.
         Val::Entry(..) => None,
         // A stack address is not a constant: it depends on where the frame is.
-        Val::Stack(_) | Val::Loaded(..) | Val::Unknown => None,
+        Val::Stack(_) | Val::Loaded(..) | Val::Within(_) | Val::Unknown => None,
     }
 }
 

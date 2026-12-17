@@ -2,7 +2,7 @@
 //! function's own state resolved away.
 
 use crate::{
-    domain::{const_set::ConstSet, offset::Offset, pointers::Pointers},
+    domain::{const_set::ConstSet, offset::Offset, pointers::Pointers, wrapped::Wrapped},
     sbpf::registers::Reg,
 };
 use imbl::OrdMap;
@@ -138,6 +138,8 @@ pub enum Val {
     Stack(Offset),
     /// The value read from this place: 1, 2, 4 or 8 bytes.
     Loaded(Place, u8),
+    /// None of those, but one of these numbers, read unsigned.
+    Within(Wrapped),
 }
 
 impl Val {

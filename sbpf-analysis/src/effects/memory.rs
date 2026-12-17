@@ -13,16 +13,19 @@ use crate::{
     interpret::call::RawCall,
     observe::snapshots::AtCall,
     program::regions::{self, DataRegion},
-    sbpf::registers::Reg,
+    sbpf::{self, registers::Reg},
 };
 use std::collections::BTreeSet;
 use std::fmt;
 
 /// Memory an effect acts on, as the function sees it: memory it reaches from one of its registers,
-/// or memory it cannot tell apart, which may be any it reaches.
+/// or memory it cannot tell apart, which may be any it reaches; or, for memory written, memory not
+/// told apart but at an address known not to be in the stack (`sbpf::STACK_ADDRESSES`), which may
+/// be any memory but a stack frame, as an allocator's heap is (`located`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Memory {
     Arg(ArgMemory),
+    OffStack,
     Unknown,
 }
 
@@ -65,6 +68,7 @@ impl Memory {
     pub(super) fn widened(self, other: Memory) -> Option<Memory> {
         match (self, other) {
             (Memory::Arg(a), Memory::Arg(b)) => a.widened(b).map(Memory::Arg),
+            (Memory::OffStack, Memory::OffStack) => Some(Memory::OffStack),
             (Memory::Unknown, Memory::Unknown) => Some(Memory::Unknown),
             _ => None,
         }
@@ -74,6 +78,7 @@ impl Memory {
     pub(super) fn through_call(self, c: &RawCall) -> Option<Memory> {
         match self {
             Memory::Arg(m) => m.through_call(c),
+            Memory::OffStack => Some(Memory::OffStack),
             Memory::Unknown => Some(Memory::Unknown),
         }
     }
@@ -83,6 +88,7 @@ impl Memory {
     pub(super) fn located_through(self, c: &RawCall) -> Option<Memory> {
         match self {
             Memory::Arg(m) => m.located_through(c),
+            Memory::OffStack => Some(Memory::OffStack),
             Memory::Unknown => Some(Memory::Unknown),
         }
     }
@@ -159,7 +165,8 @@ impl ArgMemory {
 
     /// This memory, a callee's, as the calling function sees it, where only the address matters,
     /// not what the memory holds when the call is made: memory written, or the descriptors of
-    /// memory hashed. As `through_call`, but a copy in the caller's frame is not the memory copied.
+    /// memory hashed. As `through_call`, but a copy in the caller's frame is not the memory copied,
+    /// and memory not told apart may be told outside the stack (`located`).
     pub(super) fn located_through(self, c: &RawCall) -> Option<Memory> {
         let len = self.len.through_call(c);
         let Some((held, pointers)) = self.followed(c) else {
@@ -167,7 +174,7 @@ impl ArgMemory {
         };
         match (&held, pointers.is_none()) {
             (Val::Stack(_) | Val::Consts(_), true) => None,
-            _ => Some(arg_or_unknown(behind(&held, pointers, self.offset), len)),
+            _ => Some(located(&held, pointers, self.offset, len)),
         }
     }
 
@@ -212,6 +219,34 @@ impl ArgMemory {
         (1..n / 8)
             .all(|j| copied(j) == Some((reg, pointers, from)))
             .then_some((reg, pointers, Offset::at(from)))
+    }
+}
+
+/// The memory `offset` bytes on from address `held`, after following `pointers`, `len` bytes, where
+/// it is written: memory reached from one of the function's registers (`behind`); else, where
+/// `held` is a number no offset takes into the stack (`sbpf::STACK_ADDRESSES`), memory outside
+/// it, as the VM has every access within one region of its memory map; else memory not told
+/// apart.
+pub(super) fn located(held: &Val, pointers: Pointers, offset: Offset, len: Len) -> Memory {
+    if let Some((reg, pointers, offset)) = behind(held, pointers, offset) {
+        return Memory::Arg(ArgMemory {
+            reg,
+            pointers,
+            offset,
+            len,
+        });
+    }
+    let (stack_lo, stack_hi) = sbpf::STACK_ADDRESSES;
+    match held {
+        Val::Within(within)
+            if pointers.is_none()
+                && within
+                    .plus_between(offset.lo(), offset.hi())
+                    .avoids(stack_lo, stack_hi) =>
+        {
+            Memory::OffStack
+        }
+        _ => Memory::Unknown,
     }
 }
 

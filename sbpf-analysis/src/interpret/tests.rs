@@ -9,6 +9,7 @@ use crate::{
         runs::{Held, Run, Runs, forget_write, insert_run},
         symbolic::{Affine, Base, Def, Ident, Loc, Sym, Term, Var},
         value::Value,
+        wrapped::Wrapped,
         zone::Zone,
     },
     effects::{
@@ -935,7 +936,7 @@ fn memcpy_wrapper() -> [[u8; 8]; 2] {
 }
 
 /// The effects of a function writing `len` bytes from `offset` in r1's memory, returning with
-/// the partial store of `runs`.
+/// the partial store of `runs`, and `r0` not bounded.
 fn writes_r1<const N: usize>(offset: i64, len: Len, runs: [(ArgMemory, Contents); N]) -> Effects {
     let m = ArgMemory {
         reg: R1,
@@ -948,6 +949,7 @@ fn writes_r1<const N: usize>(offset: i64, len: Len, runs: [(ArgMemory, Contents)
         Effect::from(MustEffect::Returns(Returns::Always(
             runs.into_iter().collect(),
         ))),
+        Effect::from(MustEffect::R0Within(Wrapped::ALL)),
     ]
     .into()
 }
@@ -1132,6 +1134,7 @@ fn a_callee_writing_through_a_loaded_pointer_forgets_it() {
     let expected = [
         Effect::from(MayEffect::Writes(Memory::Arg(behind))),
         Effect::from(MustEffect::Returns(Returns::Always(returned))),
+        Effect::from(MustEffect::R0Within(Wrapped::ALL)),
     ];
     assert_eq!(r.summaries[&12], expected.into());
 }
@@ -2095,6 +2098,8 @@ fn a_comparison_wrapped_as_slice_inequality_is_recognised() {
     // memcmp's comparisons in the caller's terms: r2 bytes.
     let mut returning = compared([R1, R3], Len::Reg(R2));
     returning.insert(MustEffect::Returns(Returns::Always(PartialStore::new())));
+    // r0 is not bounded: an and is not followed.
+    returning.insert(MustEffect::R0Within(Wrapped::ALL));
     assert_eq!(r.effects[&0], returning);
 }
 
@@ -2620,4 +2625,119 @@ fn memory_found_equal_by_sol_memcmp_holds_what_it_was_compared_with() {
     let (code, r) = snaps(&prog, &[0], true);
     let read = &r.snapshots[&0].calls[&at_slot(&code, 13)];
     assert_eq!(one(read).raw[R2], consts(KEY_FIRST));
+}
+
+/// An allocator (six slots): zero, or `r1` where it is at least the heap's start plus 8, read
+/// unsigned, as a bump allocator's check of what it hands out has it.
+fn allocator() -> Vec<[u8; 8]> {
+    let [a, b] = lddw(2, 0x3_0000_0008);
+    vec![
+        a,
+        b,
+        mov(0, 0),
+        instr(0x2d, 2, 1, 1, 0), // if r2 > r1 goto exit (unsigned)
+        instr(sbpf::OP_MOV64_REG, 0, 1, 0, 0),
+        exit(),
+    ]
+}
+
+#[test]
+fn an_unsigned_comparison_with_a_constant_bounds_the_other_operand() {
+    // The allocator returns 0, or r1 at least 0x3_0000_0008: from there round past the largest
+    // number to 0.
+    let (_, r) = snaps(&allocator(), &[0], true);
+    assert_eq!(
+        r.summaries[&0].must().r0_within(),
+        Wrapped::from_to(0x3_0000_0008, 0)
+    );
+}
+
+/// The root (slots 0 to 9) gives a builder (10 to 19) the 16 bytes at r10 - 16 and, in r2, an
+/// address in its frame (`r10 - 24`, holding 9) or else in its own r1's memory (`r1 + 16`); the
+/// builder gets memory from the allocator (20 to 25) and writes 7 there, then 1 at its r1 and a
+/// copy of its r2's first 8 bytes at r1 + 8. The root then reads both words into r1 and r2 for
+/// the curve call.
+fn building(source_in_frame: bool) -> (Code, RangeResult) {
+    let source = match source_in_frame {
+        true => [
+            instr(sbpf::OP_MOV64_REG, 2, 10, 0, 0),
+            instr(sbpf::OP_ADD64_IMM, 2, 0, 0, -24),
+        ],
+        false => [
+            instr(sbpf::OP_MOV64_REG, 2, 1, 0, 0),
+            instr(sbpf::OP_ADD64_IMM, 2, 0, 0, 16),
+        ],
+    };
+    let mut prog = vec![
+        instr(0x7a, 10, 0, -24, 9), // 0: *(r10 - 24) = 9
+        source[0],
+        source[1],
+        instr(sbpf::OP_MOV64_REG, 1, 10, 0, 0), // 3
+        instr(sbpf::OP_ADD64_IMM, 1, 0, 0, -16),
+        call_to(5, 10),
+        instr(LDXDW, 1, 10, -16, 0), // 6
+        instr(LDXDW, 2, 10, -8, 0),
+        syscall(CURVE), // 8
+        exit(),
+        instr(sbpf::OP_MOV64_REG, 6, 1, 0, 0), // 10: r6 = r1
+        instr(sbpf::OP_MOV64_REG, 7, 2, 0, 0), // r7 = r2
+        mov(1, 64),
+        call_to(13, 20),
+        instr(0x7a, 0, 0, 8, 7), // 14: *(r0 + 8) = 7
+        instr(0x7a, 6, 0, 0, 1), // *(r6 + 0) = 1
+        instr(LDXDW, 3, 7, 0, 0),
+        instr(STXDW, 6, 3, 8, 0), // *(r6 + 8) = *r7
+        exit(),
+        exit(),
+    ];
+    prog.extend(allocator());
+    snaps(&prog, &[0], true)
+}
+
+#[test]
+fn writes_into_memory_an_allocator_returns_are_off_the_stack() {
+    let (code, r) = building(true);
+    let builder = at_slot(&code, 10);
+    let written: Vec<Memory> = r.summaries[&builder]
+        .may()
+        .filter_map(MayEffect::written)
+        .collect();
+    assert!(written.contains(&Memory::OffStack));
+    assert!(!written.contains(&Memory::Unknown));
+    // What the builder returns with holds still: 1, and a copy of its r2's memory.
+    let curve = one(&r.snapshots[&0].calls[&at_slot(&code, 8)]);
+    assert_eq!(curve.raw[R1], consts(1));
+    assert_eq!(curve.raw[R2], consts(9));
+}
+
+#[test]
+fn a_copy_of_memory_off_the_caller_s_frame_is_not_kept_past_writes_off_the_stack() {
+    // The builder copies the root's own r1's memory, which may be where it wrote 7.
+    let (code, r) = building(false);
+    let curve = one(&r.snapshots[&0].calls[&at_slot(&code, 8)]);
+    assert_eq!(curve.raw[R1], consts(1));
+    assert_eq!(curve.raw[R2], Val::Loaded(Place::Frame(Offset::at(-8)), 8));
+}
+
+#[test]
+fn a_callee_that_never_returns_passes_up_no_writes() {
+    // 0: if r1 == 0 goto 2; 1: exit; 2: call 4. 4: a write through a pointer read from a constant
+    // address, not told apart, then abort.
+    let [a, b] = lddw(2, 0x1000);
+    let prog = [
+        instr(0x15, 1, 0, 1, 0),
+        exit(),
+        call_to(2, 4),
+        exit(),
+        a,
+        b,
+        instr(LDXDW, 2, 2, 0, 0),
+        instr(0x7a, 2, 0, 0, 1),
+        syscall("abort"),
+        exit(),
+    ];
+    let (code, r) = snaps(&prog, &[0], true);
+    let writes = |e: &MayEffect| matches!(e, MayEffect::Writes(_));
+    assert!(r.summaries[&at_slot(&code, 4)].may().any(writes));
+    assert!(!r.summaries[&0].may().any(writes));
 }

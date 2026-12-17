@@ -12,7 +12,10 @@ use crate::{
             trimmed,
         },
         symbolic::{Affine, Base, Def, Ident, Loc, Sym, Term, Var},
-        value::{Equalities, MAX_SET, Value, joined_excluded, names_one, offset_in, part_of},
+        value::{
+            Equalities, MAX_SET, Value, joined_excluded, joined_within, names_one, offset_in,
+            part_of,
+        },
         zone::{Zone, proves},
     },
     effects::{
@@ -294,6 +297,44 @@ impl State {
         Some(())
     }
 
+    /// This state where `v`, held in registers `holding`, is from `lo` up to `hi` read unsigned, as
+    /// on an edge out of an unsigned comparison with a constant; None where it cannot be. Each
+    /// location holding it by an affine identity, which names one value throughout, takes the
+    /// bounds too, as for constants (`equal`), but a location whose constants are known, which
+    /// say more.
+    pub(super) fn bounded(&mut self, v: &Value, holding: &[Reg], lo: u64, hi: u64) -> Option<()> {
+        if v.consts.is_some() {
+            return Some(());
+        }
+        let is = v
+            .ident
+            .filter(|&i| names_one(i) && matches!(i, Ident::Affine(_)));
+        let same = |w: &Value| is.is_some() && w.ident == is;
+        let narrowed = |w: &mut Value| -> Option<()> {
+            if w.consts.is_none() {
+                w.within = w.within.meet_range(lo, hi)?;
+            }
+            Some(())
+        };
+        for r in Reg::all() {
+            if holding.contains(&r) || same(&self.regs[r]) {
+                narrowed(&mut self.regs_mut()[r])?;
+            }
+        }
+        let slots: Vec<Slot> = self
+            .frame
+            .iter()
+            .filter(|(_, w)| same(w))
+            .map(|(&k, _)| k)
+            .collect();
+        for k in slots {
+            narrowed(Arc::make_mut(
+                self.frame.get_mut(&k).expect("a slot just found"),
+            ))?;
+        }
+        Some(())
+    }
+
     /// A comparison of `a` with `b`: where both are loaded, `size` bytes each, from memory reached
     /// through different bases, a run of each compared with the other (see `compared`).
     pub(super) fn compare(&mut self, a: &Value, b: &Value) {
@@ -337,6 +378,7 @@ impl State {
             ident: v.ident.map(|id| id.earlier_at(at)),
             consts: v.consts.clone(),
             excluded: v.excluded.clone(),
+            within: v.within,
             equal_when_zero: v
                 .equal_when_zero
                 .iter()
@@ -422,15 +464,16 @@ impl State {
 
     /// `other` joined into this state at the block at position `at`, as paths join there; whether
     /// it changed. A location keeps what both paths say: the constants of either (unknown past
-    /// `MAX_SET`); the identity both hold, but one from the visit before; or, where they differ,
-    /// counted from the same base, a symbol (`φ`). Where on both paths it is a location already
-    /// given a symbol here times a factor plus a constant (`derived`), as a pointer stepping with a
-    /// counter is, it is that symbol times the factor plus the constant; otherwise a symbol of its
-    /// own, equal on each path to its value there past the base, which each path's bounds take in.
-    /// A value an instruction computed that nothing bounds on its path gets none
-    /// (`unbounded_computed`). Frame slots known on one path only go. Runs keep what both paths say
-    /// (`joined_runs`). The bounds then keep only the numbers still named, and are joined, or at a
-    /// loop's head widened (`how`). A frame slot past 32-bit offsets gets no symbol.
+    /// `MAX_SET`), or the numbers either may be (`joined_within`); the identity both hold, but one
+    /// from the visit before; or, where they differ, counted from the same base, a symbol (`φ`).
+    /// Where on both paths it is a location already given a symbol here times a factor plus a
+    /// constant (`derived`), as a pointer stepping with a counter is, it is that symbol times the
+    /// factor plus the constant; otherwise a symbol of its own, equal on each path to its value
+    /// there past the base, which each path's bounds take in. A value an instruction computed that
+    /// nothing bounds on its path gets none (`unbounded_computed`). Frame slots known on one path
+    /// only go. Runs keep what both paths say (`joined_runs`). The bounds then keep only the
+    /// numbers still named, and are joined, or at a loop's head widened (`how`). A frame slot past
+    /// 32-bit offsets gets no symbol.
     pub(super) fn merge(&mut self, other: &State, how: Merge, at: u32) -> bool {
         if self == other {
             return false;
@@ -525,6 +568,7 @@ impl State {
                 _ => None,
             };
             let excluded = joined_excluded(a, b, &consts);
+            let within = joined_within(a, b, &consts, how);
             let ident = match (a.ident, b.ident) {
                 (Some(x), Some(y)) if x == y && !x.is_earlier() => Some(x),
                 (Some(Ident::Affine(_)), Some(Ident::Affine(_))) => {
@@ -552,6 +596,7 @@ impl State {
                 ident,
                 consts,
                 excluded,
+                within,
                 equal_when_zero,
             };
             match (loc, slot) {
@@ -630,10 +675,12 @@ impl State {
                 theirs.excluded.as_ref().is_some_and(|t| e.is_subset(t))
                     || theirs.consts.as_ref().is_some_and(|c| c.is_disjoint(e))
             });
+            let within = mine.consts.is_some() || mine.within.covers(theirs.bounds());
             let pairs =
                 mine.equal_when_zero.is_empty() || mine.equal_when_zero == theirs.equal_when_zero;
             consts
                 && excluded
+                && within
                 && pairs
                 && (mine.ident.is_none() || mine.ident == theirs.ident || joined_here)
         };

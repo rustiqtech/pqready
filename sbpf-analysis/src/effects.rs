@@ -24,6 +24,7 @@ pub mod summaries;
 mod tests;
 
 use crate::{
+    domain::wrapped::Wrapped,
     effects::{
         memory::{ArgMemory, Memory},
         returns::Returns,
@@ -111,6 +112,9 @@ pub enum MustEffect {
     /// call is not walked. Not passed up through a call: a callee returning is what lets the
     /// caller's paths go on past the call.
     Returns(Returns),
+    /// Returns with `r0` one of these numbers, read unsigned, as an allocator returns zero or an
+    /// address in the heap. Not passed up through a call: it is what the caller's `r0` is after it.
+    R0Within(Wrapped),
 }
 
 /// Something a function does: on some path, or at every return.
@@ -141,10 +145,11 @@ pub struct Effects {
 }
 
 /// What holds at every return of a function, each kind at most once: absent where no return says
-/// it, as for a function that never returns.
+/// it, as for a function that never returns, or, for `r0_within`, where none bounds `r0`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MustEffects {
     returns: Option<Returns>,
+    r0_within: Option<Wrapped>,
 }
 
 impl MustEffects {
@@ -153,19 +158,41 @@ impl MustEffects {
         self.returns.as_ref()
     }
 
-    /// `e` added: where its kind is already there, what both imply (`Returns::met`); one exit
-    /// returning with `e` adds to what every exit says.
+    /// The numbers `r0` may be when the function returns, read unsigned: every number where no
+    /// return bounds it.
+    pub fn r0_within(&self) -> Wrapped {
+        self.r0_within.unwrap_or(Wrapped::ALL)
+    }
+
+    /// `e` added: where its kind is already there, what both imply (`Returns::met`, and for `r0`
+    /// the smallest arc holding both: `Wrapped::hull`); one exit returning with `e` adds to what
+    /// every exit says.
     fn add(&mut self, e: MustEffect) {
-        let MustEffect::Returns(returns) = e;
-        self.returns = Some(match self.returns.take() {
-            Some(kept) => kept.met(&returns),
-            None => returns,
-        });
+        match e {
+            MustEffect::Returns(returns) => {
+                self.returns = Some(match self.returns.take() {
+                    Some(kept) => kept.met(&returns),
+                    None => returns,
+                });
+            }
+            MustEffect::R0Within(within) => {
+                self.r0_within = Some(self.r0_within.map_or(within, |kept| kept.hull(within)));
+            }
+        }
+    }
+
+    /// `r0`'s bounds as `last` had them, or every number where they have moved since, so that a
+    /// cycle's passes end (see `summaries::grown`).
+    pub(super) fn widen_r0(&mut self, last: &MustEffects) {
+        if self.r0_within != last.r0_within && last.r0_within.is_some() {
+            self.r0_within = Some(Wrapped::ALL);
+        }
     }
 
     /// Each one there.
     fn iter(&self) -> impl Iterator<Item = MustEffect> + '_ {
-        self.returns.iter().cloned().map(MustEffect::Returns)
+        let returns = self.returns.iter().cloned().map(MustEffect::Returns);
+        returns.chain(self.r0_within.map(MustEffect::R0Within))
     }
 }
 
@@ -174,7 +201,10 @@ impl Effects {
     pub const fn new() -> Effects {
         Effects {
             may: BTreeSet::new(),
-            must: MustEffects { returns: None },
+            must: MustEffects {
+                returns: None,
+                r0_within: None,
+            },
         }
     }
 
@@ -209,7 +239,7 @@ impl Effects {
 
     /// Whether it has none.
     pub fn is_empty(&self) -> bool {
-        self.may.is_empty() && self.must.returns.is_none()
+        self.may.is_empty() && self.must.returns.is_none() && self.must.r0_within.is_none()
     }
 }
 
@@ -297,11 +327,13 @@ static UNKNOWN: LazyLock<Effects> = LazyLock::new(|| {
 });
 
 /// Whether `effects` may write any of memory `m`: memory not told apart, or bytes of `m` through
-/// the same register and pointers.
+/// the same register and pointers. Memory outside the stack is not counted: whether `m` is there
+/// is told only where the memory it starts at is known, at a call (see `interpret`).
 fn writes_over(effects: &BTreeSet<MayEffect>, m: ArgMemory) -> bool {
     let (base, (lo, end)) = covered(m);
     effects.iter().filter_map(|e| e.written()).any(|w| match w {
         Memory::Unknown => true,
+        Memory::OffStack => false,
         Memory::Arg(w) => {
             let (written_base, (written_lo, written_end)) = covered(w);
             let before = |lo: Option<i64>, end: Option<i64>| lo.zip(end).is_none_or(|(l, e)| l < e);

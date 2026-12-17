@@ -12,7 +12,7 @@ use crate::{
         value::{Equalities, Value, added, names_one, offset_in},
     },
     effects::{
-        Effects,
+        Effects, MayEffect,
         memory::{Len, Memory},
         returns::{ResultAt, Returns},
         store::{Contents, PartialStore},
@@ -35,16 +35,16 @@ use std::sync::Arc;
 /// behind a pointer, everything from each frame address it is given, and every run; through a
 /// register at offsets with no lower bound, everything from where the register points. A write
 /// through an address neither in the frame nor in memory reached from a register may be into any
-/// argument's memory.
+/// argument's memory, as may a write outside the stack, which reaches no frame.
 pub(super) fn call_forgets(out: &mut State, effects: &Effects, st: &State) {
-    let written = || {
-        effects.may().filter_map(|e| match e.written()? {
-            Memory::Arg(m) if m.pointers.is_none() => Some(Some(m)),
-            _ => Some(None),
-        })
-    };
+    let written = || effects.may().filter_map(MayEffect::written);
     let address = |r: Reg| st.regs[r].address();
-    if written().any(|m| m.is_none()) {
+    let anywhere = |m: &Memory| match m {
+        Memory::Arg(m) => !m.pointers.is_none(),
+        Memory::OffStack => false,
+        Memory::Unknown => true,
+    };
+    if written().any(|m| anywhere(&m)) {
         for r in Reg::inputs() {
             if let Some(a) = address(r).filter(|a| a.base == Base::Frame) {
                 forget_from(&mut out.frame, offset_in(a, &st.zone), None);
@@ -53,7 +53,11 @@ pub(super) fn call_forgets(out: &mut State, effects: &Effects, st: &State) {
         out.store = Runs::default();
         return;
     }
-    for m in written().flatten() {
+    for m in written() {
+        let Memory::Arg(m) = m else {
+            out.store = Runs::default();
+            continue;
+        };
         let len = match m.len {
             Len::Fixed(n) => Some(n),
             Len::Reg(r) => st.regs[r]
@@ -122,8 +126,11 @@ pub(super) struct Returned {
 /// VM's stack (`STACK_SIZE`) cannot be.
 /// In memory the caller is given, a run of its own: a copy of its frame word by word, or of memory
 /// it is given where its own runs say nothing of that memory (a copy of what they say is read
-/// word by word). Elsewhere, nothing: what the callee may write is forgotten.
-pub(super) fn returned_with(returned: &PartialStore, st: &State) -> Returned {
+/// word by word). Elsewhere, nothing: what the callee may write is forgotten. Where the callee may
+/// write outside the stack (`off_stack`), a copy only of the caller's frame, which no such write
+/// reaches: memory elsewhere may have been written before the callee copied it (see
+/// `summaries::settle`).
+pub(super) fn returned_with(returned: &PartialStore, st: &State, off_stack: bool) -> Returned {
     let mut out = Returned::default();
     for (m, contents) in returned {
         let Some(to) = m
@@ -142,7 +149,11 @@ pub(super) fn returned_with(returned: &PartialStore, st: &State) -> Returned {
             continue;
         };
         let (source, width) = match *contents {
-            Contents::CopyOf(from) => (caller_address(st, from.reg, from.pointers, from.offset), 8),
+            Contents::CopyOf(from) => {
+                let source = caller_address(st, from.reg, from.pointers, from.offset)
+                    .filter(|a| !off_stack || a.base == Base::Frame);
+                (source, 8)
+            }
             Contents::Constant { width, .. } => (None, width),
         };
         let w = i64::from(width);
@@ -221,8 +232,9 @@ pub(super) fn computed(at: usize, r: Reg) -> Option<Ident> {
 /// jump's edges, they are kept apart where the states allow (`States::add`). What the callee may
 /// write is forgotten first (`call_forgets`). The VM hands a syscall r1 to r5 by value and sets
 /// only r0. After an internal call, r0 to r5 are what the callee left; r6 to r9 and r10 are
-/// restored (sbpf interpreter: `push_frame` and `EXIT`). r0 is the value the call computed, but
-/// where it is the result's constant.
+/// restored (sbpf interpreter: `push_frame` and `EXIT`). r0 is the value the call computed, one of
+/// the numbers the callee returns (`MustEffects::r0_within`), but where it is the result's
+/// constant.
 pub(super) fn called(
     at: usize,
     st: &State,
@@ -246,6 +258,7 @@ pub(super) fn called(
                 (Some(*result), each.chain(rest).collect())
             }
         };
+    let off_stack = callee.may().any(|e| e.written() == Some(Memory::OffStack));
     let mut forgotten = st.clone();
     call_forgets(&mut forgotten, callee, st);
     match call {
@@ -256,6 +269,7 @@ pub(super) fn called(
     }
     forgotten.regs_mut()[R0] = Value {
         ident: computed(at, R0),
+        within: callee.must().r0_within(),
         ..Value::default()
     };
     cases
@@ -264,7 +278,7 @@ pub(super) fn called(
             let mut out = forgotten.clone();
             let returned = match store.is_empty() {
                 true => Returned::default(),
-                false => returned_with(store, st),
+                false => returned_with(store, st, off_stack),
             };
             for (slot, v) in returned.slots {
                 let a = Affine::of(Base::Frame)
@@ -492,8 +506,9 @@ pub(super) enum Comparison {
 /// operands equal, with what that says (`State::equal`), and, where one is zero, what the other's
 /// being zero does (`Value::equal_when_zero`). Signed comparisons give bounds as they are; an
 /// unsigned one only under a constant no less than zero, which it bounds the other operand by from
-/// both sides. Comparisons of 32 bits are not followed. None where these contradict one another:
-/// no execution takes the edge.
+/// both sides. An unsigned comparison with a constant bounds the other operand's numbers, read
+/// unsigned (`State::bounded`). Comparisons of 32 bits are not followed. None where these
+/// contradict one another: no execution takes the edge.
 pub(super) fn refined<'a>(st: &'a State, i: &Instr, taken: bool) -> Option<Cow<'a, State>> {
     if !sbpf::is_cond_jump(i.opc) {
         return Some(Cow::Borrowed(st));
@@ -539,6 +554,38 @@ pub(super) fn refined<'a>(st: &'a State, i: &Instr, taken: bool) -> Option<Cow<'
         let known = out.to_mut();
         for (a, b, holding) in equal {
             known.equal(&a, &b, &holding)?;
+        }
+    }
+    if !signed && !matches!(comparison, Equal) {
+        let single = |v: &Value| v.consts.as_ref().filter(|c| c.len() == 1)?.first().copied();
+        let operands = [
+            (Reg::new(i.dst), &left, single(&right), false),
+            (
+                Reg::new(i.src).filter(|_| i.opc & 0x08 != 0),
+                &right,
+                single(&left),
+                true,
+            ),
+        ];
+        for (reg, v, constant, flipped) in operands {
+            let Some(c) = constant.map(|c| c as u64) else {
+                continue;
+            };
+            // How `v` compares with `c`: as the jump has it, or with the sides swapped.
+            let on_v = match (comparison, flipped) {
+                (Above, false) | (Below, true) => Above,
+                (AtLeast, false) | (AtMost, true) => AtLeast,
+                (Below, false) | (Above, true) => Below,
+                _ => AtMost,
+            };
+            let (lo, hi) = match on_v {
+                Above => (c.checked_add(1)?, u64::MAX),
+                AtLeast => (c, u64::MAX),
+                Below => (0, c.checked_sub(1)?),
+                _ => (0, c),
+            };
+            let holding: Vec<Reg> = reg.into_iter().collect();
+            out.to_mut().bounded(v, &holding, lo, hi)?;
         }
     }
     let (Some(a), Some(b)) = (left.affine(), right.affine()) else {

@@ -6,12 +6,12 @@ use crate::{
     domain::{closed::Val, offset::Offset, pointers::Pointers},
     effects::{
         Effects, MayEffect, WRITES_UNKNOWN,
-        memory::{ArgMemory, Len, Memory, arg_or_unknown, behind},
+        memory::{ArgMemory, Len, Memory, located},
         store::Contents,
         unknown, writes_over,
     },
     interpret::call::RawCall,
-    sbpf::{Call, Calls, registers::Reg},
+    sbpf::{Call, Calls, Stops, registers::Reg},
     semantics::Semantics,
 };
 #[cfg(test)]
@@ -31,13 +31,14 @@ pub struct Function<'a> {
 /// The effects of the functions of one component of the call graph (see `callgraph::walk`),
 /// given those of the functions it calls (`done`) and of the syscalls (`semantics`): each one's own
 /// body's, and its calls' on any path, translated through what each call is given
-/// (`MayEffect::through_call`), the memory written settled (`settle_writes`). The functions of a
-/// cycle are worked out again until none changes, each pass adding to what the last found
-/// (`grown`).
+/// (`MayEffect::through_call`), but writes of a call in `stops` (`own_and_passed`), the memory
+/// written settled (`settle_writes`). The functions of a cycle are worked out again until none
+/// changes, each pass adding to what the last found (`grown`).
 pub fn of_component<'a>(
     functions: &[Function],
     cyclic: bool,
     calls: &Calls,
+    stops: &Stops,
     semantics: &'a Semantics,
     done: &dyn Fn(usize) -> Option<&'a Effects>,
 ) -> BTreeMap<usize, Effects> {
@@ -46,7 +47,7 @@ pub fn of_component<'a>(
         let mut changed = false;
         for f in functions {
             let callee = |t: usize| found.get(&t).or_else(|| done(t));
-            let mut effects = own_and_passed(f, calls, semantics, &callee);
+            let mut effects = own_and_passed(f, calls, stops, semantics, &callee);
             if cyclic && let Some(last) = found.get(&f.entry) {
                 effects = grown(last, effects, pass > functions.len());
             }
@@ -63,7 +64,7 @@ pub fn of_component<'a>(
 }
 
 /// Every function's effects, worked out callee first as `interpret` does, from snapshots, with
-/// Agave's syscalls: for tests that make up their functions.
+/// Agave's syscalls, every call returning: for tests that make up their functions.
 #[cfg(test)]
 pub fn summaries(
     snapshots: &BTreeMap<usize, FnSnapshots>,
@@ -102,7 +103,10 @@ pub fn summaries(
             })
             .collect();
         let semantics = Semantics::agave_default();
-        let component = of_component(&functions, cyclic, calls, &semantics, &|t| found.get(&t));
+        let stops = Stops::default();
+        let component = of_component(&functions, cyclic, calls, &stops, &semantics, &|t| {
+            found.get(&t)
+        });
         found.extend(component);
     }
     found
@@ -114,13 +118,14 @@ pub fn summaries(
 /// and length, widening offsets (`widen_into`), and the hull of what it writes through each base,
 /// widened (`widen_writes`). That ends the passes: the registers, `MAX_POINTERS` and the lengths
 /// seen are finite. The partial store returned with, what both imply (`settle`), only weakens, to
-/// no more than `MAX_SET` constants a word.
+/// no more than `MAX_SET` constants a word; `r0`'s bounds, still moving, go (`widen_r0`).
 pub fn grown(last: &Effects, found: Effects, widen: bool) -> Effects {
     let mut next = last.clone();
     if widen {
         widen_into(&mut next, found);
         settle(&mut next);
         widen_writes(last, &mut next);
+        next.must.widen_r0(&last.must);
     } else {
         next.add(found);
         settle(&mut next);
@@ -177,17 +182,22 @@ pub(super) fn callee_effects<'a>(
 }
 
 /// A function's effects: its body's, and its calls' on any path, in its own terms; `semantics`
-/// gives syscalls', and `callee` internal callees'.
+/// gives syscalls', and `callee` internal callees'. A call in `stops` passes up no writes: its
+/// callee never returns but ends the program, which the VM stops with an error, so nothing after
+/// the call sees what it wrote.
 pub(super) fn own_and_passed<'a>(
     f: &Function,
     calls: &Calls,
+    stops: &Stops,
     semantics: &'a Semantics,
     callee: &dyn Fn(usize) -> Option<&'a Effects>,
 ) -> Effects {
     let mut effects = f.body.clone();
     for &(site, c) in &f.calls {
         let passed = callee_effects(calls, site, semantics, callee);
-        effects.extend(passed.may().filter_map(|e| e.through_call(c)));
+        let returns = !stops.contains(&site);
+        let seen = |e: &MayEffect| returns || !matches!(e, MayEffect::Writes(_));
+        effects.extend(passed.may().filter_map(|e| e.through_call(c)).filter(seen));
     }
     settle(&mut effects);
     effects
@@ -229,7 +239,9 @@ pub(super) fn covering((reg, pointers): (Reg, Pointers), bytes: Covered) -> ArgM
 /// return, less what they may change: nothing where they may write memory not told apart, and no
 /// copy of memory they may write (`writes_over`), as what was loaded there may be what was
 /// written. Memory reached through different registers is taken to be apart, as loads take it
-/// (see `interpret`).
+/// (see `interpret`). Memory written outside the stack leaves what holds, as a write is forgotten
+/// where the function makes it: a copy of memory that may be there is kept, for each call to
+/// tell from where the memory copied starts (`transfer::returned_with`).
 pub fn settle(effects: &mut Effects) {
     settle_writes(&mut effects.may);
     let Some(returns) = effects.must.returns.as_mut() else {
@@ -254,8 +266,9 @@ pub fn settle(effects: &mut Effects) {
 }
 
 /// `effects` with the memory they write settled: only memory not told apart where they write
-/// that; otherwise, through each register and pointers, the bytes covered (`covered`), those
-/// overlapping or adjacent joined. A length taken from a register stays a write of its own.
+/// that; otherwise memory outside the stack, where they write that, and through each register and
+/// pointers, the bytes covered (`covered`), those overlapping or adjacent joined. A length taken
+/// from a register stays a write of its own.
 pub(super) fn settle_writes(effects: &mut BTreeSet<MayEffect>) {
     let written: Vec<Memory> = effects
         .iter()
@@ -268,6 +281,9 @@ pub(super) fn settle_writes(effects: &mut BTreeSet<MayEffect>) {
     if written.contains(&Memory::Unknown) {
         effects.insert(WRITES_UNKNOWN);
         return;
+    }
+    if written.contains(&Memory::OffStack) {
+        effects.insert(MayEffect::Writes(Memory::OffStack));
     }
     let mut by_base: BTreeMap<(Reg, Pointers), Vec<Covered>> = BTreeMap::new();
     let mut lengths_in_registers = Vec::new();
@@ -371,16 +387,18 @@ pub fn body_effects(
     effects
 }
 
-/// What a store of `size` bytes at `addr` writes: memory the function reaches from its registers
-/// (`behind`), none in its own frame or at a constant address, and memory not told apart through
-/// any other address.
+/// What a store of `size` bytes at `addr` writes: memory the function reaches from its registers,
+/// none in its own frame or at a constant address, memory outside the stack through an address
+/// known to be there, and memory not told apart through any other address (`located`).
 pub fn written_by_store(addr: &Val, size: u8) -> Option<MayEffect> {
     if matches!(addr, Val::Stack(_) | Val::Consts(_)) {
         return None;
     }
-    let reached = behind(addr, Pointers::NONE, Offset::ZERO);
-    Some(MayEffect::Writes(arg_or_unknown(
-        reached,
-        Len::Fixed(i64::from(size)),
+    let len = Len::Fixed(i64::from(size));
+    Some(MayEffect::Writes(located(
+        addr,
+        Pointers::NONE,
+        Offset::ZERO,
+        len,
     )))
 }
