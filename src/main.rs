@@ -13,6 +13,7 @@ mod identity;
 mod profile;
 mod report;
 mod rules;
+mod schedule;
 
 use crate::{
     report::{ElfReport, scan_elf},
@@ -20,12 +21,11 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use indicatif::{ParallelProgressIterator, ProgressBar, ProgressStyle};
+use indicatif::{ProgressBar, ProgressStyle};
 use pqready_schema::{
     Class, Confidence, CpiRow, CpiTarget, PqKind, PqRow, SummaryRow, VulnerableKind, VulnerableRow,
 };
 use precompile::RefName;
-use rayon::prelude::*;
 use sbpf_analysis::{
     domain::closed::Val,
     program::elf,
@@ -39,6 +39,12 @@ use std::{
     path::{Path, PathBuf},
 };
 use syscalls::Indication;
+
+/// mimalloc rather than glibc's malloc: the census runs a thread per worker beside rayon's, and
+/// glibc keeps what each thread frees for that thread, so the process held half as much again as
+/// the programs running did, past what `schedule::MemoryGate` lets run.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -72,6 +78,11 @@ enum Cmd {
         raw: PathBuf,
         #[arg(long)]
         out: PathBuf,
+        /// MiB the programs being scanned may be expected to need together (see
+        /// `schedule::EXPECTED_BYTES_PER_ELF_BYTE`); by default, three quarters of the memory
+        /// available at the start.
+        #[arg(long)]
+        memory: Option<u64>,
     },
     /// Scan a single ELF and print what was found (for validation).
     ScanOne { path: PathBuf },
@@ -132,7 +143,7 @@ fn main() -> Result<()> {
             skip_elfs,
             previous,
         }),
-        Cmd::Scan { raw, out } => scan_all(&raw, &out),
+        Cmd::Scan { raw, out, memory } => scan_all(&raw, &out, memory),
         Cmd::ScanOne { path } => scan_one(&path),
         Cmd::Inspect {
             path,
@@ -416,7 +427,7 @@ fn with_identity((s, vs, ps, cs): &Scan, p: &fetch::ProgramRow) -> Scan {
     (summary, vulnerable.collect(), pq.collect(), cpi.collect())
 }
 
-fn scan_all(raw: &Path, out: &Path) -> Result<()> {
+fn scan_all(raw: &Path, out: &Path, memory_mib: Option<u64>) -> Result<()> {
     fs::create_dir_all(out)?;
     let semantics = Semantics::agave_default();
     let refs = precompile::decoded_refs();
@@ -445,18 +456,38 @@ fn scan_all(raw: &Path, out: &Path) -> Result<()> {
             sha => *first.entry(sha).or_insert(i),
         })
         .collect();
-    let unique: Vec<usize> = (0..programs.len()).filter(|&i| source[i] == i).collect();
-    let total = unique.len();
-    let bar = ProgressBar::new(total as u64).with_style(ProgressStyle::with_template(
+    // Largest first, each with the memory its scan is expected to need (`schedule`): the large
+    // ones run beside the many small ones rather than together at the end.
+    let elf_size = |i: usize| fs::metadata(elf_path(raw, &programs[i])).map_or(0, |m| m.len());
+    let mut unique: Vec<(usize, u64)> = (0..programs.len())
+        .filter(|&i| source[i] == i)
+        .map(|i| (i, elf_size(i)))
+        .collect();
+    unique.sort_by_key(|&(i, size)| (std::cmp::Reverse(size), i));
+    let budget = match memory_mib {
+        Some(mib) => mib << 20,
+        None => schedule::available_memory()? / 4 * 3,
+    };
+    let workers = rayon::current_num_threads();
+    eprintln!(
+        "{workers} workers, {} MiB for the programs running",
+        budget >> 20
+    );
+    let bar = ProgressBar::new(unique.len() as u64).with_style(ProgressStyle::with_template(
         "{wide_bar} {pos:>6}/{len:6} {percent:>3}% {per_sec:>11} eta {eta_precise}",
     )?);
     let started = Instant::now();
-    let scanned: HashMap<_, _> = unique
-        .par_iter()
-        .progress_with(bar)
-        .map(|&i| (i, scan_program(&programs[i], raw, &semantics, &refs)))
-        .collect();
+    let scans = schedule::run(
+        &unique,
+        workers,
+        &schedule::MemoryGate::new(budget),
+        |&(_, size)| size * schedule::EXPECTED_BYTES_PER_ELF_BYTE,
+        |&(i, _)| scan_program(&programs[i], raw, &semantics, &refs),
+        || bar.inc(1),
+    );
+    bar.finish();
     let elapsed = started.elapsed();
+    let scanned: HashMap<usize, Scan> = unique.iter().map(|&(i, _)| i).zip(scans).collect();
     let results: Vec<_> = programs
         .iter()
         .zip(&source)
