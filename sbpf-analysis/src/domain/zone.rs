@@ -328,20 +328,6 @@ impl Zone {
     }
 }
 
-/// `a - b ≤ c`, for numbers or addresses from one base, as `zone` bounds them.
-pub(crate) fn proves(zone: &Zone, a: Affine, b: Affine, c: i64) -> bool {
-    let Some((x, y, k)) = Affine::difference(a, b) else {
-        return false;
-    };
-    let Some(c) = c.checked_sub(k) else {
-        return false;
-    };
-    match (x, y) {
-        (Var::Zero, Var::Zero) => c >= 0,
-        (x, y) => zone.proves(x, y, c),
-    }
-}
-
 /// The lowest and highest number `a` may be, as `zone` bounds it.
 pub(crate) fn hull(zone: &Zone, a: Affine) -> (Option<i64>, Option<i64>) {
     if a.base != Base::Zero {

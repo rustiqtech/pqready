@@ -5,10 +5,11 @@
 use crate::{
     domain::{
         const_set::ConstSet,
+        facts::{Comparison, Fact, of_comparison},
         offset::Offset,
         pointers::Pointers,
         runs::{Held, Run, Runs, forget_bytes, held_by, insert_run},
-        symbolic::{Affine, Base, Def, Ident, Loc, Sym, Term, Var},
+        symbolic::{Affine, Base, Def, Ident, Loc, Sym, Term},
         value::{Equalities, Value, added, names_one, offset_in},
     },
     effects::{
@@ -529,31 +530,18 @@ pub(super) fn ored(a: &Value, b: &Value) -> Equalities {
     x.iter().chain(y.iter()).copied().collect()
 }
 
-/// How a conditional jump's first operand compares with its second on an edge out of it.
-#[derive(Clone, Copy)]
-pub(super) enum Comparison {
-    Above,
-    AtLeast,
-    Below,
-    AtMost,
-    Equal,
-}
-
-/// `st`, on the edge out of conditional jump `i` it takes (`taken`) or falls through: with the
-/// comparison it makes, or the one its falling through means, added to the bounds, where both
-/// operands are affine (see `symbolic`) and the comparison gives one; and where it proves its
-/// operands equal, with what that says (`State::equal`), and, where one is zero, what the other's
-/// being zero does (`Value::equal_when_zero`). Signed comparisons give bounds as they are; an
-/// unsigned one only under a constant no less than zero, which it bounds the other operand by from
-/// both sides. An unsigned comparison with a constant bounds the other operand's numbers, read
-/// unsigned (`State::bounded`). Comparisons of 32 bits are not followed. None where these
-/// contradict one another: no execution takes the edge.
+/// `st`, on the edge out of conditional jump `i` it takes (`taken`) or falls through: with what the
+/// comparison it makes says, or the one its falling through means (`facts::of_comparison`), each
+/// fact the state does not entail yet taken in (`State::assume`). Comparisons of 32 bits are not
+/// followed. None where the facts contradict one another or the state: no execution takes the
+/// edge.
 pub(super) fn refined<'a>(st: &'a State, i: &Instr, taken: bool) -> Option<Cow<'a, State>> {
     if !sbpf::is_cond_jump(i.opc) {
         return Some(Cow::Borrowed(st));
     }
+    let registers = i.opc & 0x08 != 0;
     let value = |n: u8| Reg::new(n).map_or(Value::default(), |r| st.regs[r].clone());
-    let (left, right) = match i.opc & 0x08 != 0 {
+    let (left, right) = match registers {
         true => (value(i.dst), value(i.src)),
         false => (value(i.dst), Value::number(i64::from(i.imm))),
     };
@@ -571,103 +559,14 @@ pub(super) fn refined<'a>(st: &'a State, i: &Instr, taken: bool) -> Option<Cow<'
         (0xd0, true) | (0x60, false) => (AtMost, true),
         _ => return Some(Cow::Borrowed(st)),
     };
+    let holding = [Reg::new(i.dst), Reg::new(i.src).filter(|_| registers)];
     let mut out = Cow::Borrowed(st);
-    if let Equal = comparison {
-        let zero = |v: &Value| {
-            v.consts
-                .as_ref()
-                .is_some_and(|c| c.len() == 1 && c.contains(&0))
-        };
-        let holding: Vec<Reg> = [i.dst]
-            .into_iter()
-            .chain((i.opc & 0x08 != 0).then_some(i.src))
-            .filter_map(Reg::new)
-            .collect();
-        let mut equal = vec![(left.clone(), right.clone(), holding)];
-        for (v, other) in [(&left, &right), (&right, &left)] {
-            if zero(other) {
-                let pairs = v.equal_when_zero.iter();
-                equal.extend(pairs.map(|&(a, b)| (Value::of(a), Value::of(b), Vec::new())));
-            }
+    for fact in of_comparison(&left, &right, comparison, signed, holding)? {
+        // Equalities and ranges reach every location holding the value, so they are always taken.
+        let known = matches!(fact, Fact::LessEq { .. }) && out.entails(&fact);
+        if !known {
+            out.to_mut().assume(&fact)?;
         }
-        let known = out.to_mut();
-        for (a, b, holding) in equal {
-            known.equal(&a, &b, &holding)?;
-        }
-    }
-    if !signed && !matches!(comparison, Equal) {
-        let single = |v: &Value| v.consts.as_ref().filter(|c| c.len() == 1)?.first().copied();
-        let operands = [
-            (Reg::new(i.dst), &left, single(&right), false),
-            (
-                Reg::new(i.src).filter(|_| i.opc & 0x08 != 0),
-                &right,
-                single(&left),
-                true,
-            ),
-        ];
-        for (reg, v, constant, flipped) in operands {
-            let Some(c) = constant.map(|c| c as u64) else {
-                continue;
-            };
-            // How `v` compares with `c`: as the jump has it, or with the sides swapped.
-            let on_v = match (comparison, flipped) {
-                (Above, false) | (Below, true) => Above,
-                (AtLeast, false) | (AtMost, true) => AtLeast,
-                (Below, false) | (Above, true) => Below,
-                _ => AtMost,
-            };
-            let (lo, hi) = match on_v {
-                Above => (c.checked_add(1)?, u64::MAX),
-                AtLeast => (c, u64::MAX),
-                Below => (0, c.checked_sub(1)?),
-                _ => (0, c),
-            };
-            let holding: Vec<Reg> = reg.into_iter().collect();
-            out.to_mut().bounded(v, &holding, lo, hi)?;
-        }
-    }
-    let (Some(a), Some(b)) = (left.affine(), right.affine()) else {
-        return Some(out);
-    };
-    // As `x - y ≤ c` bounds on affine forms.
-    let mut bounds: Vec<(Affine, Affine, i64)> = Vec::new();
-    match (comparison, signed) {
-        (Equal, _) => bounds.extend([(a, b, 0), (b, a, 0)]),
-        (Above, true) => bounds.push((b, a, -1)),
-        (AtLeast, true) => bounds.push((b, a, 0)),
-        (Below, true) => bounds.push((a, b, -1)),
-        (AtMost, true) => bounds.push((a, b, 0)),
-        (comparison, false) => {
-            // Under a constant c ≥ 0, unsigned: from 0 up, below or up to c.
-            let constant = |x: Affine| x.constant().is_some_and(|k| k >= 0);
-            let (low, high, below) = match comparison {
-                Below if constant(b) => (a, b, true),
-                AtMost if constant(b) => (a, b, false),
-                Above if constant(a) => (b, a, true),
-                AtLeast if constant(a) => (b, a, false),
-                _ => return Some(out),
-            };
-            bounds.push((low, high, if below { -1 } else { 0 }));
-            bounds.push((Affine::number(0), low, 0));
-        }
-    }
-    let mut zone = out.zone.clone();
-    for (x, y, c) in bounds {
-        let Some((p, n, k)) = Affine::difference(x, y) else {
-            continue;
-        };
-        let Some(c) = c.checked_sub(k) else {
-            continue;
-        };
-        let holds = match (p, n) {
-            (Var::Zero, Var::Zero) => c >= 0,
-            (p, n) => zone.add(p, n, c),
-        };
-        holds.then_some(())?;
-    }
-    if !zone.same(&out.zone) {
-        out.to_mut().zone = zone;
     }
     Some(out)
 }

@@ -3,10 +3,11 @@
 //! them.
 
 use crate::domain::{
+    facts::{Fact, entails},
     join::Merge,
     runs::{Run, Runs},
     symbolic::{Affine, Base, Term},
-    zone::{Zone, hull, proves},
+    zone::{Zone, hull},
 };
 use std::sync::Arc;
 
@@ -51,7 +52,9 @@ pub(super) fn joined_len(
         }
         [Some(len), None] | [None, Some(len)] => {
             let without = usize::from(lens[0].is_some());
-            if !len.is_earlier() && proves(zones[without], len, Affine::number(0), 0) {
+            if !len.is_earlier()
+                && entails(zones[without], &Fact::less_eq(len, Affine::number(0), 0))
+            {
                 return Some(len);
             }
         }

@@ -5,6 +5,7 @@
 use crate::{
     domain::{
         const_set::ConstSet,
+        facts::{Fact, entails},
         join::Merge,
         offset::Offset,
         runs::{
@@ -16,7 +17,7 @@ use crate::{
             Equalities, MAX_SET, Value, joined_excluded, joined_within, names_one, offset_in,
             part_of,
         },
-        zone::{Zone, proves},
+        zone::Zone,
     },
     effects::{
         memory::ArgMemory,
@@ -209,6 +210,39 @@ impl State {
         self.load(a, size).ident == Some(Ident::Loaded(a, size))
     }
 
+    /// Whether this state entails `fact` (`facts::entails`).
+    pub(super) fn entails(&self, fact: &Fact) -> bool {
+        entails(&self.zone, fact)
+    }
+
+    /// This state where `fact` holds, as on an edge out of a comparison (`facts::of_comparison`);
+    /// None where it cannot: the zone bounds a difference (`Zone::add`), equal values each take the
+    /// other's constants (`equal`), and numbers within a range narrow to it (`bounded`).
+    pub(super) fn assume(&mut self, fact: &Fact) -> Option<()> {
+        match fact {
+            &Fact::LessEq { a, b, k } => {
+                let Some((x, y, d)) = Affine::difference(a, b) else {
+                    return Some(());
+                };
+                let Some(c) = k.checked_sub(d) else {
+                    return Some(());
+                };
+                let holds = match (x, y) {
+                    (Var::Zero, Var::Zero) => c >= 0,
+                    (x, y) => self.zone.add(x, y, c),
+                };
+                holds.then_some(())
+            }
+            Fact::Equal { a, b, holding } => self.equal(a, b, holding),
+            Fact::Within {
+                value,
+                holding,
+                lo,
+                hi,
+            } => self.bounded(value, holding, *lo, *hi),
+        }
+    }
+
     /// This state where `a` and `b`, held in registers `holding`, are equal, as on an edge out of a
     /// comparison; None where no execution has them equal, their constants being apart, or those of
     /// one excluded by the other. Each takes the other's constants, as does every location holding
@@ -220,7 +254,7 @@ impl State {
     /// follows but whose value it does not know leaves loads reading `Ident::Loaded` there still,
     /// so a value loaded before it is taken as what the memory holds, as elsewhere
     /// (`Held::Copy`).
-    pub(super) fn equal(&mut self, a: &Value, b: &Value, holding: &[Reg]) -> Option<()> {
+    fn equal(&mut self, a: &Value, b: &Value, holding: &[Reg]) -> Option<()> {
         let consts = match (&a.consts, &b.consts) {
             (Some(x), Some(y)) => Some(x & y),
             (x, y) => x.clone().or_else(|| y.clone()),
@@ -302,7 +336,7 @@ impl State {
     /// location holding it by an affine identity, which names one value throughout, takes the
     /// bounds too, as for constants (`equal`), but a location whose constants are known, which
     /// say more.
-    pub(super) fn bounded(&mut self, v: &Value, holding: &[Reg], lo: u64, hi: u64) -> Option<()> {
+    fn bounded(&mut self, v: &Value, holding: &[Reg], lo: u64, hi: u64) -> Option<()> {
         if v.consts.is_some() {
             return Some(());
         }
@@ -714,8 +748,12 @@ impl State {
                 Held::Against(_) => None,
             });
         let zero = Affine::number(0);
-        let no_bytes =
-            Reg::inputs().filter(|&r| proves(&self.zone, Affine::of(Base::entry(r)), zero, 0));
+        let no_bytes = Reg::inputs().filter(|&r| {
+            entails(
+                &self.zone,
+                &Fact::less_eq(Affine::of(Base::entry(r)), zero, 0),
+            )
+        });
         Exit {
             store: merged_runs(runs.collect::<Vec<_>>()),
             r0: self.regs[R0].consts.clone(),

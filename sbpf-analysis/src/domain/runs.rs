@@ -5,12 +5,13 @@
 use crate::{
     domain::{
         const_set::ConstSet,
+        facts::{Fact, entails},
         join::Merge,
         offset::Offset,
         symbolic::{Affine, Base, Ident, Sym, Term},
         value::{MAX_SET, Value, part_of},
         wrapped::Wrapped,
-        zone::{Zone, hull, proves},
+        zone::{Zone, hull},
     },
     effects::memory::{ArgMemory, ArgStart, Len},
     sbpf::registers::Reg,
@@ -120,13 +121,13 @@ impl Run {
     pub(crate) fn joined(&self, run: &Run, zone: &Zone) -> Option<Run> {
         let into = Affine::subtracted(run.start, self.start)?;
         let within = into.base == Base::Zero
-            && proves(zone, Affine::number(0), into, 0)
-            && proves(zone, into, self.len, 0);
+            && entails(zone, &Fact::less_eq(Affine::number(0), into, 0))
+            && entails(zone, &Fact::less_eq(into, self.len, 0));
         if !within || self.held.moved(into)? != run.held {
             return None;
         }
         let end = Affine::added(into, run.len)?;
-        if proves(zone, end, self.len, 0) {
+        if entails(zone, &Fact::less_eq(end, self.len, 0)) {
             return Some(self.clone());
         }
         (end.term != Term::Unknown).then(|| Run {
@@ -179,9 +180,9 @@ pub(crate) fn piece(zone: &Zone, run: &Run, from: Affine, len: Affine) -> Option
         _ => len,
     };
     let end = Affine::added(from, len)?;
-    let within = proves(zone, Affine::number(0), from, 0)
-        && proves(zone, Affine::number(0), len, -1)
-        && proves(zone, end, run.len, 0);
+    let within = entails(zone, &Fact::less_eq(Affine::number(0), from, 0))
+        && entails(zone, &Fact::less_eq(Affine::number(0), len, -1))
+        && entails(zone, &Fact::less_eq(end, run.len, 0));
     within.then_some(())?;
     Some(Run {
         start: Affine::added(run.start, from)?,
@@ -219,8 +220,8 @@ pub(crate) fn trimmed(run: &Run, zone: &Zone, at: Affine, size: Option<i64>) -> 
         }
         return kept;
     };
-    let below = size.is_some_and(|n| proves(zone, into, Affine::number(0), -n));
-    let above = proves(zone, run.len, into, 0);
+    let below = size.is_some_and(|n| entails(zone, &Fact::less_eq(into, Affine::number(0), -n)));
+    let above = entails(zone, &Fact::less_eq(run.len, into, 0));
     if below || above {
         kept.push(run.clone());
         return kept;
@@ -334,7 +335,9 @@ pub(crate) fn closed_runs(runs: &Runs, zone: &Zone) -> Vec<(ArgMemory, Held)> {
             let register = unit
                 .is_none()
                 .then(|| {
-                    Reg::inputs().find(|&r| proves(zone, Affine::of(Base::entry(r)), run.len, 0))
+                    Reg::inputs().find(|&r| {
+                        entails(zone, &Fact::less_eq(Affine::of(Base::entry(r)), run.len, 0))
+                    })
                 })
                 .flatten();
             let len = match (register, run.len.constant()) {
