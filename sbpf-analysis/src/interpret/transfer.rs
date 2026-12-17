@@ -18,6 +18,7 @@ use crate::{
         store::{Contents, PartialStore},
     },
     interpret::state::{PerState, Slot, State, forget_from},
+    program::regions::ReadOnly,
     sbpf::{
         self, Call, Code, Instr, OP_LSH64_IMM, OP_MUL64_IMM, OP_OR64_REG, OP_SUB64_REG,
         OP_XOR64_IMM, OP_XOR64_REG, load_size,
@@ -126,11 +127,18 @@ pub(super) struct Returned {
 /// VM's stack (`STACK_SIZE`) cannot be.
 /// In memory the caller is given, a run of its own: a copy of its frame word by word, or of memory
 /// it is given where its own runs say nothing of that memory (a copy of what they say is read
-/// word by word). Elsewhere, nothing: what the callee may write is forgotten. Where the callee may
-/// write outside the stack (`off_stack`), a copy only of the caller's frame, which no such write
+/// word by word). A copy of data the VM maps read-only (`read_only`) is what the data holds there,
+/// unit by unit, in the frame and in memory the caller is given alike (`loaded`). Elsewhere,
+/// nothing: what the callee may write is forgotten. Where the callee may write outside the stack
+/// (`off_stack`), a copy only of the caller's frame or of read-only data, which no such write
 /// reaches: memory elsewhere may have been written before the callee copied it (see
 /// `summaries::settle`).
-pub(super) fn returned_with(returned: &PartialStore, st: &State, off_stack: bool) -> Returned {
+pub(super) fn returned_with(
+    returned: &PartialStore,
+    st: &State,
+    read_only: &ReadOnly,
+    off_stack: bool,
+) -> Returned {
     let mut out = Returned::default();
     for (m, contents) in returned {
         let Some(to) = m
@@ -148,10 +156,16 @@ pub(super) fn returned_with(returned: &PartialStore, st: &State, off_stack: bool
         let Some(len) = len.filter(|len| len.constant().is_none_or(|n| n >= 0)) else {
             continue;
         };
+        // A copy's source in read-only data, all of it.
+        let fixed = |a: Affine| {
+            a.constant()
+                .zip(len.constant())
+                .is_some_and(|(k, n)| read_only.holds(k as u64, n as u64))
+        };
         let (source, width) = match *contents {
             Contents::CopyOf(from) => {
                 let source = caller_address(st, from.reg, from.pointers, from.offset)
-                    .filter(|a| !off_stack || a.base == Base::Frame);
+                    .filter(|&a| !off_stack || a.base == Base::Frame || fixed(a));
                 (source, 8)
             }
             Contents::Constant { width, .. } => (None, width),
@@ -164,7 +178,7 @@ pub(super) fn returned_with(returned: &PartialStore, st: &State, off_stack: bool
         let unit = |j: i64| -> Option<Value> {
             match contents {
                 Contents::Constant { values, .. } => Some(Value::one_of(values.clone())),
-                Contents::CopyOf(_) => Some(st.load(source?.plus(j)?, 8)),
+                Contents::CopyOf(_) => Some(loaded(st, read_only, source?.plus(j)?, 8)),
             }
         };
         match to.base {
@@ -187,6 +201,7 @@ pub(super) fn returned_with(returned: &PartialStore, st: &State, off_stack: bool
                 }),
                 (Contents::CopyOf(_), Some(from))
                     if from.base == Base::Frame
+                        || fixed(from)
                         || st.store.iter().any(|run| run.start.base == from.base) =>
                 {
                     for j in units.into_iter().flatten() {
@@ -215,6 +230,14 @@ pub(super) fn returned_with(returned: &PartialStore, st: &State, off_stack: bool
     out
 }
 
+/// What a load of `size` bytes at address `a` reads, in `st`: at a constant address in data the VM
+/// maps read-only (`Code::read_only`), the number the data holds there, which no write changes;
+/// elsewhere what the state follows (`State::load`).
+pub(super) fn loaded(st: &State, read_only: &ReadOnly, a: Affine, size: u8) -> Value {
+    let fixed = a.constant().and_then(|k| read_only.read(k as u64, size));
+    fixed.map_or_else(|| st.load(a, size), Value::number)
+}
+
 /// The value instruction `at` computes into `r`, named by nothing else (`Def::Computed`).
 pub(super) fn computed(at: usize, r: Reg) -> Option<Ident> {
     let sym = Sym {
@@ -226,20 +249,21 @@ pub(super) fn computed(at: usize, r: Reg) -> Option<Ident> {
 }
 
 /// The states after the call at index `at` from `st` before it, where `call` is what it calls and
-/// `callee` that callee's effects: one for each way the callee returns (`effects::Returns`), by
-/// the constants its result is, then where it is none of them, each with what memory holds then
-/// (`returned_with`), and the result its constant, or none of them (`Value::excluded`); as a
-/// jump's edges, they are kept apart where the states allow (`States::add`). What the callee may
-/// write is forgotten first (`call_forgets`). The VM hands a syscall r1 to r5 by value and sets
-/// only r0. After an internal call, r0 to r5 are what the callee left; r6 to r9 and r10 are
-/// restored (sbpf interpreter: `push_frame` and `EXIT`). r0 is the value the call computed, one of
-/// the numbers the callee returns (`MustEffects::r0_within`), but where it is the result's
-/// constant.
+/// `callee` that callee's effects: one for each way the callee returns (`effects::Returns`), by the
+/// constants its result is, then where it is none of them, each with what memory holds then
+/// (`returned_with`; a copy of data the VM maps read-only, `read_only`, reads it), and the result
+/// its constant, or none of them (`Value::excluded`); as a jump's edges, they are kept apart where
+/// the states allow (`States::add`). What the callee may write is forgotten first (`call_forgets`).
+/// The VM hands a syscall r1 to r5 by value and sets only r0. After an internal call, r0 to r5 are
+/// what the callee left; r6 to r9 and r10 are restored (sbpf interpreter: `push_frame` and `EXIT`).
+/// r0 is the value the call computed, one of the numbers the callee returns
+/// (`MustEffects::r0_within`), but where it is the result's constant.
 pub(super) fn called(
     at: usize,
     st: &State,
     call: Option<&Call>,
     callee: &Effects,
+    read_only: &ReadOnly,
 ) -> PerState<State> {
     let empty = PartialStore::new();
     let mut constants = ConstSet::new();
@@ -278,7 +302,7 @@ pub(super) fn called(
             let mut out = forgotten.clone();
             let returned = match store.is_empty() {
                 true => Returned::default(),
-                false => returned_with(store, st, off_stack),
+                false => returned_with(store, st, read_only, off_stack),
             };
             for (slot, v) in returned.slots {
                 let a = Affine::of(Base::Frame)
@@ -330,7 +354,7 @@ pub(super) fn transfer(
     callee: &Effects,
 ) -> PerState<State> {
     if matches!(i.opc, sbpf::OP_CALL | sbpf::OP_CALLX) {
-        return called(at, st, call, callee);
+        return called(at, st, call, callee, &code.read_only);
     }
     let model_alu = code.model_alu;
     let mut out = st.clone();
@@ -452,7 +476,8 @@ pub(super) fn transfer(
             let at = value(i.src)
                 .address()
                 .and_then(|a| a.plus(i64::from(i.off)));
-            out.regs_mut()[d] = at.map_or(Value::default(), |a| st.load(a, size));
+            out.regs_mut()[d] =
+                at.map_or(Value::default(), |a| loaded(st, &code.read_only, a, size));
         }
         _ if writable => out.regs_mut()[d] = Value::default(),
         _ => {}

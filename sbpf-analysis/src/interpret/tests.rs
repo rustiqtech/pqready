@@ -26,6 +26,7 @@ use crate::{
         transfer::{refined, transfer},
     },
     observe::snapshots::{FnSnapshots, RangeSnapshots, RawSnapshots, Snapshots, Store},
+    program::regions::{DataRegion, ReadOnly},
     sbpf::{
         self, Call, Calls, Code, OP_OR64_REG, OP_XOR64_REG, RelocCalls, Stops, classify_calls,
         syscalls::syscall_hash,
@@ -2740,4 +2741,73 @@ fn a_callee_that_never_returns_passes_up_no_writes() {
     let writes = |e: &MayEffect| matches!(e, MayEffect::Writes(_));
     assert!(r.summaries[&at_slot(&code, 4)].may().any(writes));
     assert!(!r.summaries[&0].may().any(writes));
+}
+
+/// `prog` analysed from slot 0, `data` mapped read-only at 0x2000.
+fn reading(prog: &[[u8; 8]], data: &[u8]) -> (Code, RangeResult) {
+    let text: Vec<u8> = prog.concat();
+    let mut code = Code::decode(&text, 0, 0);
+    code.model_alu = true;
+    code.read_only = ReadOnly::of(&[DataRegion {
+        bytes: data,
+        address: 0x2000,
+    }]);
+    let calls = classify_calls(&code, &RelocCalls::default(), &AGAVE);
+    let r = analyzed(&code, &calls, &[0].into());
+    (code, r)
+}
+
+/// 16 bytes of read-only data: two words.
+const DATA: [u8; 16] = [1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0];
+
+#[test]
+fn a_load_from_read_only_data_reads_what_it_holds() {
+    // r1 = *(u64 *)(0x2000 + 8), and r2 the 4 bytes at 0x2000; past the data, nothing known.
+    let [a, b] = lddw(3, 0x2000);
+    let prog = [
+        a,
+        b,
+        instr(LDXDW, 1, 3, 8, 0),
+        instr(0x61, 2, 3, 0, 0),
+        instr(LDXDW, 4, 3, 16, 0),
+        syscall(CURVE),
+        exit(),
+    ];
+    let (code, r) = reading(&prog, &DATA);
+    let curve = one(&r.snapshots[&0].calls[&at_slot(&code, 5)]);
+    assert_eq!(curve.raw[R1], consts(2));
+    assert_eq!(curve.raw[R2], consts(1));
+    assert!(!matches!(curve.raw[R4], Val::Consts(_)));
+}
+
+#[test]
+fn a_callee_s_copy_of_read_only_data_holds_the_data() {
+    // The root gives a copy (at 8) its frame at r10 - 16 and the data's address; the copy writes
+    // the two words through its r1, memory off the stack from the allocator (12) too.
+    let [a, b] = lddw(2, 0x2000);
+    let mut prog = vec![
+        a,
+        b,
+        instr(sbpf::OP_MOV64_REG, 1, 10, 0, 0), // 2
+        instr(sbpf::OP_ADD64_IMM, 1, 0, 0, -16),
+        call_to(4, 8),
+        instr(LDXDW, 1, 10, -16, 0), // 5
+        instr(LDXDW, 2, 10, -8, 0),
+        syscall(CURVE),                        // 7
+        instr(sbpf::OP_MOV64_REG, 6, 1, 0, 0), // 8: r6 = r1
+        instr(sbpf::OP_MOV64_REG, 7, 2, 0, 0), // r7 = r2
+        call_to(10, 18),
+        instr(0x7a, 0, 0, 0, 7), // 11: *(r0 + 0) = 7
+        instr(LDXDW, 3, 7, 0, 0),
+        instr(STXDW, 6, 3, 0, 0),
+        instr(LDXDW, 3, 7, 8, 0),
+        instr(STXDW, 6, 3, 8, 0),
+        exit(),
+        exit(),
+    ];
+    prog.extend(allocator());
+    let (code, r) = reading(&prog, &DATA);
+    let curve = one(&r.snapshots[&0].calls[&at_slot(&code, 7)]);
+    assert_eq!(curve.raw[R1], consts(1));
+    assert_eq!(curve.raw[R2], consts(2));
 }

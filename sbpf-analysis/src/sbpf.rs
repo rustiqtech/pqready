@@ -12,7 +12,7 @@
 pub mod registers;
 pub mod syscalls;
 
-use crate::semantics::Semantics;
+use crate::{program::regions::ReadOnly, semantics::Semantics};
 use rustc_hash::FxHashMap;
 
 /// The addresses of the VM's stack: those whose high 32 bits are 2, as its memory map gives each
@@ -73,6 +73,9 @@ pub struct Code {
     pub model_alu: bool,
     /// Follow 32-bit conditional jumps (see `has_jmp32`). False until the caller sets it.
     pub jmp32: bool,
+    /// The program's data the VM maps read-only with its code: none until the caller, which loads
+    /// the program, sets it.
+    pub read_only: ReadOnly,
 }
 
 impl Code {
@@ -116,6 +119,7 @@ impl Code {
             by_slot,
             model_alu: false,
             jmp32: false,
+            read_only: ReadOnly::default(),
         }
     }
 

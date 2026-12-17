@@ -19,7 +19,7 @@
 //! Roots (entry point, exported functions, functions whose address is taken) define reachability.
 
 use crate::{
-    program::regions::{self, DataRegion},
+    program::regions::{self, DataRegion, ReadOnly},
     sbpf::{Code, OP_LDDW, RelocCall, RelocCalls, has_jmp32, models_alu},
 };
 use anyhow::{Context, Result, bail};
@@ -257,6 +257,7 @@ impl<'a> Program<'a> {
         }
 
         let lddw_values = lddw_relocation_values(&elf, bytes, &ranges);
+        let read_only = ReadOnly::of(&read_only_regions(&elf, bytes));
 
         // Decode each executable range and apply relocated `lddw` values.
         let codes: Vec<Code> = ranges
@@ -269,6 +270,7 @@ impl<'a> Program<'a> {
                 );
                 code.model_alu = models_alu(elf.header.e_flags);
                 code.jmp32 = has_jmp32(elf.header.e_flags);
+                code.read_only = read_only.clone();
                 let base = code.file_base;
                 for i in code
                     .instrs
@@ -618,6 +620,16 @@ fn section_address(elf: &Elf, index: usize) -> Option<u64> {
 /// Loaded, non-code data: allocated sections that are not executable and have file contents, or,
 /// without section headers, non-executable PT_LOAD segments.
 fn data_regions<'a>(elf: &Elf, bytes: &'a [u8]) -> Vec<DataRegion<'a>> {
+    loaded_data(elf, bytes, true)
+}
+
+/// Loaded, non-code data the VM maps read-only: as `data_regions`, but none writable.
+fn read_only_regions<'a>(elf: &Elf, bytes: &'a [u8]) -> Vec<DataRegion<'a>> {
+    loaded_data(elf, bytes, false)
+}
+
+/// Loaded, non-code data (see `data_regions`), writable too where `writable`.
+fn loaded_data<'a>(elf: &Elf, bytes: &'a [u8], writable: bool) -> Vec<DataRegion<'a>> {
     let make = |off: u64, size: u64, vaddr: u64| make_range(bytes.len(), off, size, vaddr);
     let reg = |r: Range| DataRegion {
         bytes: &bytes[r.file_start..r.file_end],
@@ -632,6 +644,7 @@ fn data_regions<'a>(elf: &Elf, bytes: &'a [u8]) -> Vec<DataRegion<'a>> {
                 sh.sh_flags & u64::from(section_header::SHF_ALLOC) != 0
                     && sh.sh_flags & u64::from(section_header::SHF_EXECINSTR) == 0
                     && sh.sh_type != section_header::SHT_NOBITS
+                    && (writable || sh.sh_flags & u64::from(section_header::SHF_WRITE) == 0)
             })
             .filter_map(|(i, sh)| make(sh.sh_offset, sh.sh_size, section_address(elf, i)?))
             .map(reg)
@@ -640,7 +653,9 @@ fn data_regions<'a>(elf: &Elf, bytes: &'a [u8]) -> Vec<DataRegion<'a>> {
         elf.program_headers
             .iter()
             .filter(|ph| {
-                ph.p_type == program_header::PT_LOAD && ph.p_flags & program_header::PF_X == 0
+                ph.p_type == program_header::PT_LOAD
+                    && ph.p_flags & program_header::PF_X == 0
+                    && (writable || ph.p_flags & program_header::PF_W == 0)
             })
             .filter_map(|ph| make(ph.p_offset, ph.p_filesz, ph.p_vaddr))
             .map(reg)
