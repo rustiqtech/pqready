@@ -21,6 +21,7 @@
 //! - A register's constants at a call are known only if every path that reaches the call yields a
 //!   constant (`range::Analysis::constants_at_call`).
 
+pub mod call;
 pub mod entry;
 pub mod function;
 pub mod joined;

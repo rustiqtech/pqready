@@ -800,7 +800,8 @@ fn at_last_call(prog: &[[u8; 8]]) -> (Regs<Val>, Slots) {
     let info = function(&code, &calls);
     let last = code.instrs.len() - 1;
     let call = one(&info.calls[&last]).clone();
-    (call.regs, call.slots)
+    let slots = call.slots().collect();
+    (call.regs, slots)
 }
 
 #[test]
@@ -1331,7 +1332,7 @@ fn slots_after(copy: &[[u8; 8]], callees: &[[u8; 8]]) -> (Code, RangeResult, Slo
     ]);
     prog.extend_from_slice(callees);
     let (code, r) = snaps(&prog, &[0], true);
-    let slots = one(&r.snapshots[&0].calls[&curve]).raw.slots.clone();
+    let slots = one(&r.snapshots[&0].calls[&curve]).raw.slots().collect();
     (code, r, slots)
 }
 
@@ -1495,42 +1496,20 @@ fn a_call_records_every_known_slot_of_the_frame() {
     assert_eq!(slots, known.into_iter().collect());
 }
 
-/// The value whose closed form is `v`: constants, or an address at a known offset.
-fn value(v: &Val) -> Value {
-    let at = |base, o: &Offset| {
-        Value::of(Ident::Affine(
-            Affine::of(base).plus(o.exact().unwrap()).unwrap(),
-        ))
-    };
-    match v {
-        Val::Consts(set) => Value::one_of(set.clone()),
-        Val::Stack(o) => at(Base::Frame, o),
-        Val::Entry(reg, pointers, o) => at(
-            Base::Arg {
-                reg: *reg,
-                pointers: *pointers,
-            },
-            o,
-        ),
-        Val::Unknown => Value::default(),
-        v => panic!("no value for {v:?}"),
-    }
-}
-
 /// A state with `regs` set (register, value), the rest unknown, and `slots` known.
 fn state(regs: &[(Reg, Val)], slots: &[(i64, Val)]) -> State {
     let mut st = State {
         regs: Arc::default(),
         frame: slots
             .iter()
-            .map(|&(offset, ref v)| (Slot { offset, width: 8 }, value(v)))
+            .map(|&(offset, ref v)| (Slot { offset, width: 8 }, Value::closing_to(v)))
             .collect(),
         store: Runs::default(),
         compared: Runs::default(),
         zone: Zone::default(),
     };
     for (reg, v) in regs {
-        st.regs_mut()[*reg] = value(v);
+        st.regs_mut()[*reg] = Value::closing_to(v);
     }
     st
 }

@@ -142,7 +142,7 @@ mod tests {
     use crate::sbpf::registers::*;
     use crate::{
         domain::{
-            closed::{Place, RawCall, Val},
+            closed::{Place, Val},
             const_set::ConstSet,
             offset::Offset,
             pointers::Pointers,
@@ -151,7 +151,7 @@ mod tests {
             memory::{ArgMemory, Len},
             summaries::summaries,
         },
-        interpret::range::analyze_range,
+        interpret::{call::RawCall, range::analyze_range},
         observe::snapshots::{FnSnapshots, Snapshots},
         program::regions::DataRegion,
         sbpf::{self, Call, Calls, Code, RelocCalls, classify_calls, syscalls::syscall_hash},
@@ -197,10 +197,7 @@ mod tests {
                     _ => None,
                 });
                 let call = AtCall {
-                    raw: RawCall {
-                        regs: raw,
-                        slots: slots.into_iter().collect(),
-                    },
+                    raw: RawCall::with_slots(raw, slots),
                     regs: resolved,
                 };
                 fs.calls.insert(site, [call].into());

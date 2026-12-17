@@ -531,17 +531,12 @@ mod tests {
     use super::*;
     use sbpf_analysis::sbpf::registers::*;
     use sbpf_analysis::{
-        domain::{
-            closed::{RawCall, Val},
-            const_set::ConstSet,
-            offset::Offset,
-            pointers::Pointers,
-        },
+        domain::{closed::Val, const_set::ConstSet, offset::Offset, pointers::Pointers},
         effects::{
             Effects, MayEffect,
             memory::{ArgMemory, Len, Memory, keys_at},
         },
-        interpret::range::analyze_range,
+        interpret::{call::RawCall, range::analyze_range},
         observe::snapshots::{AtCall, FnSnapshots, Snapshots},
         program::regions::DataRegion,
         sbpf::{self, Call, Calls, Code, RelocCalls, classify_calls},
@@ -580,10 +575,7 @@ mod tests {
     ) -> (BTreeMap<usize, FnSnapshots>, Calls) {
         let mut fs = FnSnapshots::default();
         let call = AtCall {
-            raw: RawCall {
-                regs: raw,
-                slots: slots.iter().cloned().collect(),
-            },
+            raw: RawCall::with_slots(raw, slots.iter().cloned()),
             regs: resolved,
         };
         fs.calls.insert(5, [call].into());

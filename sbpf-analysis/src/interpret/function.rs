@@ -4,7 +4,7 @@
 
 use crate::{
     domain::{
-        closed::{RawCall, Val},
+        closed::Val,
         join::Merge,
         runs::Runs,
         symbolic::{Affine, Base, Ident},
@@ -19,6 +19,7 @@ use crate::{
     },
     flow::{blocks, loops},
     interpret::{
+        call::RawCall,
         state::{PerState, State, States, push_new},
         transfer::{refined, transfer},
     },

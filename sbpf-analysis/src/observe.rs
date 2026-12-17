@@ -12,8 +12,8 @@
 pub mod snapshots;
 
 use crate::{
-    domain::closed::{RawCall, Slots, Val},
-    interpret::state::State,
+    domain::closed::{Slots, Val},
+    interpret::{call::RawCall, state::State},
     sbpf::registers::{R10, Reg, Regs},
 };
 
@@ -59,17 +59,15 @@ impl<'a> StateView<'a> {
             .collect()
     }
 
-    /// What a call here is given. r10 is not passed: the callee gets a frame of its own. All the
-    /// known slots are kept: what the callee reads through the addresses it is given is not known
-    /// until its effects are.
+    /// What a call here is given. r10 is not passed: the callee gets a frame of its own. The whole
+    /// frame is kept, shared with this state: what the callee reads through the addresses it is
+    /// given is not known until its effects are.
     pub fn call(&self) -> RawCall {
         let mut regs = Regs::default();
         for r in Reg::all() {
             regs[r] = self.reg(r);
         }
-        RawCall {
-            regs: regs.with(R10, Val::Unknown),
-            slots: self.slots(),
-        }
+        let (frame, zone) = (self.state.frame.clone(), self.state.zone.clone());
+        RawCall::of(regs.with(R10, Val::Unknown), frame, zone)
     }
 }

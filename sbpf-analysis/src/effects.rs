@@ -24,13 +24,13 @@ pub mod summaries;
 mod tests;
 
 use crate::{
-    domain::closed::RawCall,
     effects::{
         memory::{ArgMemory, Memory},
         returns::Returns,
         store::PartialStore,
         summaries::covered,
     },
+    interpret::call::RawCall,
 };
 use std::collections::BTreeSet;
 use std::sync::LazyLock;

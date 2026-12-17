@@ -76,8 +76,11 @@ pub(crate) struct Slot {
     pub(crate) width: u8,
 }
 
-/// What the known slots of a function's own frame hold, none overlapping another.
-pub(crate) type Frame = OrdMap<Slot, Value>;
+/// What the known slots of a function's own frame hold, none overlapping another. Each value is
+/// shared, between the states holding it and the calls given it (`RawCall`): a state is a slot
+/// write away from the one before it, and a map of values held in place would copy as many of
+/// its neighbours with each write as a node holds.
+pub(crate) type Frame = OrdMap<Slot, Arc<Value>>;
 
 /// The slot of `width` bytes at frame address `a`, where its offset is known.
 pub(super) fn slot_at(a: Affine, width: u8) -> Option<Slot> {
@@ -99,7 +102,7 @@ impl State {
 
     /// The value in the 8-byte frame slot at address `a`, if it is one at a known offset.
     pub(super) fn slot(&self, a: Affine) -> Option<&Value> {
-        self.frame.get(&slot_at(a, 8)?)
+        self.frame.get(&slot_at(a, 8)?).map(|v| &**v)
     }
 
     /// What the frame says `size` bytes at address `a` hold: the slot of that width there, such
@@ -107,7 +110,7 @@ impl State {
     pub(super) fn in_frame(&self, a: Affine, size: u8) -> Option<Value> {
         let at = slot_at(a, size)?;
         if let Some(v) = self.frame.get(&at) {
-            return Some(v.clone());
+            return Some((**v).clone());
         }
         let below = Slot {
             width: u8::MAX,
@@ -148,7 +151,7 @@ impl State {
                     Some(i64::from(size)),
                 );
                 if let Some(slot) = slot_at(a, size) {
-                    self.frame.insert(slot, value.truncated(size));
+                    self.frame.insert(slot, Arc::new(value.truncated(size)));
                 }
             }
             Some(a) if matches!(a.base, Base::Arg { .. }) => {
@@ -181,7 +184,7 @@ impl State {
             Base::Frame => {
                 if let Some(slot) = slot_at(a, size) {
                     forget_from(&mut self.frame, Offset::at(a.k), Some(i64::from(size)));
-                    self.frame.insert(slot, value.clone());
+                    self.frame.insert(slot, Arc::new(value.clone()));
                 }
             }
             Base::Arg { .. } => {
@@ -257,7 +260,9 @@ impl State {
                 .map(|(&k, _)| k)
                 .collect();
             for k in slots {
-                narrowed(self.frame.get_mut(&k).expect("a slot just found"))?;
+                narrowed(Arc::make_mut(
+                    self.frame.get_mut(&k).expect("a slot just found"),
+                ))?;
             }
         }
         for (x, other) in [(a_is, b_is), (b_is, a_is)] {
@@ -316,7 +321,7 @@ impl State {
         let here = |s: Option<Sym>| s.is_some_and(|s| s.joined_at(at));
         let value_here = |v: &Value| v.named().any(|s| here(Some(s)));
         let names_here = Reg::all().any(|r| value_here(&self.regs[r]))
-            || self.frame.values().any(value_here)
+            || self.frame.values().any(|v| value_here(v))
             || self
                 .store
                 .iter()
@@ -353,9 +358,14 @@ impl State {
                     .collect(),
             )
         };
+        // Only the slots naming a symbol joined here change: the rest stay shared with this state.
+        let mut frame = self.frame.clone();
+        for (&k, v) in self.frame.iter().filter(|(_, v)| value_here(v)) {
+            frame.insert(k, Arc::new(earlier(v)));
+        }
         Cow::Owned(State {
             regs: Arc::new(self.regs.map(earlier)),
-            frame: self.frame.iter().map(|(&k, v)| (k, earlier(v))).collect(),
+            frame,
             store: runs(&self.store),
             compared: runs(&self.compared),
             zone: self.zone.renamed(|v| {
@@ -393,7 +403,7 @@ impl State {
             .collect();
         for k in earlier {
             if let Some(v) = self.frame.get_mut(&k) {
-                fresh(v);
+                fresh(Arc::make_mut(v));
             }
         }
         for runs in [&mut self.store, &mut self.compared] {
@@ -546,8 +556,11 @@ impl State {
             };
             match (loc, slot) {
                 (Some(Loc::Reg(r)), _) => regs[r] = value,
+                // A slot joined into what it held already stays shared.
                 (_, Some(k)) if value.is_known() => {
-                    frame.insert(k, value);
+                    if frame.get(&k).is_none_or(|v| **v != value) {
+                        frame.insert(k, Arc::new(value));
+                    }
                 }
                 (_, Some(k)) => {
                     frame.remove(&k);
@@ -564,7 +577,7 @@ impl State {
         );
         let named: Vec<Sym> = Reg::all()
             .flat_map(|r| regs[r].named().collect::<Vec<_>>())
-            .chain(frame.values().flat_map(Value::named))
+            .chain(frame.values().flat_map(|v| v.named()))
             .chain(store.iter().chain(compared.iter()).flat_map(Run::named))
             .collect();
         let named: FxHashSet<Sym> = named.into_iter().collect();

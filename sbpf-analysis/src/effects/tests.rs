@@ -75,10 +75,7 @@ fn region(fns: &[Function]) -> (BTreeMap<usize, FnSnapshots>, Calls) {
         let mut f = FnSnapshots::default();
         for (site, callee, regs) in sites.iter().cloned() {
             let call = AtCall {
-                raw: RawCall {
-                    regs,
-                    ..RawCall::default()
-                },
+                raw: RawCall::with_slots(regs, []),
                 ..AtCall::default()
             };
             f.calls.insert(site, [call].into());
@@ -259,7 +256,7 @@ fn written_by_a_call(callee: Call, regs: Regs<Val>, slots: &[(i64, Val)]) -> Eff
     let (mut s, c) = region(&[(10, &[(14, callee, regs)])]);
     let fs = s.get_mut(&10).unwrap();
     let call = &mut fs.calls.get_mut(&14).unwrap()[0];
-    call.raw.slots = slots.iter().cloned().collect();
+    call.raw = RawCall::with_slots(call.raw.regs.clone(), slots.iter().cloned());
     super::summaries::summaries(&s, &c)
         .remove(&10)
         .unwrap_or_default()
@@ -368,9 +365,8 @@ fn a_write_behind_a_pointer_in_the_callers_frame_reads_the_pointer_there() {
     s.get_mut(&20).unwrap().body_effects = [MayEffect::Writes(Memory::Arg(callee))].into();
     let with_slot = |slot: Val| {
         let mut s = s.clone();
-        s.get_mut(&10).unwrap().calls.get_mut(&14).unwrap()[0]
-            .raw
-            .slots = [(-16, slot)].into_iter().collect();
+        let call = &mut s.get_mut(&10).unwrap().calls.get_mut(&14).unwrap()[0];
+        call.raw = RawCall::with_slots(call.raw.regs.clone(), [(-16, slot)]);
         super::summaries::summaries(&s, &c)
             .remove(&10)
             .unwrap_or_default()

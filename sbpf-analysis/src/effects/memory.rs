@@ -4,12 +4,13 @@
 
 use crate::{
     domain::{
-        closed::{Place, RawCall, Val},
+        closed::{Place, Val},
         const_set::ConstSet,
         join::{Join, Merge},
         offset::Offset,
         pointers::Pointers,
     },
+    interpret::call::RawCall,
     observe::snapshots::AtCall,
     program::regions::{self, DataRegion},
     sbpf::registers::Reg,

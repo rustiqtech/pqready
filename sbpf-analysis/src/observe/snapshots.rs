@@ -5,12 +5,13 @@
 
 use crate::{
     domain::{
-        closed::{Place, RawCall, Val, consts},
+        closed::{Place, Val, consts},
         const_set::ConstSet,
         offset::Offset,
     },
     effects::{Effects, summaries::at_call},
     interpret::{
+        call::RawCall,
         entry::{EntryVals, resolve},
         range::Analysis,
         state::{PerState, push_new},

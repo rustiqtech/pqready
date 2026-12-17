@@ -3,17 +3,14 @@
 //! widened where a cycle closes, and settled.
 
 use crate::{
-    domain::{
-        closed::{RawCall, Val},
-        offset::Offset,
-        pointers::Pointers,
-    },
+    domain::{closed::Val, offset::Offset, pointers::Pointers},
     effects::{
         Effects, MayEffect, WRITES_UNKNOWN,
         memory::{ArgMemory, Len, Memory, arg_or_unknown, behind},
         store::Contents,
         unknown, writes_over,
     },
+    interpret::call::RawCall,
     sbpf::{Call, Calls, registers::Reg},
     semantics::Semantics,
 };

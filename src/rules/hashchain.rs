@@ -175,7 +175,7 @@ mod tests {
     use sbpf_analysis::{
         domain::{
             closed::{
-                Place, RawCall,
+                Place,
                 Val::{self, Entry},
             },
             const_set::ConstSet,
@@ -183,7 +183,7 @@ mod tests {
             pointers::Pointers,
         },
         effects::{Effects, HashFunction},
-        interpret::state::PerState,
+        interpret::{call::RawCall, state::PerState},
         observe::snapshots::{AtCall, FnSnapshots, Store},
         sbpf::{Call, Calls, Code},
         semantics::Semantics,
@@ -211,10 +211,7 @@ mod tests {
     ) -> (Code, BTreeMap<usize, FnSnapshots>, Calls) {
         let mut fs = FnSnapshots::default();
         let call = AtCall {
-            raw: RawCall {
-                regs,
-                slots: slots.iter().cloned().collect(),
-            },
+            raw: RawCall::with_slots(regs, slots.iter().cloned()),
             ..AtCall::default()
         };
         fs.calls.insert(5, [call].into());

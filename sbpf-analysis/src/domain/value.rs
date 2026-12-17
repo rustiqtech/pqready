@@ -167,6 +167,32 @@ impl Value {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
+impl Value {
+    /// The value whose closed form is `v`, for tests that make up values: constants, an address
+    /// at an exact offset, or a value loaded from one.
+    pub(crate) fn closing_to(v: &Val) -> Value {
+        let at = |place: &Place| {
+            let (base, offset) = match *place {
+                Place::Frame(o) => (Base::Frame, o),
+                Place::Arg {
+                    reg,
+                    pointers,
+                    offset,
+                } => (Base::Arg { reg, pointers }, offset),
+            };
+            let exact = offset.exact().expect("an exact offset");
+            Affine::of(base).plus(exact).expect("an offset in range")
+        };
+        match v {
+            Val::Unknown => Value::default(),
+            Val::Consts(set) => Value::one_of(set.clone()),
+            Val::Loaded(place, size) => Value::of(Ident::Loaded(at(place), *size)),
+            v => Value::of(Ident::Affine(at(&v.place().expect("an address")))),
+        }
+    }
+}
+
 /// The least and greatest number `a` may be past its base, as `zone` bounds its term.
 pub(crate) fn bounds_past_base(a: Affine, zone: &Zone) -> (Option<i64>, Option<i64>) {
     let Some((x, y, k)) = Affine::difference(a.past_base(), Affine::number(0)) else {

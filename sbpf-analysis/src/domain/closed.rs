@@ -1,9 +1,9 @@
 //! Closed forms: what rules see of a value (`Val`) and of an address (`Place`), the symbols of a
-//! function's own state resolved away; and what a call is given, so (`RawCall`).
+//! function's own state resolved away.
 
 use crate::{
     domain::{const_set::ConstSet, offset::Offset, pointers::Pointers},
-    sbpf::registers::{Reg, Regs},
+    sbpf::registers::Reg,
 };
 use imbl::OrdMap;
 use std::fmt;
@@ -194,29 +194,3 @@ pub fn consts(c: i64) -> Val {
 /// and value. Persistent, so that keeping a copy at every call shares what the copies have in
 /// common.
 pub type Slots = OrdMap<i64, Val>;
-
-/// What a call is given on one set of paths, before resolving parameters, so that `Val::Entry(r)`
-/// ("this function's own r on entry") stays visible: what effects are translated through.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RawCall {
-    /// The registers.
-    pub regs: Regs<Val>,
-    /// The known 8-byte slots of the calling function's frame, wherever the callee reads them.
-    pub slots: Slots,
-}
-
-impl RawCall {
-    /// What the 8-byte stack slot at `place` holds, if known.
-    pub fn slot(&self, place: Place) -> Option<Val> {
-        self.slots.get(&place.frame_at()?).cloned()
-    }
-}
-
-/// The value register `r` is given.
-impl std::ops::Index<Reg> for RawCall {
-    type Output = Val;
-
-    fn index(&self, r: Reg) -> &Val {
-        &self.regs[r]
-    }
-}
