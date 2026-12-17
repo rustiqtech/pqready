@@ -354,7 +354,9 @@ mod tests {
     #[test]
     fn a_function_hashing_its_arguments_counts_as_the_hash() {
         // 20 hashes as sol_sha256 does, with its own r1..r3; 30 does nothing.
-        let sha256 = Semantics::agave_default().syscall("sol_sha256").clone();
+        let sha256 = Semantics::agave_default()
+            .syscall_effects("sol_sha256")
+            .clone();
         let summaries = [(20, sha256)].into();
         let found = steps(
             Call::Internal(20),

@@ -1,6 +1,6 @@
 //! SBPF instruction decoding, call classification and intra-procedural control flow for one
-//! executable range of an ELF; the register file (`registers`), and the syscalls calls name
-//! (`syscalls`).
+//! executable range of an ELF; the register file (`registers`), and how static calls name
+//! syscalls (`syscalls`).
 //!
 //! Instructions are addressed by slot (8 bytes); `lddw` occupies two slots.  Jump targets are `slot
 //! + 1 + off`, relative call targets `slot + 1 + imm`.
@@ -12,6 +12,7 @@
 pub mod registers;
 pub mod syscalls;
 
+use crate::semantics::Semantics;
 use rustc_hash::FxHashMap;
 
 pub const OP_LDDW: u8 = 0x18;
@@ -157,17 +158,15 @@ pub enum Call {
     /// `callx`: target not known statically.
     Indirect,
     /// `call` with src = 0 whose immediate is neither a known syscall hash nor
-    /// a valid relative target: probably a syscall missing from our table.
+    /// a valid relative target: probably a syscall the semantics lack.
     Unresolved(u32),
     /// Relocated or malformed call we could not resolve.
     Unknown,
 }
 
-pub fn classify_calls(
-    code: &Code,
-    reloc_calls: &RelocCalls,
-    table: &FxHashMap<u32, &'static str>,
-) -> Calls {
+/// The calls in `code`: each one's callee, by the relocation at it (`reloc_calls`), or by its
+/// immediate: a syscall's hash, as `semantics` names syscalls, or a relative target.
+pub fn classify_calls(code: &Code, reloc_calls: &RelocCalls, semantics: &Semantics) -> Calls {
     let mut calls = Calls::default();
     for (idx, i) in code.instrs.iter().enumerate() {
         let call = match i.opc {
@@ -183,7 +182,9 @@ pub fn classify_calls(
                             code.idx_at_file(*t).map_or(Call::Unknown, Call::Internal)
                         }
                     }
-                } else if let Some(sc) = (i.src == 0).then(|| table.get(&(i.imm as u32))).flatten()
+                } else if let Some(sc) = (i.src == 0)
+                    .then(|| semantics.named_by(i.imm as u32))
+                    .flatten()
                 {
                     Call::Syscall {
                         name: sc.to_string(),

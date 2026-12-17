@@ -10,7 +10,7 @@
 //! - `domain`: the abstract domains: what is known of values and memory;
 //! - `interpret`: the abstract interpreter, function by function, callees first;
 //! - `effects`: what a function does, as its callers see it;
-//! - `semantics`: what the runtime's syscalls do, given to the analysis;
+//! - `semantics`: the runtime's syscalls and what they do, given to the analysis;
 //! - `observe`: what rules see: each state before each instruction, through an observer;
 //! - `solana`: facts about Solana programs over these: the programs a program invokes.
 //!

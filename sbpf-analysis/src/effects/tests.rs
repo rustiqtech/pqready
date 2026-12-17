@@ -24,7 +24,7 @@ use std::sync::LazyLock;
 /// A syscall's effects, by Agave's semantics.
 fn syscall_effects(name: &str) -> &'static Effects {
     static AGAVE: LazyLock<Semantics> = LazyLock::new(Semantics::agave_default);
-    AGAVE.syscall(name)
+    AGAVE.syscall_effects(name)
 }
 
 impl Returns {

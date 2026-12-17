@@ -65,7 +65,7 @@ pub fn of_code(
 /// `semantics`, and for anything not known, that it does.
 fn returns(call: &Call, semantics: &Semantics) -> bool {
     let effects = match call {
-        Call::Syscall { name, .. } => semantics.syscall(name),
+        Call::Syscall { name, .. } => semantics.syscall_effects(name),
         _ => effects::unknown(),
     };
     effects.must().returns().is_some()
@@ -264,10 +264,7 @@ pub fn components(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sbpf::{
-        self, Code, RelocCalls, classify_calls,
-        syscalls::{hash_table, syscall_hash},
-    };
+    use crate::sbpf::{self, Code, RelocCalls, classify_calls, syscalls::syscall_hash};
 
     #[test]
     fn components_come_callee_first() {
@@ -311,8 +308,8 @@ mod tests {
     /// return.
     fn walked(prog: &[[u8; 8]], entries: &[usize]) -> (CallGraph, BTreeSet<usize>) {
         let code = Code::decode(&prog.concat(), 0, 0);
-        let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
         let semantics = Semantics::agave_default();
+        let calls = classify_calls(&code, &RelocCalls::default(), &semantics);
         let graph = of_code(
             &code,
             &calls,

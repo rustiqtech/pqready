@@ -544,7 +544,7 @@ mod tests {
         interpret::range::analyze_range,
         observe::snapshots::{AtCall, FnSnapshots, Snapshots},
         program::regions::DataRegion,
-        sbpf::{self, Call, Calls, Code, RelocCalls, classify_calls, syscalls::hash_table},
+        sbpf::{self, Call, Calls, Code, RelocCalls, classify_calls},
         semantics::Semantics,
         testing::{LDXDW, STXDW, call_to, exit, instr, lddw, memcmp_in_a_loop, mov},
     };
@@ -1182,8 +1182,8 @@ mod tests {
         let text: Vec<u8> = prog.concat();
         let mut code = Code::decode(&text, 0, 0);
         code.model_alu = true;
-        let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
         let semantics = Semantics::agave_default();
+        let calls = classify_calls(&code, &RelocCalls::default(), &semantics);
         let snapshots = || Snapshots::new(&code, &calls);
         let analysis = analyze_range(&code, &calls, &[0].into(), &semantics, &snapshots);
         let range = RangeSnapshots::of(&code, &calls, &semantics, &analysis);

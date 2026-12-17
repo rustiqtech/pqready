@@ -916,7 +916,6 @@ dependencies = [
  "pqready-schema",
  "rayon",
  "reqwest",
- "rustc-hash",
  "sbpf-analysis",
  "serde",
  "serde_json",

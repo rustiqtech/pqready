@@ -1,65 +1,5 @@
-//! The syscall names the analysis recognises, and the murmur3 hashes SBPF static syscalls call
-//! them by.
-//!
-//! VERIFY this list against Agave's syscall registry for the scanned release
-//! (`create_program_runtime_environment` in the bpf_loader / syscalls crate). A missing name only
-//! means its calls are reported as "unresolved static call hashes" or "unknown imports" instead of
-//! being named, so nothing is silently dropped.
-
-use rustc_hash::FxHashMap;
-
-/// The syscalls by name.
-pub const NAMES: &[&str] = &[
-    "sol_secp256k1_recover",
-    "sol_curve_validate_point",
-    "sol_curve_group_op",
-    "sol_curve_multiscalar_mul",
-    "sol_curve_decompress",
-    "sol_curve_pairing_map",
-    "sol_alt_bn128_group_op",
-    "sol_alt_bn128_compression",
-    "sol_big_mod_exp",
-    "sol_poseidon",
-    "abort",
-    "sol_panic_",
-    "sol_log_",
-    "sol_log_64_",
-    "sol_log_pubkey",
-    "sol_log_compute_units_",
-    "sol_log_data",
-    "sol_create_program_address",
-    "sol_try_find_program_address",
-    "sol_sha256",
-    "sol_sha512",
-    "sol_keccak256",
-    "sol_blake3",
-    "sol_get_clock_sysvar",
-    "sol_get_epoch_schedule_sysvar",
-    "sol_get_fees_sysvar",
-    "sol_get_rent_sysvar",
-    "sol_get_epoch_rewards_sysvar",
-    "sol_get_last_restart_slot",
-    "sol_get_sysvar",
-    "sol_get_epoch_stake",
-    "sol_memcpy_",
-    "sol_memmove_",
-    "sol_memcmp_",
-    "sol_memset_",
-    "sol_invoke_signed_c",
-    "sol_invoke_signed_rust",
-    "sol_invoke_signed_v2",
-    "sol_alloc_free_",
-    "sol_set_return_data",
-    "sol_get_return_data",
-    "sol_get_processed_sibling_instruction",
-    "sol_get_stack_height",
-    "sol_remaining_compute_units",
-];
-
-/// Whether `name` is a syscall the analysis recognises.
-pub fn is_known(name: &str) -> bool {
-    NAMES.contains(&name)
-}
+//! How SBPF static calls name a syscall: by the murmur3 hash of its name (`syscall_hash`). Which
+//! syscalls the runtime has is part of its semantics (`semantics::Semantics`).
 
 /// murmur3_32 with seed 0, as used by SBPF to hash symbol names.
 pub fn murmur3_32(data: &[u8], seed: u32) -> u32 {
@@ -95,16 +35,9 @@ pub fn murmur3_32(data: &[u8], seed: u32) -> u32 {
     h
 }
 
+/// The hash a static call names the syscall `name` by.
 pub fn syscall_hash(name: &str) -> u32 {
     murmur3_32(name.as_bytes(), 0)
-}
-
-/// hash -> syscall name, for resolving static-syscall call immediates.
-pub fn hash_table() -> FxHashMap<u32, &'static str> {
-    NAMES
-        .iter()
-        .map(|&name| (syscall_hash(name), name))
-        .collect()
 }
 
 #[cfg(test)]
@@ -131,10 +64,5 @@ mod tests {
         assert_eq!(syscall_hash("sol_curve_group_op"), 0xdd1c_41a6);
         assert_eq!(syscall_hash("sol_curve_decompress"), 0x080c_98b0);
         assert_eq!(syscall_hash("sol_sha512"), 0x9229_cdcc);
-    }
-
-    #[test]
-    fn hash_table_has_no_collisions() {
-        assert_eq!(hash_table().len(), NAMES.len());
     }
 }

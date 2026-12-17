@@ -75,7 +75,7 @@ The analysis is a library crate, `sbpf-analysis`: the ELF front end, SBPF decodi
 
 ## Verify before trusting counts
 
-- Cross-reference the syscall name list in `sbpf-analysis/src/sbpf/syscalls.rs` against Agave's registry for the scanned release. Missing names surface as `unknown_imports` or unresolved hashes, not as silent misses.
+- Cross-reference the syscall name list in `sbpf-analysis/src/semantics.rs` against Agave's registry for the scanned release. Missing names surface as `unknown_imports` or unresolved hashes, not as silent misses.
 - Double-check account layouts in `src/fetch.rs` (upgradeable ProgramData header = 45 bytes; loader-v4 header = 48 bytes, status codes).
 - Re-check the selector constants against the releases in use: curve IDs (`solana-define-syscall`) and BN254 operations (`solana-bn254`).
 - Verify the static-syscall encoding for the SBPF versions in use (`e_flags` is recorded).

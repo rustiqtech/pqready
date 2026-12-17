@@ -1,6 +1,6 @@
 //! The syscalls quantum-vulnerable cryptography is called through, and how strongly a call to each
-//! indicates it. Every other syscall the analysis names (`sbpf::syscalls::NAMES`) is irrelevant to
-//! it.
+//! indicates it. Every other syscall the runtime has (`semantics::Semantics::knows`) is irrelevant
+//! to it.
 
 use pqready_schema::{Class, Confidence};
 

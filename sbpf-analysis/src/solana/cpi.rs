@@ -154,10 +154,7 @@ mod tests {
         interpret::range::analyze_range,
         observe::snapshots::{FnSnapshots, Snapshots},
         program::regions::DataRegion,
-        sbpf::{
-            self, Call, Calls, Code, RelocCalls, classify_calls,
-            syscalls::{hash_table, syscall_hash},
-        },
+        sbpf::{self, Call, Calls, Code, RelocCalls, classify_calls, syscalls::syscall_hash},
         semantics::Semantics,
     };
     use std::collections::BTreeMap;
@@ -241,8 +238,8 @@ mod tests {
 
     /// The invocations found in `code`, entered at 0, the program's entry.
     fn analysed(code: &Code) -> Vec<Invoke> {
-        let calls = classify_calls(code, &RelocCalls::default(), &hash_table());
         let (roots, semantics) = ([0].into(), Semantics::agave_default());
+        let calls = classify_calls(code, &RelocCalls::default(), &semantics);
         let analysis = analyze_range(code, &calls, &roots, &semantics, &|| {
             Snapshots::new(code, &calls)
         });

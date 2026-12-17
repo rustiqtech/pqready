@@ -34,8 +34,9 @@ pub struct Function<'a> {
 /// The effects of the functions of one component of the call graph (see `callgraph::walk`),
 /// given those of the functions it calls (`done`) and of the syscalls (`semantics`): each one's own
 /// body's, and its calls' on any path, translated through what each call is given
-/// (`MayEffect::through_call`), the memory written settled (`settle_writes`). The functions of a cycle are worked out again until none changes,
-/// each pass adding to what the last found (`grown`).
+/// (`MayEffect::through_call`), the memory written settled (`settle_writes`). The functions of a
+/// cycle are worked out again until none changes, each pass adding to what the last found
+/// (`grown`).
 pub fn of_component<'a>(
     functions: &[Function],
     cyclic: bool,
@@ -172,7 +173,7 @@ pub(super) fn callee_effects<'a>(
 ) -> &'a Effects {
     static NONE: Effects = Effects::new();
     match calls.get(&site) {
-        Some(Call::Syscall { name, .. }) => semantics.syscall(name),
+        Some(Call::Syscall { name, .. }) => semantics.syscall_effects(name),
         Some(Call::Internal(i)) => callee(*i).unwrap_or(&NONE),
         _ => unknown(),
     }

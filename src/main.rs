@@ -26,11 +26,9 @@ use pqready_schema::{
 };
 use precompile::RefName;
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
 use sbpf_analysis::{
     domain::closed::Val,
     program::elf,
-    sbpf::syscalls::{hash_table, is_known},
     semantics::Semantics,
     solana::{cpi, keys},
 };
@@ -250,9 +248,9 @@ fn print_invokes(invokes: &[cpi::Invoke]) {
 
 fn scan_one(path: &Path) -> Result<()> {
     let bytes = fs::read(path).with_context(|| path.display().to_string())?;
-    let (table, semantics) = (hash_table(), Semantics::agave_default());
+    let semantics = Semantics::agave_default();
     let refs = precompile::decoded_refs();
-    let r = scan_elf(&bytes, &table, &semantics, &refs)?;
+    let r = scan_elf(&bytes, &semantics, &refs)?;
     // The row builders take a program; outside a scan, the file stem stands in for its ID.
     let program_id = path
         .file_stem()
@@ -267,7 +265,7 @@ fn scan_one(path: &Path) -> Result<()> {
         println!("note: {}", r.parse_note);
     }
 
-    for v in vulnerable_rows(&program_id, &r) {
+    for v in vulnerable_rows(&program_id, &r, &semantics) {
         print!(
             "vulnerable {:<14} {:<32} class={:<18} confidence={:<9} count={:<4} evidence={}",
             v.kind, v.name, v.class, v.confidence, v.count, v.evidence
@@ -363,7 +361,7 @@ fn scan_one(path: &Path) -> Result<()> {
     let irrelevant: Vec<&str> = r
         .syscalls
         .keys()
-        .filter(|n| is_known(n) && syscalls::by_name(n).is_none())
+        .filter(|n| semantics.knows(n) && syscalls::by_name(n).is_none())
         .map(|n| n.as_str())
         .collect();
     if !irrelevant.is_empty() {
@@ -420,7 +418,7 @@ fn with_identity((s, vs, ps, cs): &Scan, p: &fetch::ProgramRow) -> Scan {
 
 fn scan_all(raw: &Path, out: &Path) -> Result<()> {
     fs::create_dir_all(out)?;
-    let (table, semantics) = (hash_table(), Semantics::agave_default());
+    let semantics = Semantics::agave_default();
     let refs = precompile::decoded_refs();
 
     // Programs with a downloaded ELF (closed, retracted or skipped ones have none).
@@ -456,12 +454,7 @@ fn scan_all(raw: &Path, out: &Path) -> Result<()> {
     let scanned: HashMap<_, _> = unique
         .par_iter()
         .progress_with(bar)
-        .map(|&i| {
-            (
-                i,
-                scan_program(&programs[i], raw, &table, &semantics, &refs),
-            )
-        })
+        .map(|&i| (i, scan_program(&programs[i], raw, &semantics, &refs)))
         .collect();
     let elapsed = started.elapsed();
     let results: Vec<_> = programs
@@ -548,14 +541,15 @@ fn hex_list(values: &[i64]) -> String {
 }
 
 /// Rows for vulnerable.csv: syscalls, precompile IDs, and inline pieces of IDs
-/// without a dependency row.
-fn vulnerable_rows(program_id: &str, r: &ElfReport) -> Vec<VulnerableRow> {
+/// without a dependency row. A syscall `semantics` knows of but the rules do not classify is
+/// irrelevant; one it does not know of is unknown.
+fn vulnerable_rows(program_id: &str, r: &ElfReport, semantics: &Semantics) -> Vec<VulnerableRow> {
     let mut rows = Vec::new();
 
     for (name, hit) in &r.syscalls {
         let (class, indication) = match syscalls::by_name(name) {
             Some(syscall) => syscall.indicates,
-            None if is_known(name) => continue,
+            None if semantics.knows(name) => continue,
             None => (Class::Unknown, Indication::Ambiguous),
         };
         if hit.count == 0 && hit.off_curve_pda_checks > 0 {
@@ -721,7 +715,6 @@ fn pq_rows(program_id: &str, r: &ElfReport) -> Vec<PqRow> {
 fn scan_program(
     p: &fetch::ProgramRow,
     raw: &Path,
-    table: &FxHashMap<u32, &'static str>,
     semantics: &Semantics,
     refs: &[precompile::RefBytes],
 ) -> Scan {
@@ -754,7 +747,7 @@ fn scan_program(
             return (s, Vec::new(), Vec::new(), Vec::new());
         }
     };
-    let r = match scan_elf(&bytes, table, semantics, refs) {
+    let r = match scan_elf(&bytes, semantics, refs) {
         Ok(r) => r,
         Err(e) => {
             s.error = format!("{e:#}");
@@ -762,7 +755,7 @@ fn scan_program(
         }
     };
 
-    let vrows = vulnerable_rows(&p.program_id, &r);
+    let vrows = vulnerable_rows(&p.program_id, &r, semantics);
     let prows = pq_rows(&p.program_id, &r);
     let crows = cpi_rows(&p.program_id, &r.invokes);
 

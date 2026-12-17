@@ -214,7 +214,7 @@ pub(super) fn effects_at<'a>(
     internal: &dyn Fn(usize) -> Option<&'a Effects>,
 ) -> &'a Effects {
     match call {
-        Some(Call::Syscall { name, .. }) => semantics.syscall(name),
+        Some(Call::Syscall { name, .. }) => semantics.syscall_effects(name),
         Some(Call::Internal(t)) => internal(*t).unwrap_or(effects::unknown()),
         _ => effects::unknown(),
     }
