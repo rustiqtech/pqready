@@ -141,11 +141,234 @@ pub enum MayEffect {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MustEffect {
     /// Returns: some path from its entry reaches an exit; with what memory it is given holds on
-    /// every path that does. A function without it never returns, and execution does not go on
-    /// after a call to it (see `callgraph`); nothing is said of what it would return with, as its
-    /// callers' code after the call is not walked. Not passed up through a call: a callee
-    /// returning is what lets the caller's paths go on past the call.
-    Returns(PartialStore),
+    /// every path that does, by the result it returns where that tells exits apart (`Returns`). A
+    /// function without it never returns, and execution does not go on after a call to it (see
+    /// `callgraph`); nothing is said of what it would return with, as its callers' code after the
+    /// call is not walked. Not passed up through a call: a callee returning is what lets the
+    /// caller's paths go on past the call.
+    Returns(Returns),
+}
+
+/// Where a function leaves the result its callers branch on: `r0`, or memory it is given, of 1,
+/// 2, 4 or 8 bytes, as Rust returns a `Result` too large for a register.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ResultAt {
+    R0,
+    Memory(ArgMemory),
+}
+
+/// What memory a function is given holds when it returns: at every return; or at every return
+/// whose result (`ResultAt`) may be each constant, and where it is none of them (`otherwise`), as
+/// a specification has one case for each way a function returns (JML's `normal_behavior` and
+/// `exceptional_behavior`; Rust's `Ok` and `Err`). A return whose result is not known may return
+/// any, so what it holds is in every case, each the meet over the returns that may give it, and
+/// in `otherwise`, the meet over those returns alone; None where every result is known.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Returns {
+    Always(PartialStore),
+    By {
+        result: ResultAt,
+        cases: BTreeMap<i64, PartialStore>,
+        otherwise: Option<PartialStore>,
+    },
+}
+
+/// What one return shows of what a function returns with: what memory it is given holds, the
+/// constants `r0` may be, where known, and the registers whose value on entry it proves at most
+/// zero (`no_bytes`), so that a run of their length holds no bytes there.
+pub struct Exit {
+    pub store: PartialStore,
+    pub r0: Option<ConstSet>,
+    pub no_bytes: BTreeSet<Reg>,
+}
+
+impl Exit {
+    /// Its store with each run of `exits` whose length is a register's it proves at most zero, as
+    /// a run of no bytes holds whatever it says (as a join does, `constprop::joined_len`).
+    fn holding(&self, exits: &[Exit]) -> PartialStore {
+        let mut store = self.store.clone();
+        for (m, c) in exits.iter().flat_map(|e| &e.store) {
+            let empty = matches!(m.len, Len::Reg(r) if self.no_bytes.contains(&r));
+            if empty && !store.contains_key(m) {
+                store.insert(*m, c.clone());
+            }
+        }
+        store
+    }
+}
+
+impl Returns {
+    /// What memory holds at every return, whatever the result: the meet over the cases.
+    fn always(&self) -> PartialStore {
+        match self {
+            Returns::Always(store) => store.clone(),
+            Returns::By {
+                cases, otherwise, ..
+            } => {
+                let mut stores = cases.values().chain(otherwise);
+                let first = stores.next().cloned().unwrap_or_default();
+                stores.fold(first, |kept, here| met(&kept, here))
+            }
+        }
+    }
+
+    /// Each store, to be changed alike.
+    fn stores_mut(&mut self) -> Vec<&mut PartialStore> {
+        match self {
+            Returns::Always(store) => vec![store],
+            Returns::By {
+                cases, otherwise, ..
+            } => cases.values_mut().chain(otherwise.as_mut()).collect(),
+        }
+    }
+
+    /// What `self` and `other`, each from some of a function's returns, say of all of them: with
+    /// the same result, each case the meet of both sides' (a side without it adds its `otherwise`,
+    /// whose returns may give it, or nothing, having no return that does), while at most `MAX_SET`;
+    /// otherwise what every return says (`always`).
+    fn met(&self, other: &Returns) -> Returns {
+        match (self, other) {
+            (
+                Returns::By {
+                    result,
+                    cases,
+                    otherwise,
+                },
+                Returns::By {
+                    result: theirs,
+                    cases: their_cases,
+                    otherwise: their_otherwise,
+                },
+            ) if result == theirs
+                && cases
+                    .keys()
+                    .chain(their_cases.keys())
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    <= MAX_SET =>
+            {
+                let side =
+                    |cases: &BTreeMap<i64, PartialStore>,
+                     otherwise: &Option<PartialStore>,
+                     c: &i64| { cases.get(c).or(otherwise.as_ref()).cloned() };
+                let both = |a: Option<PartialStore>, b: Option<PartialStore>| match (a, b) {
+                    (Some(a), Some(b)) => Some(met(&a, &b)),
+                    (a, b) => a.or(b),
+                };
+                let keys: BTreeSet<i64> = cases.keys().chain(their_cases.keys()).copied().collect();
+                let cases = keys
+                    .into_iter()
+                    .filter_map(|c| {
+                        let store = both(
+                            side(cases, otherwise, &c),
+                            side(their_cases, their_otherwise, &c),
+                        )?;
+                        Some((c, store))
+                    })
+                    .collect();
+                Returns::By {
+                    result: *result,
+                    cases,
+                    otherwise: both(otherwise.clone(), their_otherwise.clone()),
+                }
+            }
+            _ => Returns::Always(met(&self.always(), &other.always())),
+        }
+    }
+
+    /// What a function's returns `exits` say. The result is the first, in `r0`, then memory by
+    /// register, pointers and offset, that tells them apart: where each return's result is one of
+    /// known constants, or not known, and the cases (`otherwise` too) do not all say the same.
+    /// Over `MAX_SET` constants, or where no result tells returns apart, what every return says.
+    /// Each return holds the runs of no bytes there (`Exit::holding`). None for no return.
+    pub fn of_exits(exits: &[Exit]) -> Option<Returns> {
+        let holding: Vec<PartialStore> = exits.iter().map(|e| e.holding(exits)).collect();
+        let first = holding.first()?;
+        let always = || {
+            let rest = holding[1..].iter();
+            Returns::Always(rest.fold(first.clone(), |kept, here| met(&kept, here)))
+        };
+        let mut candidates = vec![ResultAt::R0];
+        let mut memory: BTreeSet<ArgMemory> = BTreeSet::new();
+        for e in exits {
+            for (m, c) in &e.store {
+                if let Contents::Constant { width, .. } = c
+                    && m.offset.exact().is_some()
+                {
+                    memory.insert(ArgMemory {
+                        len: Len::Fixed(i64::from(*width)),
+                        ..*m
+                    });
+                }
+            }
+        }
+        candidates.extend(memory.into_iter().map(ResultAt::Memory));
+        let result_of = |e: &Exit, at: ResultAt| -> Option<ConstSet> {
+            match at {
+                ResultAt::R0 => e.r0.clone(),
+                ResultAt::Memory(m) => constants_at(&e.store, m),
+            }
+        };
+        for at in candidates {
+            let results: Vec<Option<ConstSet>> = exits.iter().map(|e| result_of(e, at)).collect();
+            let keys: BTreeSet<i64> = results.iter().flatten().flatten().copied().collect();
+            if keys.is_empty() || keys.len() > MAX_SET {
+                continue;
+            }
+            let meet = |stores: &mut dyn Iterator<Item = &PartialStore>| {
+                let first = stores.next()?.clone();
+                Some(stores.fold(first, |kept, here| met(&kept, here)))
+            };
+            let cases: BTreeMap<i64, PartialStore> = keys
+                .iter()
+                .filter_map(|&c| {
+                    let mut giving = holding.iter().zip(&results).filter_map(|(store, r)| {
+                        r.as_ref()
+                            .is_none_or(|set| set.contains(&c))
+                            .then_some(store)
+                    });
+                    Some((c, meet(&mut giving)?))
+                })
+                .collect();
+            let mut not_known = holding
+                .iter()
+                .zip(&results)
+                .filter_map(|(store, r)| r.is_none().then_some(store));
+            let otherwise = meet(&mut not_known);
+            let stores: Vec<&PartialStore> = cases.values().chain(&otherwise).collect();
+            if stores.iter().all(|&store| store == stores[0]) {
+                continue;
+            }
+            return Some(Returns::By {
+                result: at,
+                cases,
+                otherwise,
+            });
+        }
+        Some(always())
+    }
+}
+
+/// The constants `store` says memory `m` holds, as many bytes as `m`: within a run of constants of
+/// that width, a whole number of them from its start.
+fn constants_at(store: &PartialStore, m: ArgMemory) -> Option<ConstSet> {
+    let (Len::Fixed(len), Some(at)) = (m.len, m.offset.exact()) else {
+        return None;
+    };
+    store.iter().find_map(|(run, c)| {
+        let Contents::Constant { width, values } = c else {
+            return None;
+        };
+        let (Len::Fixed(run_len), Some(start)) = (run.len, run.offset.exact()) else {
+            return None;
+        };
+        let within = (run.reg, run.pointers) == (m.reg, m.pointers)
+            && i64::from(*width) == len
+            && start <= at
+            && at + len <= start + run_len
+            && (at - start) % len == 0;
+        within.then(|| values.clone())
+    })
 }
 
 /// Something a function does: on some path, or at every return.
@@ -179,22 +402,22 @@ pub struct Effects {
 /// it, as for a function that never returns.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MustEffects {
-    returns: Option<PartialStore>,
+    returns: Option<Returns>,
 }
 
 impl MustEffects {
     /// What memory the function is given holds when it returns, if it returns.
-    pub fn returns(&self) -> Option<&PartialStore> {
+    pub fn returns(&self) -> Option<&Returns> {
         self.returns.as_ref()
     }
 
-    /// `e` added: where its kind is already there, what both imply (`met`); one exit returning
-    /// with `e` adds to what every exit says.
+    /// `e` added: where its kind is already there, what both imply (`Returns::met`); one exit
+    /// returning with `e` adds to what every exit says.
     fn add(&mut self, e: MustEffect) {
-        let MustEffect::Returns(memory) = e;
+        let MustEffect::Returns(returns) = e;
         self.returns = Some(match self.returns.take() {
-            Some(kept) => met(&kept, &memory),
-            None => memory,
+            Some(kept) => kept.met(&returns),
+            None => returns,
         });
     }
 
@@ -356,9 +579,9 @@ pub type PartialStore = OrdMap<ArgMemory, Contents>;
 /// What a run of a partial store holds.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Contents {
-    /// Each 8 bytes hold one of these constants (at most `MAX_SET`), as a stack slot does: the run
-    /// is of whole 8-byte words.
-    Constant(ConstSet),
+    /// Each `width` bytes (1, 2, 4 or 8) hold one of these constants (at most `MAX_SET`), each the
+    /// value a load of that width reads: the run is of whole `width`-byte units.
+    Constant { width: u8, values: ConstSet },
     /// What the same number of bytes from here held on entry.
     CopyOf(ArgStart),
 }
@@ -395,7 +618,7 @@ pub fn unknown() -> &'static Effects {
 
 static UNKNOWN: LazyLock<Effects> = LazyLock::new(|| {
     let mut effects: Effects = [WRITES_UNKNOWN].into();
-    effects.insert(MustEffect::Returns(PartialStore::new()));
+    effects.insert(MustEffect::Returns(Returns::Always(PartialStore::new())));
     effects
 });
 
@@ -442,7 +665,7 @@ fn going_on(
         return None;
     }
     let goes_on = match (last_contents, contents) {
-        (Contents::Constant(a), Contents::Constant(b)) => a == b,
+        (Contents::Constant { .. }, Contents::Constant { .. }) => last_contents == contents,
         (Contents::CopyOf(a), Contents::CopyOf(b)) => {
             (a.reg, a.pointers) == (b.reg, b.pointers)
                 && a.offset.checked_add(last_len) == Some(b.offset)
@@ -485,12 +708,23 @@ fn overlap(a: (ArgMemory, &Contents), b: (ArgMemory, &Contents)) -> Option<(ArgM
     let lo = start_a.max(start_b);
     let end = start_a.checked_add(len_a)?.min(start_b.checked_add(len_b)?);
     let (contents, end) = match (ca, cb) {
-        (Contents::Constant(x), Contents::Constant(y)) if (start_a - start_b) % 8 == 0 => {
+        (
+            Contents::Constant { width, values: x },
+            Contents::Constant {
+                width: other,
+                values: y,
+            },
+        ) if width == other && (start_a - start_b) % i64::from(*width) == 0 => {
             let either: ConstSet = x | y;
             if either.len() > MAX_SET {
                 return None;
             }
-            (Contents::Constant(either), lo + (end - lo) / 8 * 8)
+            let w = i64::from(*width);
+            let constants = Contents::Constant {
+                width: *width,
+                values: either,
+            };
+            (constants, lo + (end - lo) / w * w)
         }
         (Contents::CopyOf(fa), Contents::CopyOf(fb))
             if (fa.reg, fa.pointers) == (fb.reg, fb.pointers)
@@ -573,11 +807,12 @@ pub fn syscall_effects(name: &str) -> &'static Effects {
 }
 
 /// The syscalls whose effects are known: `sol_memcmp_` compares r1 and r2 over r3 bytes and writes
-/// its result at r4; the memory syscalls write r1's memory over r3 bytes, `sol_memcpy_` and
-/// `sol_memmove_` returning with what r2's held there; the hash syscalls hash r2 slices described
-/// at r1 into r3; logging writes nothing. The invoke syscalls invoke the program whose ID their
-/// instruction holds, and may write memory not told apart, as the program invoked may. Each
-/// returns, but `abort` and `sol_panic_`, which do nothing else.
+/// its result at r4, as 4 bytes, 0 where r1's memory holds what r2's does; the memory syscalls
+/// write r1's memory over r3 bytes, `sol_memcpy_` and `sol_memmove_` returning with what r2's held
+/// there; the hash syscalls hash r2 slices described at r1 into r3; logging writes nothing. The
+/// invoke syscalls invoke the program whose ID their instruction holds, and may write memory not
+/// told apart, as the program invoked may. Each returns, but `abort` and `sol_panic_`, which do
+/// nothing else.
 static SYSCALLS: LazyLock<FxHashMap<&'static str, Effects>> = LazyLock::new(|| {
     let from_start = |reg, len| ArgMemory {
         reg,
@@ -641,18 +876,24 @@ static SYSCALLS: LazyLock<FxHashMap<&'static str, Effects>> = LazyLock::new(|| {
         offset: 0,
     };
     let copied = PartialStore::unit(from_start(R1, Len::Reg(R3)), Contents::CopyOf(r2));
+    let compared = Returns::By {
+        result: ResultAt::Memory(from_start(R4, Len::Fixed(4))),
+        cases: BTreeMap::from([(0, copied.clone())]),
+        otherwise: Some(PartialStore::new()),
+    };
     let returning = hashes
         .into_iter()
         .chain(memory)
         .chain(none)
         .chain(others)
         .map(|(name, may)| {
-            let memory = match name {
-                "sol_memcpy_" | "sol_memmove_" => copied.clone(),
-                _ => PartialStore::new(),
+            let returns = match name {
+                "sol_memcpy_" | "sol_memmove_" => Returns::Always(copied.clone()),
+                "sol_memcmp_" => compared.clone(),
+                _ => Returns::Always(PartialStore::new()),
             };
             let mut effects: Effects = may.into_iter().collect();
-            effects.insert(MustEffect::Returns(memory));
+            effects.insert(MustEffect::Returns(returns));
             (name, effects)
         });
     let stopping = ["sol_panic_", "abort"].map(|name| (name, Effects::new()));
@@ -872,22 +1113,24 @@ fn covering((reg, pointers): (Reg, Pointers), bytes: Covered) -> ArgMemory {
 /// (see `constprop`).
 pub fn settle(effects: &mut Effects) {
     settle_writes(&mut effects.may);
-    let Some(memory) = effects.must.returns.as_mut() else {
+    let Some(returns) = effects.must.returns.as_mut() else {
         return;
     };
-    if effects.may.contains(&WRITES_UNKNOWN) {
-        memory.clear();
-    }
-    let changed: Vec<ArgMemory> = memory
-        .iter()
-        .filter(|(m, c)| match **c {
-            Contents::Constant(_) => false,
-            Contents::CopyOf(from) => writes_over(&effects.may, from.memory(m.len)),
-        })
-        .map(|(m, _)| *m)
-        .collect();
-    for m in changed {
-        memory.remove(&m);
+    for memory in returns.stores_mut() {
+        if effects.may.contains(&WRITES_UNKNOWN) {
+            memory.clear();
+        }
+        let changed: Vec<ArgMemory> = memory
+            .iter()
+            .filter(|(m, c)| match **c {
+                Contents::Constant { .. } => false,
+                Contents::CopyOf(from) => writes_over(&effects.may, from.memory(m.len)),
+            })
+            .map(|(m, _)| *m)
+            .collect();
+        for m in changed {
+            memory.remove(&m);
+        }
     }
 }
 
@@ -1264,6 +1507,16 @@ mod tests {
     use crate::offset::Offset;
     use crate::registers::*;
     use Val::Entry;
+
+    impl Returns {
+        /// What memory holds at every return, where it is the same whatever the result.
+        fn always_store(&self) -> &PartialStore {
+            match self {
+                Returns::Always(store) => store,
+                returns => panic!("returning alike at every exit expected: {returns:?}"),
+            }
+        }
+    }
 
     /// r1 to r5 as on entry: a call forwarding all of them.
     /// Every function's effects other than writes, which these tests are not about, where it has
@@ -1667,7 +1920,10 @@ mod tests {
 
     /// Each 8 bytes one of `values`.
     fn constant<const N: usize>(values: [i64; N]) -> Contents {
-        Contents::Constant(values.into())
+        Contents::Constant {
+            width: 8,
+            values: values.into(),
+        }
     }
 
     /// A copy of what `reg`'s memory held `offset` bytes on, on entry.
@@ -1684,14 +1940,23 @@ mod tests {
         mut effects: Effects,
         runs: [(ArgMemory, Contents); N],
     ) -> Effects {
-        effects.insert(MustEffect::Returns(runs.into_iter().collect()));
+        effects.insert(MustEffect::Returns(Returns::Always(
+            runs.into_iter().collect(),
+        )));
         settle(&mut effects);
         effects
     }
 
     #[test]
     fn rounds_joined_add_effects_and_keep_what_both_imply() {
-        let word = |offset, values| run(R1, offset, Len::Fixed(8), Contents::Constant(values));
+        let word = |offset, values| {
+            run(
+                R1,
+                offset,
+                Len::Fixed(8),
+                Contents::Constant { width: 8, values },
+            )
+        };
         let last = returning(
             r1_writes(&[(0, Len::Fixed(8))]),
             [word(0, [1].into()), word(8, [2].into())],
@@ -1721,12 +1986,15 @@ mod tests {
             run(R2, 0, Len::Fixed(8), copy_of(R1, 0)),
         ];
         let returned = returning(effects, copies);
-        assert_eq!(returned.must().returns(), Some(&PartialStore::new()));
+        assert_eq!(
+            returned.must().returns().map(Returns::always_store),
+            Some(&PartialStore::new())
+        );
         // Of r2's memory, which it does not write, the copy is kept.
         let copy = run(R1, 0, Len::Fixed(8), copy_of(R2, 0));
         let returned = returning(r1_writes(&[(0, Len::Fixed(8))]), [copy.clone()]);
         assert_eq!(
-            returned.must().returns(),
+            returned.must().returns().map(Returns::always_store),
             Some(&PartialStore::unit(copy.0, copy.1.clone()))
         );
     }
@@ -1735,38 +2003,74 @@ mod tests {
     fn a_second_return_is_met_with_the_first() {
         // One exit returns with 5 and 6 in r1's first two words, another with 5 in the first only:
         // one `Returns`, with what both imply.
-        let five = run(R1, 0, Len::Fixed(8), Contents::Constant([5].into()));
-        let six = run(R1, 8, Len::Fixed(8), Contents::Constant([6].into()));
+        let five = run(
+            R1,
+            0,
+            Len::Fixed(8),
+            Contents::Constant {
+                width: 8,
+                values: [5].into(),
+            },
+        );
+        let six = run(
+            R1,
+            8,
+            Len::Fixed(8),
+            Contents::Constant {
+                width: 8,
+                values: [6].into(),
+            },
+        );
         let mut effects = Effects::new();
-        effects.insert(MustEffect::Returns(
+        effects.insert(MustEffect::Returns(Returns::Always(
             [five.clone(), six].into_iter().collect(),
-        ));
-        effects.insert(MustEffect::Returns([five.clone()].into_iter().collect()));
+        )));
+        effects.insert(MustEffect::Returns(Returns::Always(
+            [five.clone()].into_iter().collect(),
+        )));
         let returned = PartialStore::unit(five.0, five.1);
-        assert_eq!(effects.must().returns(), Some(&returned));
+        assert_eq!(
+            effects.must().returns().map(Returns::always_store),
+            Some(&returned)
+        );
         assert_eq!(effects.may().count(), 0);
     }
 
     #[test]
     fn may_effects_add_up_and_must_effects_meet() {
         let compares = |reg| MayEffect::Compares(Memory::Arg(fact(reg, false, Len::Fixed(8))));
-        let five = run(R1, 0, Len::Fixed(8), Contents::Constant([5].into()));
+        let five = run(
+            R1,
+            0,
+            Len::Fixed(8),
+            Contents::Constant {
+                width: 8,
+                values: [5].into(),
+            },
+        );
         let mut one: Effects = [compares(R1)].into();
-        one.insert(MustEffect::Returns([five.clone()].into_iter().collect()));
+        one.insert(MustEffect::Returns(Returns::Always(
+            [five.clone()].into_iter().collect(),
+        )));
         let mut other: Effects = [compares(R2)].into();
-        other.insert(MustEffect::Returns(PartialStore::new()));
+        other.insert(MustEffect::Returns(Returns::Always(PartialStore::new())));
         one.add(other);
         assert_eq!(
             one.may().cloned().collect::<Vec<_>>(),
             [compares(R1), compares(R2)]
         );
-        assert_eq!(one.must().returns(), Some(&PartialStore::new()));
+        assert_eq!(
+            one.must().returns().map(Returns::always_store),
+            Some(&PartialStore::new())
+        );
         // A function that never returns adds nothing to what every return says.
         let mut returning: Effects = [compares(R1)].into();
-        returning.insert(MustEffect::Returns([five.clone()].into_iter().collect()));
+        returning.insert(MustEffect::Returns(Returns::Always(
+            [five.clone()].into_iter().collect(),
+        )));
         returning.add([compares(R3)].into());
         assert_eq!(
-            returning.must().returns(),
+            returning.must().returns().map(Returns::always_store),
             Some(&PartialStore::unit(five.0, five.1))
         );
     }
@@ -1776,12 +2080,18 @@ mod tests {
         let copied = PartialStore::from_iter([run(R1, 0, Len::Reg(R3), copy_of(R2, 0))]);
         for name in ["sol_memcpy_", "sol_memmove_"] {
             assert_eq!(
-                syscall_effects(name).must().returns(),
+                syscall_effects(name)
+                    .must()
+                    .returns()
+                    .map(Returns::always_store),
                 Some(&copied),
                 "{name}"
             );
         }
-        let memset = syscall_effects("sol_memset_").must().returns();
+        let memset = syscall_effects("sol_memset_")
+            .must()
+            .returns()
+            .map(Returns::always_store);
         assert_eq!(memset, Some(&PartialStore::new()));
     }
 
@@ -1823,7 +2133,14 @@ mod tests {
         let ones = store(&[fixed(0, 8, constant([1]))]);
         let twos = store(&[fixed(0, 8, constant([2]))]);
         assert_eq!(met(&ones, &twos), store(&[fixed(0, 8, constant([1, 2]))]));
-        let many = store(&[fixed(0, 8, Contents::Constant((2..18).collect()))]);
+        let many = store(&[fixed(
+            0,
+            8,
+            Contents::Constant {
+                width: 8,
+                values: (2..18).collect(),
+            },
+        )]);
         assert!(met(&ones, &many).is_empty());
         // A length taken from a register meets only the same run.
         let over_r3 = store(&[run(R1, 0, Len::Reg(R3), copy_of(R2, 0))]);
@@ -2019,5 +2336,102 @@ mod tests {
         );
         assert!(!found.contains_key(&20));
         assert_eq!(found[&30], compares([fact(R1, false, Len::Fixed(32))]));
+    }
+
+    /// The 8 bytes at `offset` in r1's memory holding `value`.
+    fn holding(offset: i64, value: i64) -> PartialStore {
+        let word = ArgMemory::word(R1, Pointers::NONE, offset);
+        PartialStore::unit(word, constant([value]))
+    }
+
+    #[test]
+    fn a_return_whose_result_is_not_known_is_in_every_case() {
+        // r0 = 0 with r1's first word 5; r0 not known with it 5 and its next 6; r0 = 1 with it 7:
+        // where r0 is 1, the word is 5 or 7.
+        let unknown = holding(0, 5).union(holding(8, 6));
+        let five_or_seven =
+            PartialStore::unit(ArgMemory::word(R1, Pointers::NONE, 0), constant([5, 7]));
+        let exits = [
+            Exit {
+                store: holding(0, 5),
+                r0: Some([0].into()),
+                no_bytes: BTreeSet::new(),
+            },
+            Exit {
+                store: unknown.clone(),
+                r0: None,
+                no_bytes: BTreeSet::new(),
+            },
+            Exit {
+                store: holding(0, 7),
+                r0: Some([1].into()),
+                no_bytes: BTreeSet::new(),
+            },
+        ];
+        let returns = Returns::By {
+            result: ResultAt::R0,
+            cases: [(0, holding(0, 5)), (1, five_or_seven)].into(),
+            otherwise: Some(unknown),
+        };
+        assert_eq!(Returns::of_exits(&exits), Some(returns));
+    }
+
+    #[test]
+    fn returns_alike_whatever_the_result_are_not_told_apart() {
+        // r0 is 0 or 1, but memory holds the same either way.
+        let exit = |r0: i64| Exit {
+            store: holding(0, 5),
+            r0: Some([r0].into()),
+            no_bytes: BTreeSet::new(),
+        };
+        let returns = Returns::Always(holding(0, 5));
+        assert_eq!(Returns::of_exits(&[exit(0), exit(1)]), Some(returns));
+    }
+
+    #[test]
+    fn returns_by_different_results_meet_whatever_the_result() {
+        let by = |result, value| Returns::By {
+            result,
+            cases: [(0, holding(0, value)), (1, PartialStore::new())].into(),
+            otherwise: None,
+        };
+        let memory = ResultAt::Memory(ArgMemory::word(R1, Pointers::NONE, 16));
+        let one = by(ResultAt::R0, 5);
+        assert_eq!(
+            one.met(&by(memory, 5)),
+            Returns::Always(PartialStore::new())
+        );
+        let cases = [(0, holding(0, 5)), (1, PartialStore::new())].into();
+        let same = Returns::By {
+            result: ResultAt::R0,
+            cases,
+            otherwise: None,
+        };
+        assert_eq!(one.met(&by(ResultAt::R0, 5)), same);
+    }
+
+    #[test]
+    fn a_run_of_no_bytes_at_a_return_holds_what_the_others_say() {
+        // memcpy(r1, r2, r3): one return copied r3 bytes; another has r3 at most zero, and no run.
+        let start = |reg| ArgStart {
+            reg,
+            pointers: Pointers::NONE,
+            offset: 0,
+        };
+        let r1_bytes = start(R1).memory(Len::Reg(R3));
+        let copied = PartialStore::unit(r1_bytes, Contents::CopyOf(start(R2)));
+        let exits = [
+            Exit {
+                store: copied.clone(),
+                r0: None,
+                no_bytes: BTreeSet::new(),
+            },
+            Exit {
+                store: PartialStore::new(),
+                r0: None,
+                no_bytes: [R3].into(),
+            },
+        ];
+        assert_eq!(Returns::of_exits(&exits), Some(Returns::Always(copied)));
     }
 }

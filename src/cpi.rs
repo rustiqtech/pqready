@@ -467,4 +467,56 @@ mod tests {
         );
         assert_eq!(found, [keys(0x1000 + 8 * 14)]);
     }
+
+    #[test]
+    fn an_id_checked_by_a_callee_returning_ok_is_invoked() {
+        // f at 0 has `check` at 32 compare the key r1 points to with the token program's ID,
+        // word by word, returning 0 where it is that ID; where it returns 0, f copies the key into
+        // a Rust instruction at r10 - 80 and invokes it.
+        let token = token();
+        let (words, _) = token.as_chunks::<8>();
+        let mut prog = vec![
+            instr(sbpf::OP_MOV64_REG, 6, 1, 0, 0),
+            instr(sbpf::OP_CALL, 0, 1, 0, 30), // slot 1: call check at 32
+            instr(0x55, 0, 0, 13, 0),          // slot 2: if r0 != 0 goto 16
+        ];
+        for j in 0..4 {
+            prog.push(instr(0x79, 2, 6, 8 * j, 0));
+            prog.push(instr(0x7b, 10, 2, -32 + 8 * j, 0));
+        }
+        prog.push(instr(sbpf::OP_MOV64_REG, 1, 10, 0, 0));
+        prog.push(instr(sbpf::OP_ADD64_IMM, 1, 0, 0, -80));
+        let invoke = syscall_hash("sol_invoke_signed_rust") as i32;
+        prog.push(instr(sbpf::OP_CALL, 0, 0, 0, invoke)); // slot 13
+        prog.push(instr(sbpf::OP_EXIT, 0, 0, 0, 0));
+        prog.resize(16, instr(sbpf::OP_EXIT, 0, 0, 0, 0));
+        prog.resize(32, instr(sbpf::OP_EXIT, 0, 0, 0, 0));
+        for (j, word) in words.iter().enumerate() {
+            // check: if *(r1 + 8j) != word goto the end, returning 1.
+            let w = u64::from_le_bytes(*word);
+            prog.push(instr(0x79, 2, 1, 8 * j as i16, 0));
+            prog.push(instr(sbpf::OP_LDDW, 3, 0, 0, w as u32 as i32));
+            prog.push(instr(0, 0, 0, 0, (w >> 32) as u32 as i32));
+            prog.push(instr(0x5d, 2, 3, (4 * (3 - j) + 2) as i16, 0));
+        }
+        prog.push(instr(sbpf::OP_MOV64_IMM, 0, 0, 0, 0));
+        prog.push(instr(sbpf::OP_EXIT, 0, 0, 0, 0));
+        prog.push(instr(sbpf::OP_MOV64_IMM, 0, 0, 0, 1));
+        prog.push(instr(sbpf::OP_EXIT, 0, 0, 0, 0));
+        let mut code = Code::decode(&prog.concat(), 0, 0x1000);
+        code.model_alu = true;
+        let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
+        let roots = [0].into();
+        let r = constprop::analyze_range(&code, &calls, &roots);
+        let found = invokes(
+            &code,
+            &r.snapshots,
+            &calls,
+            &r.effects,
+            &roots,
+            Some(0),
+            &[],
+        );
+        assert_eq!(found, [keys(0x1000 + 8 * 13)]);
+    }
 }

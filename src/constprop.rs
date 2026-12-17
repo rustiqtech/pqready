@@ -22,7 +22,8 @@ use crate::{
     blocks,
     callgraph::{self, CallGraph},
     effects::{
-        self, ArgMemory, ArgStart, Contents, Effects, Len, Memory, MustEffect, PartialStore,
+        self, ArgMemory, ArgStart, Contents, Effects, Exit, Len, Memory, MustEffect, PartialStore,
+        ResultAt, Returns,
     },
     join::Merge,
     loops,
@@ -234,13 +235,39 @@ fn consts(c: i64) -> Val {
 pub type Slots = OrdMap<i64, Val>;
 
 /// What a location holds, as a function's state follows it: which value it is (`symbolic::Ident`),
-/// where known, and the constants it may be, where they are few (`MAX_SET`). A zone bounds the
-/// numbers identities name (`zone::Zone`); what the rules see of a value is its closed form, a
-/// `Val` (`Value::closed`).
+/// where known, and the constants it may be, where they are few (`MAX_SET`), or else those it is
+/// not (`excluded`), as a call's result is where it is none of its cases' (`called`); and, for a
+/// value an exclusive or and an or of values compute, the values equal where it is zero
+/// (`equal_when_zero`), as an unrolled comparison tests them. A zone bounds the numbers identities
+/// name (`zone::Zone`); what the rules see of a value is its closed form, a `Val`
+/// (`Value::closed`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Value {
     ident: Option<Ident>,
     consts: Option<ConstSet>,
+    excluded: Option<ConstSet>,
+    equal_when_zero: Equalities,
+}
+
+/// Pairs of values, each equal to the other where a value is zero (`Value::equal_when_zero`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Equalities(Option<Arc<[(Ident, Ident)]>>);
+
+impl Equalities {
+    fn iter(&self) -> impl Iterator<Item = &(Ident, Ident)> {
+        self.0.iter().flat_map(|pairs| pairs.iter())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+}
+
+impl FromIterator<(Ident, Ident)> for Equalities {
+    fn from_iter<I: IntoIterator<Item = (Ident, Ident)>>(pairs: I) -> Equalities {
+        let pairs: Vec<(Ident, Ident)> = pairs.into_iter().collect();
+        Equalities((!pairs.is_empty()).then(|| pairs.into()))
+    }
 }
 
 impl Value {
@@ -249,14 +276,18 @@ impl Value {
         Value {
             ident: Some(Ident::Affine(Affine::number(k))),
             consts: Some(ConstSet::from([k])),
+            ..Value::default()
         }
     }
 
-    /// The value with identity `ident`, and no constants known.
+    /// The value with identity `ident`: a constant where it is one; else no constants known.
     fn of(ident: Ident) -> Value {
-        Value {
-            ident: Some(ident),
-            consts: None,
+        match ident {
+            Ident::Affine(a) if let Some(k) = a.constant() => Value::number(k),
+            _ => Value {
+                ident: Some(ident),
+                ..Value::default()
+            },
         }
     }
 
@@ -267,7 +298,34 @@ impl Value {
                 .then(|| set.first().map(|&k| Ident::Affine(Affine::number(k))))
                 .flatten(),
             consts: Some(set),
+            ..Value::default()
         }
+    }
+
+    /// What a load of `width` bytes reads where this value is stored in them: the low `width`
+    /// bytes, its constants cut to them, and its identity where it fits, as a value loaded from as
+    /// many bytes or fewer does.
+    fn truncated(&self, width: u8) -> Value {
+        if width >= 8 {
+            return self.clone();
+        }
+        let fits = matches!(self.ident, Some(Ident::Loaded(_, n)) if n <= width);
+        let consts = self.consts.as_ref().map(|set| fitting(set, width));
+        match (fits, consts) {
+            (true, consts) => Value {
+                ident: self.ident,
+                consts,
+                ..Value::default()
+            },
+            (false, Some(set)) => Value::one_of(set),
+            (false, None) => Value::default(),
+        }
+    }
+
+    /// The symbols it names: its identity's, and those of the values equal where it is zero.
+    fn named(&self) -> impl Iterator<Item = Sym> + '_ {
+        let pairs = self.equal_when_zero.iter().flat_map(|&(a, b)| [a, b]);
+        self.ident.into_iter().chain(pairs).filter_map(Ident::named)
     }
 
     /// Its identity, where it is an affine form.
@@ -285,7 +343,7 @@ impl Value {
 
     /// Whether anything is known of it.
     fn is_known(&self) -> bool {
-        self.ident.is_some() || self.consts.is_some()
+        self.ident.is_some() || self.consts.is_some() || self.excluded.is_some()
     }
 
     /// This value plus `k`.
@@ -303,6 +361,7 @@ impl Value {
                 .consts
                 .as_ref()
                 .map(|set| set.iter().map(|&c| c.wrapping_add(k)).collect()),
+            ..Value::default()
         }
     }
 
@@ -399,7 +458,38 @@ fn added(a: &Value, b: &Value) -> Value {
     Value {
         ident: ident.map(Ident::Affine),
         consts,
+        ..Value::default()
     }
+}
+
+/// What two paths' values `a` and `b`, joined, are not, where their constants joined (`consts`)
+/// are not known: what each is not, by its exclusions, or as it is none but its constants.
+fn joined_excluded(a: &Value, b: &Value, consts: &Option<ConstSet>) -> Option<ConstSet> {
+    if consts.is_some() {
+        return None;
+    }
+    let set = match ((&a.excluded, &a.consts), (&b.excluded, &b.consts)) {
+        ((Some(x), _), (Some(y), _)) => x & y,
+        ((Some(x), _), (None, Some(c))) | ((None, Some(c)), (Some(x), _)) => x - c,
+        _ => return None,
+    };
+    Some(set).filter(|set| !set.is_empty())
+}
+
+/// The constants in `set` cut to their low `width` bytes, as a load of that many bytes reads them
+/// (zero-extended).
+fn fitting(set: &ConstSet, width: u8) -> ConstSet {
+    match width {
+        8.. => set.clone(),
+        w => set.iter().map(|&c| c & ((1_i64 << (8 * w)) - 1)).collect(),
+    }
+}
+
+/// The constants a load of `size` bytes reads `from` bytes into `width` bytes each holding one of
+/// `set`, little-endian: none past them.
+fn part_of(set: &ConstSet, width: u8, from: i64, size: u8) -> Option<ConstSet> {
+    let fits = from >= 0 && from + i64::from(size) <= i64::from(width);
+    fits.then(|| fitting(&set.iter().map(|&c| c >> (8 * from)).collect(), size))
 }
 
 /// One of a function's runs of bytes in memory it is given (see `State::store`): `len` bytes, a
@@ -414,8 +504,9 @@ struct Run {
 /// What a run holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Held {
-    /// Each 8 bytes one of these constants, the run of whole words.
-    Constant(ConstSet),
+    /// Each `width` bytes (1, 2, 4 or 8) one of these constants, as a load of that width reads
+    /// them; the run of whole `width`-byte units.
+    Constant { width: u8, values: ConstSet },
     /// What the bytes from this address held when loaded: on entry, where the function does not
     /// write them (`effects::settle`).
     Copy(Affine),
@@ -427,19 +518,41 @@ impl Held {
     /// What a run holding this holds from `by` bytes on.
     fn moved(&self, by: Affine) -> Option<Held> {
         match self {
-            Held::Constant(set) => {
+            Held::Constant { width, .. } => {
                 let k = by.constant()?;
-                (k % 8 == 0).then(|| Held::Constant(set.clone()))
+                (k % i64::from(*width) == 0).then(|| self.clone())
             }
             Held::Copy(from) => Some(Held::Copy(Affine::added(*from, by)?)),
             Held::Against(other) => Some(Held::Against(Affine::added(*other, by)?)),
         }
     }
 
+    /// What a run holding this on one path and `other` on another holds: the same; or constants of
+    /// one width, one of either's (up to `MAX_SET`).
+    fn joined(&self, other: &Held) -> Option<Held> {
+        match (self, other) {
+            (a, b) if a == b => Some(a.clone()),
+            (
+                Held::Constant { width, values },
+                Held::Constant {
+                    width: theirs,
+                    values: others,
+                },
+            ) if width == theirs => {
+                let values: ConstSet = values | others;
+                (values.len() <= MAX_SET).then_some(Held::Constant {
+                    width: *width,
+                    values,
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// Its addresses, for symbols to be checked.
     fn address(&self) -> Option<Affine> {
         match self {
-            Held::Constant(_) => None,
+            Held::Constant { .. } => None,
             Held::Copy(a) | Held::Against(a) => Some(*a),
         }
     }
@@ -527,10 +640,13 @@ fn insert_run(runs: &mut Vec<Run>, mut run: Run, zone: &Zone) {
 }
 
 /// The part of `run` from `from` bytes into it, `len` bytes, where `zone` proves it within the run;
-/// of constants, the whole words.
+/// of constants, the whole units.
 fn piece(zone: &Zone, run: &Run, from: Affine, len: Affine) -> Option<Run> {
     let len = match run.held {
-        Held::Constant(_) => Affine::number(len.constant()? / 8 * 8),
+        Held::Constant { width, .. } => {
+            let w = i64::from(width);
+            Affine::number(len.constant()? / w * w)
+        }
         _ => len,
     };
     let end = Affine::added(from, len)?;
@@ -547,34 +663,45 @@ fn piece(zone: &Zone, run: &Run, from: Affine, len: Affine) -> Option<Run> {
 
 /// `runs` once `size` bytes at address `at` are written (`size` None: from `at` up): every run
 /// through another base gone, as its memory may be the same; and of those through `at`'s, the
-/// bytes the write may cover, where `zone` does not prove them apart. What a run keeps before and
-/// after the write is kept where it is proven within the run, constants by whole words; the rest
-/// of it goes.
+/// bytes the write may cover, where `zone` does not prove them apart (`trimmed`).
 fn forget_write(runs: &mut Runs, zone: &Zone, at: Affine, size: Option<i64>) {
     if runs.is_empty() {
         return;
     }
-    let mut kept = Vec::new();
-    for run in runs.iter() {
-        if run.start.base != at.base {
-            continue;
-        }
-        let Some(into) = Affine::subtracted(at, run.start) else {
-            continue;
-        };
-        let below = size.is_some_and(|n| proves(zone, into, Affine::number(0), -n));
-        let above = proves(zone, run.len, into, 0);
-        if below || above {
-            kept.push(run.clone());
-            continue;
-        }
-        kept.extend(piece(zone, run, Affine::number(0), into));
-        if let Some(after) = size.and_then(|n| into.plus(n)) {
-            let rest = Affine::subtracted(run.len, after);
-            kept.extend(rest.and_then(|rest| piece(zone, run, after, rest)));
-        }
-    }
+    let kept = runs
+        .iter()
+        .filter(|run| run.start.base == at.base)
+        .flat_map(|run| trimmed(run, zone, at, size))
+        .collect();
     *runs = Arc::new(kept);
+}
+
+/// What `run` keeps of what it says once `size` bytes at address `at` (`size` None: from `at` up)
+/// are no longer what it says: all of it through another base, or where `zone` proves the bytes
+/// apart; else the parts before and after them proven within it (`piece`).
+fn trimmed(run: &Run, zone: &Zone, at: Affine, size: Option<i64>) -> SmallVec<[Run; 2]> {
+    let mut kept = SmallVec::new();
+    let into = (run.start.base == at.base)
+        .then(|| Affine::subtracted(at, run.start))
+        .flatten();
+    let Some(into) = into else {
+        if run.start.base != at.base {
+            kept.push(run.clone());
+        }
+        return kept;
+    };
+    let below = size.is_some_and(|n| proves(zone, into, Affine::number(0), -n));
+    let above = proves(zone, run.len, into, 0);
+    if below || above {
+        kept.push(run.clone());
+        return kept;
+    }
+    kept.extend(piece(zone, run, Affine::number(0), into));
+    if let Some(after) = size.and_then(|n| into.plus(n)) {
+        let rest = Affine::subtracted(run.len, after);
+        kept.extend(rest.and_then(|rest| piece(zone, run, after, rest)));
+    }
+    kept
 }
 
 /// `runs` once the bytes from `lo` to `end` (None: no bound) past `base` may be written, as a
@@ -604,26 +731,37 @@ fn forget_bytes(runs: &mut Runs, zone: &Zone, base: Base, (lo, end): (Option<i64
     *runs = Arc::new(kept);
 }
 
-/// What `runs` say `size` bytes at address `at` hold, within one run, as `zone` proves: a word of
-/// constants, or bytes of a copy.
+/// What `runs` say `size` bytes at address `at` hold, within one run, as `zone` proves: constants,
+/// of the unit they are in (`part_of`), or bytes of a copy.
 fn held_at(runs: &Runs, zone: &Zone, at: Affine, size: u8) -> Option<Value> {
-    let size = Affine::number(i64::from(size));
     runs.iter().find_map(|run| {
         let into = Affine::subtracted(at, run.start)?;
-        let part = piece(zone, run, into, size)?;
-        match part.held {
-            Held::Constant(set) if size.k == 8 => Some(Value::one_of(set)),
-            Held::Copy(from) => Some(Value::of(Ident::Loaded(from, size.k as u8))),
-            _ => None,
+        match &run.held {
+            Held::Constant { width, values } => {
+                let w = i64::from(*width);
+                let within = into.constant()?.rem_euclid(w);
+                let unit = into.plus(-within)?;
+                piece(zone, run, unit, Affine::number(w))?;
+                Some(Value::one_of(part_of(values, *width, within, size)?))
+            }
+            Held::Copy(_) => match piece(zone, run, into, Affine::number(i64::from(size)))?.held {
+                Held::Copy(from) => Some(Value::of(Ident::Loaded(from, size))),
+                _ => None,
+            },
+            Held::Against(_) => None,
         }
     })
 }
 
-/// What a run holds where 8 bytes holding `v` are stored, or `size` bytes of a value loaded: one
-/// of a set of constants, or what memory reached from a register held.
+/// What a run holds where `size` bytes holding `v` are stored: one of a set of constants, cut to
+/// them (`Value::truncated`), or, of a value loaded from as many bytes, what memory reached from a
+/// register held.
 fn held_by(v: &Value, size: u8) -> Option<Held> {
-    match (&v.consts, v.ident) {
-        (Some(set), _) if size == 8 => Some(Held::Constant(set.clone())),
+    match (&v.truncated(size).consts, v.ident) {
+        (Some(set), _) => Some(Held::Constant {
+            width: size,
+            values: set.clone(),
+        }),
         (_, Some(Ident::Loaded(from, n))) if n == size && matches!(from.base, Base::Arg { .. }) => {
             Some(Held::Copy(from))
         }
@@ -631,22 +769,53 @@ fn held_by(v: &Value, size: u8) -> Option<Held> {
     }
 }
 
-/// The abstract state before an instruction: what each register and known 8-byte frame slot
-/// holds (`Value`); runs of bytes in memory the function is given, what it holds as far as is
+/// The abstract state before an instruction: what each register and known frame slot holds
+/// (`Value`); runs of bytes in memory the function is given, what it holds as far as is
 /// known (`store`), which loads read and the function returns with, closed
-/// (`State::store_on_return`), and those it has compared on every path here (`compared`); and how
+/// (`State::exit`), and those it has compared on every path here (`compared`); and how
 /// the numbers identities name compare (`zone`).
 ///
-/// A write through one base forgets every run through another (`forget_write`), so the store's
-/// runs are through one base at most, and a callee's land in its caller as far apart as they are
-/// in the callee.
+/// A write through one base forgets every run through another (`forget_write`), as the bases may
+/// be one memory; what an equality proves is no write, and keeps them (`State::learn`), so the
+/// store's runs may be through several bases, each saying what its memory holds.
 #[derive(Clone, Debug, PartialEq)]
 struct State {
     regs: Regs<Value>,
-    frame: OrdMap<i64, Value>,
+    frame: Frame,
     store: Runs,
     compared: Runs,
     zone: Zone,
+}
+
+/// Whether `ident` names one value: not an address or a value loaded from one at an offset not
+/// known (`Term::Unknown`), which may be any of many.
+fn names_one(ident: Ident) -> bool {
+    match ident {
+        Ident::Affine(a) | Ident::Loaded(a, _) => a.term != Term::Unknown,
+    }
+}
+
+/// Bytes of a function's own stack frame, from frame offset `offset`, as a load or store of `width`
+/// bytes (1, 2, 4 or 8) names them: what a frame slot is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Slot {
+    offset: i64,
+    width: u8,
+}
+
+/// What the known slots of a function's own frame hold, none overlapping another.
+type Frame = OrdMap<Slot, Value>;
+
+/// The slot of `width` bytes at frame address `a`, where its offset is known.
+fn slot_at(a: Affine, width: u8) -> Option<Slot> {
+    match a {
+        Affine {
+            base: Base::Frame,
+            term: Term::None,
+            k,
+        } => Some(Slot { offset: k, width }),
+        _ => None,
+    }
 }
 
 /// Two paths' affine identities of one location, joined (`State::merge`): the identity after the
@@ -736,8 +905,9 @@ fn joined_len(
 }
 
 /// Two paths' runs into a join, as one (`joined_len`): those starting at the same address and
-/// holding the same, or on one path only where its length there would be zero. At a loop's head
-/// (`Merge::Widen`), a run the head already holds keeps its length or goes, so that the rounds end.
+/// holding the same, or constants of one width, one of either's (`Held::joined`); or on one path
+/// only where its length there would be zero. At a loop's head (`Merge::Widen`), a run the head
+/// already holds keeps its length or goes, so that the rounds end.
 fn joined_runs(
     runs: [&Runs; 2],
     joined_affines: &[JoinedAffine],
@@ -752,16 +922,24 @@ fn joined_runs(
     let mut matched = vec![false; theirs.len()];
     for run in mine.iter() {
         // `mine` names no symbol from the visit before, so neither does a run holding the same.
-        let other = theirs
-            .iter()
-            .position(|r| (r.start, &r.held) == (run.start, &run.held));
-        if let Some(i) = other {
+        let other = theirs.iter().enumerate().find_map(|(i, r)| {
+            let held = (r.start == run.start)
+                .then(|| run.held.joined(&r.held))
+                .flatten()?;
+            Some((i, held))
+        });
+        if let Some((i, _)) = other {
             matched[i] = true;
         }
-        let lens = [Some(run.len), other.map(|i| theirs[i].len)];
+        let lens = [Some(run.len), other.as_ref().map(|&(i, _)| theirs[i].len)];
         let len = joined_len(run.start, lens, joined_affines, zones);
         let len = len.filter(|&len| how == Merge::Join || len == run.len);
-        joined.extend(len.map(|len| Run { len, ..run.clone() }));
+        let held = other.map_or_else(|| run.held.clone(), |(_, held)| held);
+        joined.extend(len.map(|len| Run {
+            start: run.start,
+            len,
+            held,
+        }));
     }
     for (run, _) in theirs.iter().zip(matched).filter(|(_, m)| !m) {
         let fresh = !run.start.is_earlier() && run.held.address().is_none_or(|a| !a.is_earlier());
@@ -820,33 +998,48 @@ fn derived(offsets: [Affine; 2], from: [Affine; 2]) -> Option<(i64, i64)> {
 }
 
 impl State {
-    /// The value in the frame slot at address `a`, if it is one at a known offset.
+    /// The value in the 8-byte frame slot at address `a`, if it is one at a known offset.
     fn slot(&self, a: Affine) -> Option<&Value> {
-        match a {
-            Affine {
-                base: Base::Frame,
-                term: Term::None,
-                k,
-            } => self.frame.get(&k),
-            _ => None,
-        }
+        self.frame.get(&slot_at(a, 8)?)
     }
 
-    /// A load of `size` bytes at address `a`: what is known to be there, in a frame slot, such as
-    /// a spilled register, or in a run (`held_at`); or else the value loaded from there.
+    /// What the frame says `size` bytes at address `a` hold: the slot of that width there, such
+    /// as a spilled register, or the constants of the part of a slot they are in (`part_of`).
+    fn in_frame(&self, a: Affine, size: u8) -> Option<Value> {
+        let at = slot_at(a, size)?;
+        if let Some(v) = self.frame.get(&at) {
+            return Some(v.clone());
+        }
+        let below = Slot {
+            width: u8::MAX,
+            ..at
+        };
+        let (slot, v) = self.frame.range(..=below).next_back()?;
+        let set = part_of(
+            v.consts.as_ref()?,
+            slot.width,
+            at.offset - slot.offset,
+            size,
+        )?;
+        Some(Value::one_of(set))
+    }
+
+    /// A load of `size` bytes at address `a`: what is known to be there, in the frame
+    /// (`in_frame`), or in a run (`held_at`); or else the value loaded from there.
     fn load(&self, a: Affine, size: u8) -> Value {
         let known = match a.base {
-            Base::Frame if size == 8 => self.slot(a).cloned(),
+            Base::Frame => self.in_frame(a, size),
             Base::Arg { .. } => held_at(&self.store, &self.zone, a, size),
             _ => None,
         };
         known.unwrap_or_else(|| Value::of(Ident::Loaded(a, size)))
     }
 
-    /// A store of `size` bytes of `value` at address `a`, if known: to the frame, it sets an 8-byte
-    /// slot, or forgets those a narrower store overlaps; to memory the function is given, it
-    /// forgets what the runs say there (`forget_write`), and goes on from a run it continues or
-    /// starts one (`insert_run`); anywhere else, it may be into any argument's memory.
+    /// A store of `size` bytes of `value` at address `a`, if known: to the frame, it forgets the
+    /// slots it overlaps and, at a known offset, sets its own to what a load of it reads
+    /// (`Value::truncated`); to memory the function is given, it forgets what the runs say there
+    /// (`forget_write`), and goes on from a run it continues or starts one (`insert_run`);
+    /// anywhere else, it may be into any argument's memory.
     fn store(&mut self, a: Option<Affine>, size: u8, value: Value) {
         match a {
             Some(a) if a.base == Base::Frame => {
@@ -855,23 +1048,146 @@ impl State {
                     offset_in(a, &self.zone),
                     Some(i64::from(size)),
                 );
-                if let (8, Term::None) = (size, a.term) {
-                    self.frame.insert(a.k, value);
+                if let Some(slot) = slot_at(a, size) {
+                    self.frame.insert(slot, value.truncated(size));
                 }
             }
             Some(a) if matches!(a.base, Base::Arg { .. }) => {
                 forget_write(&mut self.store, &self.zone, a, Some(i64::from(size)));
-                if let Some(held) = held_by(&value, size) {
-                    let run = Run {
-                        start: a,
-                        len: Affine::number(i64::from(size)),
-                        held,
-                    };
-                    insert_run(Arc::make_mut(&mut self.store), run, &self.zone);
-                }
+                self.add_run(a, size, &value);
             }
             _ => self.store = Runs::default(),
         }
+    }
+
+    /// The run of `size` bytes at address `a` holding `value`, where a run can say what it holds
+    /// (`held_by`), added to the store (`insert_run`).
+    fn add_run(&mut self, a: Affine, size: u8, value: &Value) {
+        if let Some(held) = held_by(value, size) {
+            let run = Run {
+                start: a,
+                len: Affine::number(i64::from(size)),
+                held,
+            };
+            insert_run(Arc::make_mut(&mut self.store), run, &self.zone);
+        }
+    }
+
+    /// What this state knows once `size` bytes at address `a` are known to hold `value`, what a
+    /// load of them reads, as an equality proves of memory, which is not written: as a store there
+    /// sets (`State::store`), but in memory the function is given only the runs through `a`'s
+    /// base are trimmed (`trimmed`), and in the frame only at a known offset.
+    fn learn(&mut self, a: Affine, size: u8, value: &Value) {
+        match a.base {
+            Base::Frame => {
+                if let Some(slot) = slot_at(a, size) {
+                    forget_from(&mut self.frame, Offset::at(a.k), Some(i64::from(size)));
+                    self.frame.insert(slot, value.clone());
+                }
+            }
+            Base::Arg { .. } => {
+                let kept = self
+                    .store
+                    .iter()
+                    .flat_map(|run| trimmed(run, &self.zone, a, Some(i64::from(size))))
+                    .collect();
+                self.store = Arc::new(kept);
+                self.add_run(a, size, value);
+            }
+            Base::Zero => {}
+        }
+    }
+
+    /// Whether a load of `size` bytes at address `a` reads the value loaded from there, as the
+    /// state follows it: no write it follows has changed those bytes since.
+    fn holds_as_loaded(&self, a: Affine, size: u8) -> bool {
+        self.load(a, size).ident == Some(Ident::Loaded(a, size))
+    }
+
+    /// This state where `a` and `b`, held in registers `holding`, are equal, as on an edge out of a
+    /// comparison; None where no execution has them equal, their constants being apart, or those of
+    /// one excluded by the other. Each takes the other's constants, as does every location holding
+    /// the same value by an affine identity, which names one value throughout; a value loaded
+    /// names what its memory held when loaded, which a location loaded before a write holds still,
+    /// so only `holding` take its constants. Memory a value was loaded from, where it still holds
+    /// it (`holds_as_loaded`), holds the other's constants, or else what memory reached from a
+    /// register the other was loaded from holds (`learn`), as a copy of it does: a write the state
+    /// follows but whose value it does not know leaves loads reading `Ident::Loaded` there still,
+    /// so a value loaded before it is taken as what the memory holds, as elsewhere
+    /// (`Held::Copy`).
+    fn equal(&mut self, a: &Value, b: &Value, holding: &[Reg]) -> Option<()> {
+        let consts = match (&a.consts, &b.consts) {
+            (Some(x), Some(y)) => Some(x & y),
+            (x, y) => x.clone().or_else(|| y.clone()),
+        };
+        let excluded = |set: ConstSet| {
+            let not = a.excluded.iter().chain(&b.excluded).flatten();
+            let kept: ConstSet = &set - &not.copied().collect();
+            Some(kept).filter(|kept| !kept.is_empty())
+        };
+        let consts = match consts {
+            Some(set) => Some(excluded(set)?),
+            None => None,
+        };
+        let (a_is, b_is) = (
+            a.ident.filter(|&i| names_one(i)),
+            b.ident.filter(|&i| names_one(i)),
+        );
+        if let Some(set) = &consts {
+            let same = |v: &Value| {
+                matches!(v.ident, Some(Ident::Affine(_))) && (v.ident == a_is || v.ident == b_is)
+            };
+            let narrowed = |v: &mut Value| -> Option<()> {
+                let kept = v
+                    .consts
+                    .as_ref()
+                    .map_or_else(|| set.clone(), |own| own & set);
+                (!kept.is_empty()).then_some(())?;
+                v.consts = Some(kept);
+                Some(())
+            };
+            for r in Reg::all() {
+                if same(&self.regs[r]) || holding.contains(&r) {
+                    narrowed(&mut self.regs[r])?;
+                }
+            }
+            let slots: Vec<Slot> = self
+                .frame
+                .iter()
+                .filter(|(_, v)| same(v))
+                .map(|(&k, _)| k)
+                .collect();
+            for k in slots {
+                narrowed(self.frame.get_mut(&k).expect("a slot just found"))?;
+            }
+        }
+        for (x, other) in [(a_is, b_is), (b_is, a_is)] {
+            let Some(Ident::Loaded(at, size)) = x else {
+                continue;
+            };
+            if !self.holds_as_loaded(at, size) {
+                continue;
+            }
+            match (&consts, other) {
+                (Some(set), _) => {
+                    // A value loaded from `size` bytes is below 2^(8 size).
+                    let within: ConstSet = set
+                        .iter()
+                        .copied()
+                        .filter(|&c| size >= 8 || (0..1_i64 << (8 * size)).contains(&c))
+                        .collect();
+                    (!within.is_empty()).then_some(())?;
+                    self.learn(at, size, &Value::one_of(within));
+                }
+                (None, Some(Ident::Loaded(from, n)))
+                    if n == size && from != at && matches!(from.base, Base::Arg { .. }) =>
+                {
+                    self.learn(at, size, &Value::of(Ident::Loaded(from, n)));
+                }
+                _ => {}
+            }
+        }
+        Some(())
     }
 
     /// A comparison of `a` with `b`: where both are loaded, `size` bytes each, from memory reached
@@ -899,7 +1215,7 @@ impl State {
     /// visit before (`Sym::earlier`), as the block is reached again.
     fn entering(&self, at: u32) -> Cow<'_, State> {
         let here = |s: Option<Sym>| s.is_some_and(|s| s.joined_at(at));
-        let value_here = |v: &Value| here(v.ident.and_then(Ident::named));
+        let value_here = |v: &Value| v.named().any(|s| here(Some(s)));
         let names_here = Reg::all().any(|r| value_here(&self.regs[r]))
             || self.frame.values().any(value_here)
             || self
@@ -915,7 +1231,13 @@ impl State {
         }
         let earlier = |v: &Value| Value {
             ident: v.ident.map(|id| id.earlier_at(at)),
-            ..v.clone()
+            consts: v.consts.clone(),
+            excluded: v.excluded.clone(),
+            equal_when_zero: v
+                .equal_when_zero
+                .iter()
+                .map(|&(a, b)| (a.earlier_at(at), b.earlier_at(at)))
+                .collect(),
         };
         let runs = |runs: &Runs| -> Runs {
             Arc::new(
@@ -957,14 +1279,17 @@ impl State {
             if v.ident.is_some_and(Ident::is_earlier) {
                 v.ident = None;
             }
+            if v.named().any(|s| s.earlier) {
+                v.equal_when_zero = Equalities::default();
+            }
         };
         for r in Reg::all() {
             fresh(&mut self.regs[r]);
         }
-        let earlier: Vec<i64> = self
+        let earlier: Vec<Slot> = self
             .frame
             .iter()
-            .filter(|(_, v)| v.ident.is_some_and(Ident::is_earlier))
+            .filter(|(_, v)| v.named().any(|s| s.earlier))
             .map(|(&k, _)| k)
             .collect();
         for k in earlier {
@@ -1003,7 +1328,7 @@ impl State {
         }
         let zones = [&self.zone, &other.zone];
         // Each location both paths know, but frame slots they share: its values on both.
-        let mut locations: Vec<(Option<Loc>, Option<i64>, &Value, &Value)> = Reg::all()
+        let mut locations: Vec<(Option<Loc>, Option<Slot>, &Value, &Value)> = Reg::all()
             .map(|r| (Some(Loc::Reg(r)), None, &self.regs[r], &other.regs[r]))
             .collect();
         let mut frame = self.frame.clone();
@@ -1017,7 +1342,7 @@ impl State {
                     old: (&k, a),
                     new: (_, b),
                 } => {
-                    let loc = i32::try_from(k).ok().map(Loc::Slot);
+                    let loc = i32::try_from(k.offset).ok().map(Loc::Slot);
                     locations.push((loc, Some(k), a, b));
                 }
             }
@@ -1090,6 +1415,7 @@ impl State {
                 (Some(x), Some(y)) => Some(x | y).filter(|u| u.len() <= MAX_SET),
                 _ => None,
             };
+            let excluded = joined_excluded(a, b, &consts);
             let ident = match (a.ident, b.ident) {
                 (Some(x), Some(y)) if x == y && !x.is_earlier() => Some(x),
                 (Some(Ident::Affine(_)), Some(Ident::Affine(_))) => {
@@ -1109,7 +1435,16 @@ impl State {
                 }
                 _ => None,
             };
-            let value = Value { ident, consts };
+            let equal_when_zero = match a.equal_when_zero == b.equal_when_zero {
+                true => a.equal_when_zero.clone(),
+                false => Equalities::default(),
+            };
+            let value = Value {
+                ident,
+                consts,
+                excluded,
+                equal_when_zero,
+            };
             match (loc, slot) {
                 (Some(Loc::Reg(r)), _) => regs[r] = value,
                 (_, Some(k)) if value.is_known() => {
@@ -1129,12 +1464,8 @@ impl State {
             how,
         );
         let named: Vec<Sym> = Reg::all()
-            .filter_map(|r| regs[r].ident.and_then(Ident::named))
-            .chain(
-                frame
-                    .values()
-                    .filter_map(|v| v.ident.and_then(Ident::named)),
-            )
+            .flat_map(|r| regs[r].named().collect::<Vec<_>>())
+            .chain(frame.values().flat_map(Value::named))
             .chain(store.iter().chain(compared.iter()).flat_map(Run::named))
             .collect();
         let named: FxHashSet<Sym> = named.into_iter().collect();
@@ -1183,7 +1514,16 @@ impl State {
                 .ident
                 .and_then(Ident::named)
                 .is_some_and(|s| s.joined_at(at));
-            consts && (mine.ident.is_none() || mine.ident == theirs.ident || joined_here)
+            let excluded = mine.excluded.as_ref().is_none_or(|e| {
+                theirs.excluded.as_ref().is_some_and(|t| e.is_subset(t))
+                    || theirs.consts.as_ref().is_some_and(|c| c.is_disjoint(e))
+            });
+            let pairs =
+                mine.equal_when_zero.is_empty() || mine.equal_when_zero == theirs.equal_when_zero;
+            consts
+                && excluded
+                && pairs
+                && (mine.ident.is_none() || mine.ident == theirs.ident || joined_here)
         };
         let frame_kept = || {
             self.frame.diff(&other.frame).all(|item| match item {
@@ -1244,19 +1584,24 @@ impl States {
 
 /// Forget the stack slots a write of `len` bytes (None: unbounded) from frame offset `start` may
 /// overlap (see `Offset::bytes`).
-fn forget_from(frame: &mut OrdMap<i64, Value>, start: Offset, len: Option<i64>) {
+fn forget_from(frame: &mut Frame, start: Offset, len: Option<i64>) {
     use std::ops::Bound::{Excluded, Included, Unbounded};
     let (lo, end) = start.bytes(len);
-    // A slot at `k` covers `k..k + 8`, so it overlaps when it starts less than 8 bytes before
-    // `lo`, and before the end.
-    let from = lo.map_or(Unbounded, |lo| Included(lo.saturating_sub(7)));
-    let to = end.map_or(Unbounded, Excluded);
+    // A slot at `k` covers at most `k..k + 8`, so it may overlap when it starts less than 8 bytes
+    // before `lo`, and before the end.
+    let at = |offset: i64| Slot { offset, width: 0 };
+    let from = lo.map_or(Unbounded, |lo| Included(at(lo.saturating_sub(7))));
+    let to = end.map_or(Unbounded, |end| Excluded(at(end)));
     if let (Included(a), Excluded(b)) = (from, to)
         && a >= b
     {
         return;
     }
-    let overlapping: Vec<i64> = frame.range((from, to)).map(|(&k, _)| k).collect();
+    let overlapping: Vec<Slot> = frame
+        .range((from, to))
+        .map(|(&k, _)| k)
+        .filter(|k| lo.is_none_or(|lo| k.offset + i64::from(k.width) > lo))
+        .collect();
     for k in overlapping {
         frame.remove(&k);
     }
@@ -1334,11 +1679,11 @@ fn caller_address(st: &State, reg: Reg, pointers: Pointers, offset: i64) -> Opti
 /// Bytes of the VM's stack: 64 frames of 4 KiB (sbpf `Config::stack_size`).
 const STACK_SIZE: i64 = 64 * 4096;
 
-/// What a callee returning with a partial store leaves the caller: frame slots, by offset, and runs
-/// of memory the caller is given.
+/// What a callee returning with a partial store leaves the caller: frame slots, and runs of memory
+/// the caller is given.
 #[derive(Default)]
 struct Returned {
-    words: Vec<(i64, Value)>,
+    slots: Vec<(Slot, Value)>,
     runs: Vec<Run>,
 }
 
@@ -1346,8 +1691,9 @@ struct Returned {
 /// the call is `st`. Each run opens in the caller's terms: where it is, through the caller's
 /// registers (`caller_address`); its length, fixed, or what the register it is taken from holds
 /// at the call; a copy's source likewise, the value on entry to the callee being the caller's at
-/// the call. In the caller's frame, word by word and of a known length: constants, or what a load
-/// of the memory copied reads (`State::load`); words past the VM's stack (`STACK_SIZE`) cannot be.
+/// the call. In the caller's frame, unit by unit and of a known length: constants, each unit a
+/// slot, or what a load of the memory copied reads (`State::load`), word by word; slots past the
+/// VM's stack (`STACK_SIZE`) cannot be.
 /// In memory the caller is given, a run of its own: a copy of its frame word by word, or of memory
 /// it is given where its own runs say nothing of that memory (a copy of what they say is read
 /// word by word). Elsewhere, nothing: what the callee may write is forgotten.
@@ -1369,41 +1715,45 @@ fn returned_with(returned: &PartialStore, st: &State) -> Returned {
         let Some(len) = len.filter(|len| len.constant().is_none_or(|n| n >= 0)) else {
             continue;
         };
-        let source = match *contents {
-            Contents::CopyOf(from) => caller_address(st, from.reg, from.pointers, from.offset),
-            Contents::Constant(_) => None,
+        let (source, width) = match *contents {
+            Contents::CopyOf(from) => (caller_address(st, from.reg, from.pointers, from.offset), 8),
+            Contents::Constant { width, .. } => (None, width),
         };
-        let words = len
+        let w = i64::from(width);
+        let units = len
             .constant()
             .filter(|n| (0..=STACK_SIZE).contains(n))
-            .map(|n| (0..n / 8).map(|j| 8 * j));
-        let word = |j: i64| -> Option<Value> {
+            .map(|n| (0..n / w).map(move |j| w * j));
+        let unit = |j: i64| -> Option<Value> {
             match contents {
-                Contents::Constant(set) => Some(Value::one_of(set.clone())),
+                Contents::Constant { values, .. } => Some(Value::one_of(values.clone())),
                 Contents::CopyOf(_) => Some(st.load(source?.plus(j)?, 8)),
             }
         };
         match to.base {
             Base::Frame if to.term == Term::None => {
-                for j in words.into_iter().flatten() {
-                    let (Some(v), Some(k)) = (word(j), to.k.checked_add(j)) else {
+                for j in units.into_iter().flatten() {
+                    let (Some(v), Some(offset)) = (unit(j), to.k.checked_add(j)) else {
                         break;
                     };
-                    out.words.push((k, v));
+                    out.slots.push((Slot { offset, width }, v));
                 }
             }
             Base::Arg { .. } => match (contents, source) {
-                (Contents::Constant(set), _) => out.runs.push(Run {
+                (Contents::Constant { width, values }, _) => out.runs.push(Run {
                     start: to,
                     len,
-                    held: Held::Constant(set.clone()),
+                    held: Held::Constant {
+                        width: *width,
+                        values: values.clone(),
+                    },
                 }),
                 (Contents::CopyOf(_), Some(from))
                     if from.base == Base::Frame
                         || st.store.iter().any(|run| run.start.base == from.base) =>
                 {
-                    for j in words.into_iter().flatten() {
-                        let held = word(j).and_then(|v| held_by(&v, 8));
+                    for j in units.into_iter().flatten() {
+                        let held = unit(j).and_then(|v| held_by(&v, 8));
                         if let (Some(held), Some(start)) = (held, to.plus(j)) {
                             out.runs.push(Run {
                                 start,
@@ -1431,8 +1781,8 @@ fn returned_with(returned: &PartialStore, st: &State) -> Returned {
 /// What a function's runs in `runs` close to on return, in its own terms: each from a known offset
 /// of memory reached from a register, of its most general length the zone proves: taken from a
 /// register on entry where the run covers it (a length below zero being no bytes); else fixed;
-/// else the least the zone proves. A run of constants holds whole words, which a register's
-/// length need not be, so its length is fixed, by whole words.
+/// else the least the zone proves. A run of constants holds whole units, which a register's
+/// length need not be, so its length is fixed, by whole units.
 fn closed_runs(runs: &Runs, zone: &Zone) -> Vec<(ArgMemory, Held)> {
     runs.iter()
         .filter_map(|run| {
@@ -1442,19 +1792,21 @@ fn closed_runs(runs: &Runs, zone: &Zone) -> Vec<(ArgMemory, Held)> {
             if run.start.term != Term::None {
                 return None;
             }
-            let whole = matches!(run.held, Held::Constant(_));
-            let register = (!whole)
+            let unit = match run.held {
+                Held::Constant { width, .. } => Some(i64::from(width)),
+                _ => None,
+            };
+            let whole = |n: i64| unit.map_or(n, |w| n / w * w);
+            let register = unit
+                .is_none()
                 .then(|| {
                     Reg::inputs().find(|&r| proves(zone, Affine::of(Base::entry(r)), run.len, 0))
                 })
                 .flatten();
             let len = match (register, run.len.constant()) {
                 (Some(r), _) => Len::Reg(r),
-                (None, Some(n)) => Len::Fixed(if whole { n / 8 * 8 } else { n }),
-                (None, None) => {
-                    let least = hull(zone, run.len).0?;
-                    Len::Fixed(if whole { least / 8 * 8 } else { least })
-                }
+                (None, Some(n)) => Len::Fixed(whole(n)),
+                (None, None) => Len::Fixed(whole(hull(zone, run.len).0?)),
             };
             if matches!(len, Len::Fixed(n) if n <= 0) {
                 return None;
@@ -1483,17 +1835,25 @@ fn arg_start(a: Affine) -> Option<ArgStart> {
 }
 
 impl State {
-    /// What memory the function is given holds when it returns from this state, closed
-    /// (`closed_runs`).
-    fn store_on_return(&self) -> PartialStore {
+    /// What the function returns with from this state (`effects::Exit`): what memory it is given
+    /// holds, closed (`closed_runs`), the constants `r0` may be, and the registers whose value on
+    /// entry the zone proves at most zero.
+    fn exit(&self) -> Exit {
         let runs = closed_runs(&self.store, &self.zone)
             .into_iter()
             .filter_map(|(m, held)| match held {
-                Held::Constant(set) => Some((m, Contents::Constant(set))),
+                Held::Constant { width, values } => Some((m, Contents::Constant { width, values })),
                 Held::Copy(from) => Some((m, Contents::CopyOf(arg_start(from)?))),
                 Held::Against(_) => None,
             });
-        effects::merged_runs(runs.collect::<Vec<_>>())
+        let zero = Affine::number(0);
+        let no_bytes =
+            Reg::inputs().filter(|&r| proves(&self.zone, Affine::of(Base::entry(r)), zero, 0));
+        Exit {
+            store: effects::merged_runs(runs.collect::<Vec<_>>()),
+            r0: self.regs[R0].consts.clone(),
+            no_bytes: no_bytes.collect(),
+        }
     }
 
     /// The memory the function has compared on every path to this state, closed (`closed_runs`):
@@ -1513,9 +1873,102 @@ impl State {
     }
 }
 
-/// The state after instruction `i`, at index `at`, from `st` before it. If `i` is a call, `call` is
-/// what it calls, and `callee` that callee's effects. A register an instruction sets to a value
-/// with no other identity, and r0 after a call, holds the value it computed (`Def::Computed`).
+/// The value instruction `at` computes into `r`, named by nothing else (`Def::Computed`).
+fn computed(at: usize, r: Reg) -> Option<Ident> {
+    let sym = Sym {
+        at: Def::Computed(at as u32),
+        loc: Loc::Reg(r),
+        earlier: false,
+    };
+    Some(Ident::Affine(Affine::sym(sym)))
+}
+
+/// The states after the call at index `at` from `st` before it, where `call` is what it calls and
+/// `callee` that callee's effects: one for each way the callee returns (`effects::Returns`), by
+/// the constants its result is, then where it is none of them, each with what memory holds then
+/// (`returned_with`), and the result its constant, or none of them (`Value::excluded`); as a
+/// jump's edges, they are kept apart where the states allow (`States::add`). What the callee may
+/// write is forgotten first (`call_forgets`). The VM hands a syscall r1 to r5 by value and sets
+/// only r0. After an internal call, r0 to r5 are what the callee left; r6 to r9 and r10 are
+/// restored (sbpf interpreter: `push_frame` and `EXIT`). r0 is the value the call computed, but
+/// where it is the result's constant.
+fn called(at: usize, st: &State, call: Option<&Call>, callee: &Effects) -> PerState<State> {
+    let empty = PartialStore::new();
+    let mut constants = ConstSet::new();
+    let (result, cases): (Option<ResultAt>, Vec<(Option<i64>, &PartialStore)>) =
+        match callee.must().returns() {
+            None => (None, vec![(None, &empty)]),
+            Some(Returns::Always(store)) => (None, vec![(None, store)]),
+            Some(Returns::By {
+                result,
+                cases,
+                otherwise,
+            }) => {
+                let each = cases.iter().map(|(&c, store)| (Some(c), store));
+                constants = cases.keys().copied().collect();
+                let rest = otherwise.iter().map(|store| (None, store));
+                (Some(*result), each.chain(rest).collect())
+            }
+        };
+    let mut forgotten = st.clone();
+    call_forgets(&mut forgotten, callee, st);
+    match call {
+        Some(Call::Syscall { .. }) => {}
+        _ => Reg::changed_by_internal_call().for_each(|r| forgotten.regs[r] = Value::default()),
+    }
+    forgotten.regs[R0] = Value {
+        ident: computed(at, R0),
+        ..Value::default()
+    };
+    cases
+        .into_iter()
+        .map(|(constant, store)| {
+            let mut out = forgotten.clone();
+            let returned = match store.is_empty() {
+                true => Returned::default(),
+                false => returned_with(store, st),
+            };
+            for (slot, v) in returned.slots {
+                let a = Affine::of(Base::Frame)
+                    .plus(slot.offset)
+                    .expect("in the frame");
+                out.store(Some(a), slot.width, v);
+            }
+            let runs = Arc::make_mut(&mut out.store);
+            for run in returned.runs {
+                insert_run(runs, run, &out.zone);
+            }
+            let excluded = Some(constants.clone()).filter(|set| !set.is_empty());
+            let held = match constant {
+                Some(c) => Value::number(c),
+                None => Value {
+                    excluded,
+                    ..Value::default()
+                },
+            };
+            match result {
+                Some(ResultAt::R0) if constant.is_some() => out.regs[R0] = held,
+                Some(ResultAt::R0) => out.regs[R0].excluded = held.excluded,
+                Some(ResultAt::Memory(m)) => {
+                    let to = m
+                        .offset
+                        .exact()
+                        .and_then(|k| caller_address(st, m.reg, m.pointers, k));
+                    if let (Some(to), Len::Fixed(n @ (1 | 2 | 4 | 8))) = (to, m.len) {
+                        out.learn(to, n as u8, &held);
+                    }
+                }
+                None => {}
+            }
+            out
+        })
+        .collect()
+}
+
+/// The states after instruction `i`, at index `at`, from `st` before it: one, but after a call
+/// (`called`). If `i` is a call, `call` is what it calls, and `callee` that callee's effects. A
+/// register an instruction sets to a value with no other identity holds the value it computed
+/// (`computed`).
 fn transfer(
     at: usize,
     i: &Instr,
@@ -1523,17 +1976,13 @@ fn transfer(
     code: &Code,
     call: Option<&Call>,
     callee: &Effects,
-) -> State {
+) -> PerState<State> {
+    if matches!(i.opc, sbpf::OP_CALL | sbpf::OP_CALLX) {
+        return called(at, st, call, callee);
+    }
     let model_alu = code.model_alu;
     let mut out = st.clone();
-    let computed = |r: Reg| {
-        let sym = Sym {
-            at: Def::Computed(at as u32),
-            loc: Loc::Reg(r),
-            earlier: false,
-        };
-        Some(Ident::Affine(Affine::sym(sym)))
-    };
+    let computed = |r: Reg| computed(at, r);
     // Registers an instruction names but that do not exist hold nothing known.
     let value = |n: u8| Reg::new(n).map_or(Value::default(), |r| st.regs[r].clone());
     // `d` is meaningful where `writable` (r0 to r9) or `fp` (r10, the frame pointer) holds.
@@ -1552,35 +2001,6 @@ fn transfer(
                 Some(set) => Value::one_of(set.iter().map(|&c| i64::from(c as u32)).collect()),
                 None => Value::default(),
             }
-        }
-        sbpf::OP_CALL | sbpf::OP_CALLX => {
-            let returned = match callee.must().returns() {
-                Some(returned) if !returned.is_empty() => returned_with(returned, st),
-                _ => Returned::default(),
-            };
-            call_forgets(&mut out, callee, st);
-            for (k, v) in returned.words {
-                out.store(
-                    Some(Affine::of(Base::Frame).plus(k).expect("in the frame")),
-                    8,
-                    v,
-                );
-            }
-            let runs = Arc::make_mut(&mut out.store);
-            for run in returned.runs {
-                insert_run(runs, run, &out.zone);
-            }
-            // The VM hands a syscall r1 to r5 by value and sets only r0. After an internal call,
-            // r0 to r5 are what the callee left; r6 to r9 and r10 are restored (sbpf
-            // interpreter: `push_frame` and `EXIT`).
-            match call {
-                Some(Call::Syscall { .. }) => {}
-                _ => Reg::changed_by_internal_call().for_each(|r| out.regs[r] = Value::default()),
-            }
-            out.regs[R0] = Value {
-                ident: computed(R0),
-                consts: None,
-            };
         }
         sbpf::OP_EXIT | sbpf::OP_RETURN | sbpf::OP_JA => {}
         // 64-bit add/sub; the 32-bit immediate is sign-extended (sbpf interpreter: `i.imm as
@@ -1611,11 +2031,21 @@ fn transfer(
         // Other arithmetic (ALU and ALU64 classes; V2 uses them for memory instructions, and is not
         // modelled): a difference of affine values, and a number times a constant, by
         // multiplication or a shift left, are followed; an xor of two values loaded compares them,
-        // as an unrolled comparison does.
+        // as an unrolled comparison does, and is zero where they are equal (`equal_when_zero`), as
+        // an or of such values is where all are.
         opc if writable && model_alu && matches!(opc & 0x07, 0x04 | 0x07) => {
             if opc == OP_XOR64_REG {
                 out.compare(&st.regs[d], &value(i.src));
             }
+            let other = match opc {
+                OP_XOR64_IMM => Value::number(i64::from(i.imm)),
+                _ => value(i.src),
+            };
+            let equal_when_zero = match opc {
+                OP_XOR64_REG | OP_XOR64_IMM => xored(&st.regs[d], &other),
+                OP_OR64_REG => ored(&st.regs[d], &other),
+                _ => Equalities::default(),
+            };
             let factor = match opc {
                 OP_MUL64_IMM => Some(i64::from(i.imm)),
                 OP_LSH64_IMM => (0..63).contains(&i.imm).then(|| 1_i64 << i.imm),
@@ -1628,7 +2058,7 @@ fn transfer(
                         .zip(value(i.src).affine())
                         .and_then(|(a, b)| Affine::subtracted(a, b))
                         .map(Ident::Affine),
-                    consts: None,
+                    ..Value::default()
                 },
                 (_, Some(factor)) => Value {
                     ident: st.regs[d]
@@ -1639,8 +2069,12 @@ fn transfer(
                         .consts
                         .as_ref()
                         .map(|set| set.iter().map(|&c| c.wrapping_mul(factor)).collect()),
+                    ..Value::default()
                 },
-                _ => Value::default(),
+                _ => Value {
+                    equal_when_zero,
+                    ..Value::default()
+                },
             };
         }
         opc if sbpf::is_store(opc) => match store_size(opc).filter(|_| model_alu) {
@@ -1674,7 +2108,32 @@ fn transfer(
     if writable && sets_register && out.regs[d].ident.is_none() {
         out.regs[d].ident = computed(d);
     }
-    out
+    smallvec::smallvec![out]
+}
+
+/// The values equal where `a ^ b` is zero: `a` and `b`, where one is loaded and the other a value
+/// named, as an unrolled comparison of memory with memory or a constant has them.
+fn xored(a: &Value, b: &Value) -> Equalities {
+    match (a.ident, b.ident) {
+        (Some(x), Some(y))
+            if names_one(x)
+                && names_one(y)
+                && (matches!(x, Ident::Loaded(..)) || matches!(y, Ident::Loaded(..))) =>
+        {
+            [(x, y)].into_iter().collect()
+        }
+        _ => Equalities::default(),
+    }
+}
+
+/// The values equal where `a | b` is zero: those where `a` is and those where `b` is, where both
+/// have some.
+fn ored(a: &Value, b: &Value) -> Equalities {
+    let (x, y) = (&a.equal_when_zero, &b.equal_when_zero);
+    if x.is_empty() || y.is_empty() {
+        return Equalities::default();
+    }
+    x.iter().chain(y.iter()).copied().collect()
 }
 
 /// `sub64` with a register.
@@ -1698,23 +2157,20 @@ enum Comparison {
 
 /// `st`, on the edge out of conditional jump `i` it takes (`taken`) or falls through: with the
 /// comparison it makes, or the one its falling through means, added to the bounds, where both
-/// operands are affine (see `symbolic`) and the comparison gives one. Signed comparisons give
-/// bounds as they are; an unsigned one only under a constant no less than zero, which it bounds
-/// the other operand by from both sides. Comparisons of 32 bits are not followed. Where the bounds
-/// contradict one another, no execution takes the edge; as edges are not pruned here, nothing is
-/// known on it.
-fn refined<'a>(st: &'a State, i: &Instr, taken: bool) -> Cow<'a, State> {
+/// operands are affine (see `symbolic`) and the comparison gives one; and where it proves its
+/// operands equal, with what that says (`State::equal`), and, where one is zero, what the other's
+/// being zero does (`Value::equal_when_zero`). Signed comparisons give bounds as they are; an
+/// unsigned one only under a constant no less than zero, which it bounds the other operand by from
+/// both sides. Comparisons of 32 bits are not followed. None where these contradict one another:
+/// no execution takes the edge.
+fn refined<'a>(st: &'a State, i: &Instr, taken: bool) -> Option<Cow<'a, State>> {
     if !sbpf::is_cond_jump(i.opc) {
-        return Cow::Borrowed(st);
+        return Some(Cow::Borrowed(st));
     }
-    let affine = |n: u8| Reg::new(n).and_then(|r| st.regs[r].affine());
-    let b = if i.opc & 0x08 != 0 {
-        affine(i.src)
-    } else {
-        Some(Affine::number(i64::from(i.imm)))
-    };
-    let (Some(a), Some(b)) = (affine(i.dst), b) else {
-        return Cow::Borrowed(st);
+    let value = |n: u8| Reg::new(n).map_or(Value::default(), |r| st.regs[r].clone());
+    let (left, right) = match i.opc & 0x08 != 0 {
+        true => (value(i.dst), value(i.src)),
+        false => (value(i.dst), Value::number(i64::from(i.imm))),
     };
     // The comparison on this edge, and whether it is signed.
     use Comparison::*;
@@ -1728,7 +2184,34 @@ fn refined<'a>(st: &'a State, i: &Instr, taken: bool) -> Cow<'a, State> {
         (0x70, true) | (0xc0, false) => (AtLeast, true),
         (0xc0, true) | (0x70, false) => (Below, true),
         (0xd0, true) | (0x60, false) => (AtMost, true),
-        _ => return Cow::Borrowed(st),
+        _ => return Some(Cow::Borrowed(st)),
+    };
+    let mut out = Cow::Borrowed(st);
+    if let Equal = comparison {
+        let zero = |v: &Value| {
+            v.consts
+                .as_ref()
+                .is_some_and(|c| c.len() == 1 && c.contains(&0))
+        };
+        let holding: Vec<Reg> = [i.dst]
+            .into_iter()
+            .chain((i.opc & 0x08 != 0).then_some(i.src))
+            .filter_map(Reg::new)
+            .collect();
+        let mut equal = vec![(left.clone(), right.clone(), holding)];
+        for (v, other) in [(&left, &right), (&right, &left)] {
+            if zero(other) {
+                let pairs = v.equal_when_zero.iter();
+                equal.extend(pairs.map(|&(a, b)| (Value::of(a), Value::of(b), Vec::new())));
+            }
+        }
+        let known = out.to_mut();
+        for (a, b, holding) in equal {
+            known.equal(&a, &b, &holding)?;
+        }
+    }
+    let (Some(a), Some(b)) = (left.affine(), right.affine()) else {
+        return Some(out);
     };
     // As `x - y ≤ c` bounds on affine forms.
     let mut bounds: Vec<(Affine, Affine, i64)> = Vec::new();
@@ -1746,13 +2229,13 @@ fn refined<'a>(st: &'a State, i: &Instr, taken: bool) -> Cow<'a, State> {
                 AtMost if constant(b) => (a, b, false),
                 Above if constant(a) => (b, a, true),
                 AtLeast if constant(a) => (b, a, false),
-                _ => return Cow::Borrowed(st),
+                _ => return Some(out),
             };
             bounds.push((low, high, if below { -1 } else { 0 }));
             bounds.push((Affine::number(0), low, 0));
         }
     }
-    let mut zone = st.zone.clone();
+    let mut zone = out.zone.clone();
     for (x, y, c) in bounds {
         let Some((p, n, k)) = Affine::difference(x, y) else {
             continue;
@@ -1764,15 +2247,12 @@ fn refined<'a>(st: &'a State, i: &Instr, taken: bool) -> Cow<'a, State> {
             (Var::Zero, Var::Zero) => c >= 0,
             (p, n) => zone.add(p, n, c),
         };
-        if !holds {
-            zone = Zone::default();
-            break;
-        }
+        holds.then_some(())?;
     }
-    if zone.same(&st.zone) {
-        return Cow::Borrowed(st);
+    if !zone.same(&out.zone) {
+        out.to_mut().zone = zone;
     }
-    Cow::Owned(State { zone, ..st.clone() })
+    Some(out)
 }
 
 pub struct FnInfo {
@@ -1784,8 +2264,9 @@ pub struct FnInfo {
     /// Register values just before selected instructions, still in terms of this function's
     /// parameters (resolved across callers in `analyze_range`).
     pub raw: RawSnapshots,
-    /// What memory it is given holds at every exit (see `effects::PartialStore`).
-    pub store_on_return: PartialStore,
+    /// What memory it is given holds at its exits, by the result it returns where that tells them
+    /// apart (see `effects::Returns`); none where it has none.
+    pub returns: Option<Returns>,
     /// The memory it compares on some path to an exit, or to a call that does not return
     /// (`State::compared_memory`).
     pub compared: BTreeSet<ArgMemory>,
@@ -1925,6 +2406,9 @@ pub struct Store {
 const OP_XOR64_IMM: u8 = 0xa7;
 const OP_XOR64_REG: u8 = 0xaf;
 
+/// `or64` with a register.
+const OP_OR64_REG: u8 = 0x4f;
+
 /// Size in bytes of a plain load from memory (LDX, BPF_MEM mode), or None.  0x61 w, 0x69 h, 0x71 b,
 /// 0x79 dw.
 fn load_size(opc: u8) -> Option<u8> {
@@ -1976,7 +2460,8 @@ fn record(code: &Code, calls: &Calls, idx: usize, st: &State, raw: &mut RawSnaps
             slots: st
                 .frame
                 .iter()
-                .map(|(&k, v)| (k, closed(v.clone())))
+                .filter(|(k, _)| k.width == 8)
+                .map(|(k, v)| (k.offset, closed(v.clone())))
                 .collect(),
         };
         push_new(raw.calls.entry(idx).or_default(), call);
@@ -2026,18 +2511,20 @@ fn entry_state() -> State {
     }
 }
 
-/// The function entered at `entry`'s blocks, and the states on entry to each, to a fixpoint: each
-/// of a block's states on exit, after `step` through its instructions, added to its successors'
-/// (see `States::add`), on a conditional jump's two edges with what each means (`refined`); blocks
-/// taken in reverse postorder. Merged by widening where a backward edge enters, so that every
-/// cycle ends; joined elsewhere, whatever order the paths arrive in.
+/// The function entered at `entry`'s blocks, a call in `branching` ending one (see
+/// `blocks::blocks`), and the states on entry to each, to a fixpoint: each of a block's states on
+/// exit, after `step` through its instructions, added to its successors' (see `States::add`), on
+/// a conditional jump's two edges with what each means, none where nothing takes it (`refined`);
+/// blocks taken in reverse postorder. Merged by widening where a backward edge enters, so that
+/// every cycle ends; joined elsewhere, whatever order the paths arrive in.
 fn block_states(
     code: &Code,
     stops: &Stops,
+    branching: &dyn Fn(usize) -> bool,
     entry: usize,
-    step: &dyn Fn(usize, &State) -> State,
+    step: &dyn Fn(usize, &State) -> PerState<State>,
 ) -> (blocks::Blocks, Vec<States>) {
-    let cfg = blocks::blocks(code, stops, entry);
+    let cfg = blocks::blocks(code, stops, branching, entry);
     let mut state: Vec<States> = vec![States::default(); cfg.blocks.len()];
     state[0].add(&entry_state(), Merge::Join, 0);
     let mut work = BTreeSet::from([0]);
@@ -2047,7 +2534,12 @@ fn block_states(
         // A jump to the next instruction has one successor block, and means nothing on it.
         let branches = code.is_cond_jump(last.opc) && block.succs.len() == 2;
         for start in state[b].0.clone() {
-            let out = block.instrs.iter().fold(start, |st, &idx| step(idx, &st));
+            let outs = block
+                .instrs
+                .iter()
+                .fold(PerState::from_elem(start, 1), |sts, &idx| {
+                    sts.iter().flat_map(|st| step(idx, st)).collect()
+                });
             // A conditional jump's successors: the target first, then the next instruction.
             for (e, &n) in block.succs.iter().enumerate() {
                 let how = if cfg.blocks[n].entered_backward {
@@ -2055,13 +2547,16 @@ fn block_states(
                 } else {
                     Merge::Join
                 };
-                let on_edge = if branches {
-                    refined(&out, last, e == 0)
-                } else {
-                    Cow::Borrowed(&out)
-                };
-                if state[n].add(&on_edge, how, n as u32) {
-                    work.insert(n);
+                for out in &outs {
+                    let on_edge = match branches {
+                        true => refined(out, last, e == 0),
+                        false => Some(Cow::Borrowed(out)),
+                    };
+                    if let Some(on_edge) = on_edge
+                        && state[n].add(&on_edge, how, n as u32)
+                    {
+                        work.insert(n);
+                    }
                 }
             }
         }
@@ -2089,14 +2584,21 @@ pub fn analyze_function<'a>(
             effects_at(call, internal),
         )
     };
-    let (cfg, state) = block_states(code, stops, entry, &step);
+    // A call returning by cases ends a block, as its states are kept apart as a jump's edges are.
+    let branching = |idx: usize| {
+        let returns = calls
+            .get(&idx)
+            .map(|c| effects_at(Some(c), internal).must().returns());
+        matches!(returns, Some(Some(Returns::By { .. })))
+    };
+    let (cfg, state) = block_states(code, stops, &branching, entry, &step);
 
     let mut info = FnInfo {
         reached: BTreeSet::new(),
         loops: BTreeMap::new(),
         call_args: Vec::new(),
         raw: Default::default(),
-        store_on_return: PartialStore::new(),
+        returns: None,
         compared: BTreeSet::new(),
         body_effects: Effects::new(),
     };
@@ -2105,34 +2607,34 @@ pub fn analyze_function<'a>(
     let mut exits = Vec::new();
     for (b, block) in cfg.blocks.iter().enumerate() {
         let instrs = &block.instrs;
-        for mut st in state[b].0.iter().cloned() {
+        for start in state[b].0.iter() {
+            let mut sts = PerState::from_elem(start.clone(), 1);
             for (n, &idx) in instrs.iter().enumerate() {
-                record(code, calls, idx, &st, &mut info.raw);
-                if let Some(Call::Internal(t)) = calls.get(&idx) {
-                    let mut regs = Regs::default();
-                    for r in Reg::all() {
-                        regs[r] = st.regs[r].closed(&st.zone);
+                for st in &sts {
+                    record(code, calls, idx, st, &mut info.raw);
+                    if let Some(Call::Internal(t)) = calls.get(&idx) {
+                        let mut regs = Regs::default();
+                        for r in Reg::all() {
+                            regs[r] = st.regs[r].closed(&st.zone);
+                        }
+                        info.call_args.push((idx, *t, regs));
                     }
-                    info.call_args.push((idx, *t, regs));
-                }
-                let returns = matches!(code.instrs[idx].opc, sbpf::OP_EXIT | sbpf::OP_RETURN);
-                if returns {
-                    exits.push(st.store_on_return());
-                }
-                if returns || stops.contains(&idx) {
-                    info.compared.extend(st.compared_memory());
+                    let returns = matches!(code.instrs[idx].opc, sbpf::OP_EXIT | sbpf::OP_RETURN);
+                    if returns {
+                        exits.push(st.exit());
+                    }
+                    if returns || stops.contains(&idx) {
+                        info.compared.extend(st.compared_memory());
+                    }
                 }
                 if n + 1 < instrs.len() {
-                    st = step(idx, &st);
+                    sts = sts.iter().flat_map(|st| step(idx, st)).collect();
                 }
             }
         }
     }
-    // Kept only where every exit, on every set of paths, says the same (`effects::met`).
-    let mut exits = exits.into_iter();
-    if let Some(first) = exits.next() {
-        info.store_on_return = exits.fold(first, |kept, here| effects::met(&kept, &here));
-    }
+    // By the result that tells exits apart, if one does (`effects::Returns::of_exits`).
+    info.returns = Returns::of_exits(&exits);
     info.reached = cfg.reached;
     info.loops = loops::natural_loops(code, stops, entry, &info.reached);
     info.body_effects = effects::body_effects(&info.raw, &info.compared, code.model_alu);
@@ -2438,7 +2940,8 @@ fn analyze_component(
     let mut own: Summaries = members
         .iter()
         .map(|&m| {
-            let returned = returns(m).then(|| MustEffect::Returns(PartialStore::new()));
+            let returned =
+                returns(m).then(|| MustEffect::Returns(Returns::Always(PartialStore::new())));
             (m, returned.into_iter().collect())
         })
         .collect();
@@ -2472,7 +2975,7 @@ fn analyze_component(
 /// The summaries of the functions `members` of one component of the call graph, from what was
 /// recorded in them (`infos`), given those of the functions it calls (`done`): their effects
 /// (`effects::of_component`), and whether each returns (`returns`, settled by the call graph), with
-/// what memory it is given holds then (`FnInfo::store_on_return`).
+/// what memory it is given holds then (`FnInfo::returns`).
 fn summarize(
     members: &[usize],
     infos: &[FnInfo],
@@ -2502,7 +3005,9 @@ fn summarize(
         .map(|(m, info)| {
             let mut effects = found.remove(m).unwrap_or_default();
             if returns(*m) {
-                effects.insert(MustEffect::Returns(info.store_on_return.clone()));
+                let returned = info.returns.clone();
+                let returned = returned.unwrap_or_else(|| Returns::Always(PartialStore::new()));
+                effects.insert(MustEffect::Returns(returned));
             }
             effects::settle(&mut effects);
             (*m, effects)
@@ -3395,7 +3900,9 @@ mod tests {
         };
         [
             Effect::from(MayEffect::Writes(Memory::Arg(m))),
-            Effect::from(MustEffect::Returns(runs.into_iter().collect())),
+            Effect::from(MustEffect::Returns(Returns::Always(
+                runs.into_iter().collect(),
+            ))),
         ]
         .into()
     }
@@ -3404,13 +3911,19 @@ mod tests {
     fn constant(reg: Reg, offset: i64, v: i64) -> (ArgMemory, Contents) {
         (
             ArgMemory::word(reg, Pointers::NONE, offset),
-            Contents::Constant([v].into()),
+            Contents::Constant {
+                width: 8,
+                values: [v].into(),
+            },
         )
     }
 
     /// The partial store a function with `effects` returns with.
     fn returned_store(effects: &Effects) -> &PartialStore {
-        effects.must().returns().expect("returns")
+        match effects.must().returns() {
+            Some(Returns::Always(store)) => store,
+            returns => panic!("returning alike at every exit expected: {returns:?}"),
+        }
     }
 
     #[test]
@@ -3563,10 +4076,16 @@ mod tests {
         );
         assert_eq!(r2, Val::Loaded(Place::Frame(Offset::at(-16)), 8));
         let behind = ArgMemory::word(R1, Pointers::at(0), 0);
-        let returned = PartialStore::unit(behind, Contents::Constant([1].into()));
+        let returned = PartialStore::unit(
+            behind,
+            Contents::Constant {
+                width: 8,
+                values: [1].into(),
+            },
+        );
         let expected = [
             Effect::from(MayEffect::Writes(Memory::Arg(behind))),
-            Effect::from(MustEffect::Returns(returned)),
+            Effect::from(MustEffect::Returns(Returns::Always(returned))),
         ];
         assert_eq!(r.summaries[&12], expected.into());
     }
@@ -3696,8 +4215,9 @@ mod tests {
     }
 
     #[test]
-    fn constants_held_on_different_paths_are_one_of_either() {
-        // if r3 == 0 { *r1 = 5 } else { *r1 = 6 }: two IDs, say, by a flag.
+    fn constants_held_on_different_paths_are_a_case_each() {
+        // if r3 == 0 { *r1 = 5 } else { *r1 = 6 }: two IDs, say, by a flag. The word written tells
+        // the exits apart, and the caller reads back each in a state of its own.
         let getter = [
             instr(0x15, 3, 0, 2, 0),
             instr(0x7a, 1, 0, 0, 6),
@@ -3706,11 +4226,28 @@ mod tests {
             exit(),
         ];
         let (code, r) = returned_through_r1(&getter);
-        let either = Contents::Constant([5, 6].into());
-        let store = PartialStore::unit(ArgMemory::word(R1, Pointers::NONE, 0), either);
-        assert_eq!(returned_store(&r.summaries[&at_slot(&code, 7)]), &store);
-        let held = one(&r.snapshots[&0].calls[&5]).raw[R2].clone();
-        assert_eq!(held, Val::Consts([5, 6].into()));
+        let word = ArgMemory::word(R1, Pointers::NONE, 0);
+        let holding = |v: i64| {
+            PartialStore::unit(
+                word,
+                Contents::Constant {
+                    width: 8,
+                    values: [v].into(),
+                },
+            )
+        };
+        let returns = Returns::By {
+            result: ResultAt::Memory(word),
+            cases: [(5, holding(5)), (6, holding(6))].into(),
+            otherwise: None,
+        };
+        let getter = &r.summaries[&at_slot(&code, 7)];
+        assert_eq!(getter.must().returns(), Some(&returns));
+        let held: Vec<Val> = r.snapshots[&0].calls[&5]
+            .iter()
+            .map(|c| c.raw[R2].clone())
+            .collect();
+        assert_eq!(held, [Val::Consts([5].into()), Val::Consts([6].into())]);
     }
 
     #[test]
@@ -3939,7 +4476,10 @@ mod tests {
     fn state(regs: &[(Reg, Val)], slots: &[(i64, Val)]) -> State {
         let mut st = State {
             regs: Regs::default(),
-            frame: slots.iter().map(|(k, v)| (*k, value(v))).collect(),
+            frame: slots
+                .iter()
+                .map(|&(offset, ref v)| (Slot { offset, width: 8 }, value(v)))
+                .collect(),
             store: Runs::default(),
             compared: Runs::default(),
             zone: Zone::default(),
@@ -3959,7 +4499,7 @@ mod tests {
     fn closed_slots(st: &State) -> Slots {
         st.frame
             .iter()
-            .map(|(&k, v)| (k, v.closed(&st.zone)))
+            .map(|(k, v)| (k.offset, v.closed(&st.zone)))
             .collect()
     }
 
@@ -3979,15 +4519,17 @@ mod tests {
             let call = calls.get(&i);
             transfer(i, &code.instrs[i], st, &code, call, effects_at(call, &none))
         };
-        let (cfg, state) = block_states(&code, &Stops::default(), 0, &step);
+        let (cfg, state) = block_states(&code, &Stops::default(), &|_| false, 0, &step);
         let mut out = Vec::new();
         for (b, block) in cfg.blocks.iter().enumerate() {
             if let Some(n) = block.instrs.iter().position(|&i| i == idx) {
                 for st in &state[b].0 {
                     let before = block.instrs[..n]
                         .iter()
-                        .fold(st.clone(), |st, &i| step(i, &st));
-                    out.push(before);
+                        .fold(PerState::from_elem(st.clone(), 1), |sts, &i| {
+                            sts.iter().flat_map(|st| step(i, st)).collect()
+                        });
+                    out.extend(before);
                 }
             }
         }
@@ -4197,17 +4739,17 @@ mod tests {
         let st = entry_state();
         let decoded = |encoded: [u8; 8]| Code::decode(&encoded, 0, 0).instrs[0];
         let jslt = decoded(instr(0xcd, 1, 3, 4, 0));
-        let taken = refined(&st, &jslt, true);
+        let taken = refined(&st, &jslt, true).expect("taken");
         assert!(taken.zone.proves(Var::Entry(R1), Var::Entry(R3), -1));
-        let fallen = refined(&st, &jslt, false);
+        let fallen = refined(&st, &jslt, false).expect("fallen through");
         assert!(fallen.zone.proves(Var::Entry(R3), Var::Entry(R1), 0));
         // Unsigned, below a constant: from 0 up to under it.
         let jlt = decoded(instr(0xa5, 1, 0, 4, 16));
-        let below = refined(&st, &jlt, true);
+        let below = refined(&st, &jlt, true).expect("taken");
         assert!(below.zone.proves(Var::Entry(R1), Var::Zero, 15));
         assert!(below.zone.proves(Var::Zero, Var::Entry(R1), 0));
         // Unsigned, above a constant: nothing, as it may be negative signed.
-        assert!(refined(&st, &jlt, false).zone == st.zone);
+        assert!(refined(&st, &jlt, false).expect("fallen through").zone == st.zone);
     }
 
     #[test]
@@ -4362,7 +4904,10 @@ mod tests {
 
     #[test]
     fn a_write_trims_constants_by_whole_words_and_copies_by_bytes() {
-        let five = || Held::Constant([5].into());
+        let five = || Held::Constant {
+            width: 8,
+            values: [5].into(),
+        };
         let r2 = |k| Held::Copy(Affine::of(Base::entry(R2)).plus(k).unwrap());
         // 4 bytes at 12 into 32 bytes of constants: the words before and after stay.
         assert_eq!(
@@ -4383,7 +4928,14 @@ mod tests {
 
     #[test]
     fn a_write_through_another_base_forgets_every_run() {
-        let mut runs = Arc::new(vec![run_at(0, 8, Held::Constant([5].into()))]);
+        let mut runs = Arc::new(vec![run_at(
+            0,
+            8,
+            Held::Constant {
+                width: 8,
+                values: [5].into(),
+            },
+        )]);
         let through_r2 = Affine::of(Base::entry(R2));
         forget_write(&mut runs, &Zone::default(), through_r2, Some(8));
         assert!(runs.is_empty());
@@ -4497,9 +5049,9 @@ mod tests {
 
     #[test]
     fn a_comparison_in_a_loop_is_bounded_by_the_length() {
-        // Through equal bytes, r3 bytes of each; where the first words differ, those 8.
-        let mut expected = compared([R1, R2], Len::Reg(R3));
-        expected.add(compared([R1, R2], Len::Fixed(8)));
+        // Through equal bytes, r3 bytes of each. Where the first words differ, the bytes are
+        // compared from there: no path returns having compared those 8 only, as at least 8 remain.
+        let expected = compared([R1, R2], Len::Reg(R3));
         assert_eq!(compares(&memcmp_in_a_loop()), expected);
     }
 
@@ -4530,10 +5082,9 @@ mod tests {
         code.model_alu = true;
         let calls = classify_calls(&code, &RelocCalls::default(), &hash_table());
         let r = analyze_range(&code, &calls, &[0].into());
-        // memcmp's comparisons in the caller's terms: r2 bytes, or 8 where the first words differ.
+        // memcmp's comparisons in the caller's terms: r2 bytes.
         let mut returning = compared([R1, R3], Len::Reg(R2));
-        returning.add(compared([R1, R3], Len::Fixed(8)));
-        returning.insert(MustEffect::Returns(PartialStore::new()));
+        returning.insert(MustEffect::Returns(Returns::Always(PartialStore::new())));
         assert_eq!(r.effects[&0], returning);
     }
 
@@ -4892,5 +5443,240 @@ mod tests {
         let steps = [Affine::number(0), Affine::number(8)];
         let rounds = [Affine::number(0), Affine::number(1)];
         assert_eq!(derived(steps, rounds), Some((8, 0)));
+    }
+
+    /// The address `offset` bytes into memory register `r` points to on entry.
+    fn entry_at(r: Reg, offset: i64) -> Affine {
+        Affine::of(Base::entry(r)).plus(offset).unwrap()
+    }
+
+    #[test]
+    fn a_word_found_equal_to_a_constant_holds_it() {
+        // if *r1 != KEY_FIRST goto 6; r4 = *r1: KEY_FIRST, and r2 with it.
+        let [a, b] = lddw(3, KEY_FIRST);
+        let prog = [
+            instr(LDXDW, 2, 1, 0, 0),
+            a,
+            b,
+            instr(0x5d, 2, 3, 2, 0),
+            instr(LDXDW, 4, 1, 0, 0),
+            exit(),
+            exit(),
+        ];
+        let st = one_state(&prog, 4);
+        assert_eq!(closed(&st, R4), consts(KEY_FIRST));
+        assert_eq!(closed(&st, R2), consts(KEY_FIRST));
+    }
+
+    #[test]
+    fn an_unrolled_comparison_with_a_constant_proves_each_word() {
+        // r2 = (*r1 ^ KEY_FIRST) | (*(r1 + 8) ^ KEY_LAST); if r2 != 0 goto 13; then the words.
+        let [a, b] = lddw(3, KEY_FIRST);
+        let [c, d] = lddw(5, KEY_LAST);
+        let prog = [
+            instr(LDXDW, 2, 1, 0, 0),
+            a,
+            b,
+            instr(OP_XOR64_REG, 2, 3, 0, 0),
+            instr(LDXDW, 4, 1, 8, 0),
+            c,
+            d,
+            instr(OP_XOR64_REG, 4, 5, 0, 0),
+            instr(OP_OR64_REG, 2, 4, 0, 0),
+            instr(0x55, 2, 0, 3, 0),
+            instr(LDXDW, 6, 1, 0, 0),
+            instr(LDXDW, 7, 1, 8, 0),
+            exit(),
+            exit(),
+        ];
+        let st = one_state(&prog, 10);
+        assert_eq!(closed(&st, R6), consts(KEY_FIRST));
+        assert_eq!(closed(&st, R7), consts(KEY_LAST));
+    }
+
+    #[test]
+    fn memory_found_equal_to_other_memory_is_a_copy_of_it() {
+        // if *r1 != *r2 goto 4: r1's 8 bytes hold what r2's did, and a load reads that.
+        let prog = [
+            instr(LDXDW, 3, 1, 0, 0),
+            instr(LDXDW, 4, 2, 0, 0),
+            instr(0x5d, 3, 4, 1, 0),
+            exit(),
+            exit(),
+        ];
+        let st = one_state(&prog, 3);
+        let loaded = st.load(entry_at(R1, 0), 8);
+        assert_eq!(loaded.ident, Some(Ident::Loaded(entry_at(R2, 0), 8)));
+    }
+
+    #[test]
+    fn an_edge_no_execution_takes_is_pruned() {
+        // r1 = 5; if r1 != 6 goto 4: nothing falls through.
+        let prog = [
+            mov(1, 5),
+            instr(0x55, 1, 0, 2, 6),
+            mov(2, 1),
+            exit(),
+            exit(),
+        ];
+        assert!(states_before(&prog, 2).is_empty());
+        assert_eq!(states_before(&prog, 4).len(), 1);
+    }
+
+    /// A caller giving the callee at slot 9 r1 = r10 - 32 and r3 = its own r3, then, where the
+    /// callee's result (`r0`, or else the byte at r10 - 32) is 0, reading the 8 bytes from
+    /// `read_at` into r2 for a curve call at slot 6.
+    fn branching_on_the_result(
+        in_r0: bool,
+        read_at: i16,
+        callee: &[[u8; 8]],
+    ) -> (Code, RangeResult) {
+        let result = match in_r0 {
+            true => instr(sbpf::OP_MOV64_REG, 3, 0, 0, 0),
+            false => instr(0x71, 3, 10, -32, 0),
+        };
+        let mut prog = vec![
+            instr(sbpf::OP_MOV64_REG, 1, 10, 0, 0),
+            instr(sbpf::OP_ADD64_IMM, 1, 0, 0, -32),
+            call_to(2, 9),
+            result,
+            instr(0x55, 3, 0, 3, 0),
+            instr(LDXDW, 2, 10, read_at, 0),
+            syscall(CURVE),
+            exit(),
+            exit(),
+        ];
+        prog.extend_from_slice(callee);
+        snaps(&prog, &[0], true)
+    }
+
+    #[test]
+    fn a_callee_returning_0_where_it_writes_a_key_has_a_case_for_it() {
+        // if r3 != 0 { r0 = 1 } else { *r1 = KEY_FIRST; r0 = 0 }: the caller, going on where r0
+        // is 0, reads the key back.
+        let [a, b] = lddw(2, KEY_FIRST);
+        let callee = [
+            instr(0x55, 3, 0, 5, 0),
+            a,
+            b,
+            instr(STXDW, 1, 2, 0, 0),
+            mov(0, 0),
+            exit(),
+            mov(0, 1),
+            exit(),
+        ];
+        let (code, r) = branching_on_the_result(true, -32, &callee);
+        let word = ArgMemory::word(R1, Pointers::NONE, 0);
+        let key = PartialStore::unit(
+            word,
+            Contents::Constant {
+                width: 8,
+                values: [KEY_FIRST].into(),
+            },
+        );
+        let returns = Returns::By {
+            result: ResultAt::R0,
+            cases: [(0, key), (1, PartialStore::new())].into(),
+            otherwise: None,
+        };
+        assert_eq!(
+            r.summaries[&at_slot(&code, 9)].must().returns(),
+            Some(&returns)
+        );
+        assert_eq!(one(&r.snapshots[&0].calls[&6]).raw[R2], consts(KEY_FIRST));
+    }
+
+    #[test]
+    fn a_byte_written_where_the_result_is_returned_tells_the_cases_apart() {
+        // As `Result<Pubkey, E>` through r1: a byte 0 and the key 8 bytes on, or a byte 1.
+        let [a, b] = lddw(2, KEY_FIRST);
+        let callee = [
+            instr(0x55, 3, 0, 6, 0),
+            mov(4, 0),
+            instr(0x73, 1, 4, 0, 0),
+            a,
+            b,
+            instr(STXDW, 1, 2, 8, 0),
+            exit(),
+            mov(4, 1),
+            instr(0x73, 1, 4, 0, 0),
+            exit(),
+        ];
+        let (code, r) = branching_on_the_result(false, -24, &callee);
+        let byte = ArgMemory {
+            len: Len::Fixed(1),
+            ..ArgMemory::word(R1, Pointers::NONE, 0)
+        };
+        let returns = r.summaries[&at_slot(&code, 9)].must().returns();
+        let Some(Returns::By {
+            result,
+            cases,
+            otherwise: None,
+        }) = returns
+        else {
+            panic!("cases expected: {returns:?}");
+        };
+        assert_eq!(*result, ResultAt::Memory(byte));
+        assert_eq!(cases.keys().copied().collect::<Vec<_>>(), [0, 1]);
+        assert_eq!(one(&r.snapshots[&0].calls[&6]).raw[R2], consts(KEY_FIRST));
+    }
+
+    #[test]
+    fn a_wrapper_returns_by_the_cases_of_its_callee() {
+        // A wrapper calling the callee returning 0 with the key, and returning what it returns.
+        let [a, b] = lddw(2, KEY_FIRST);
+        let callee = [
+            call_to(9, 11),
+            exit(),
+            instr(0x55, 3, 0, 5, 0),
+            a,
+            b,
+            instr(STXDW, 1, 2, 0, 0),
+            mov(0, 0),
+            exit(),
+            mov(0, 1),
+            exit(),
+        ];
+        let (code, r) = branching_on_the_result(true, -32, &callee);
+        let wrapper = r.summaries[&at_slot(&code, 9)].must().returns();
+        assert!(
+            matches!(
+                wrapper,
+                Some(Returns::By {
+                    result: ResultAt::R0,
+                    ..
+                })
+            ),
+            "{wrapper:?}"
+        );
+        assert_eq!(one(&r.snapshots[&0].calls[&6]).raw[R2], consts(KEY_FIRST));
+    }
+
+    #[test]
+    fn memory_found_equal_by_sol_memcmp_holds_what_it_was_compared_with() {
+        // *(r10 - 64) = KEY_FIRST; sol_memcmp_(r1, r10 - 64, 8, r10 - 8); where the 4 bytes at
+        // r10 - 8 are 0, r1's first 8 bytes are the key; where they are not, nothing is read.
+        let [a, b] = lddw(2, KEY_FIRST);
+        let prog = [
+            a,
+            b,
+            instr(STXDW, 10, 2, -64, 0),
+            instr(sbpf::OP_MOV64_REG, 6, 1, 0, 0),
+            instr(sbpf::OP_MOV64_REG, 2, 10, 0, 0),
+            instr(sbpf::OP_ADD64_IMM, 2, 0, 0, -64),
+            mov(3, 8),
+            instr(sbpf::OP_MOV64_REG, 4, 10, 0, 0),
+            instr(sbpf::OP_ADD64_IMM, 4, 0, 0, -8),
+            syscall(MEMCMP),
+            instr(0x61, 5, 10, -8, 0),
+            instr(0x55, 5, 0, 3, 0),
+            instr(LDXDW, 2, 6, 0, 0),
+            syscall(CURVE),
+            exit(),
+            exit(),
+        ];
+        let (code, r) = snaps(&prog, &[0], true);
+        let read = &r.snapshots[&0].calls[&at_slot(&code, 13)];
+        assert_eq!(one(read).raw[R2], consts(KEY_FIRST));
     }
 }

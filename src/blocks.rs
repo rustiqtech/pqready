@@ -29,8 +29,14 @@ pub struct Blocks {
 
 /// The basic blocks of the function entered at `entry`, execution not going on after the calls in
 /// `stops`. An instruction starts a block if it is the entry, if it has more or fewer than one
-/// predecessor, or if its one predecessor has more than one successor.
-pub fn blocks(code: &Code, stops: &Stops, entry: usize) -> Blocks {
+/// predecessor, or if its one predecessor has more than one successor or is `branching`: a call
+/// after which execution goes on in more than one state, as after a jump.
+pub fn blocks(
+    code: &Code,
+    stops: &Stops,
+    branching: &dyn Fn(usize) -> bool,
+    entry: usize,
+) -> Blocks {
     let mut succs: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
     let mut preds: FxHashMap<usize, u32> = FxHashMap::default();
     let mut work = vec![entry];
@@ -48,7 +54,7 @@ pub fn blocks(code: &Code, stops: &Stops, entry: usize) -> Blocks {
     }
     let starts = |n: usize| n == entry || preds.get(&n) != Some(&1);
     let mut leaders: BTreeSet<usize> = succs.keys().copied().filter(|&n| starts(n)).collect();
-    for s in succs.values().filter(|s| s.len() > 1) {
+    for (_, s) in succs.iter().filter(|&(&i, s)| s.len() > 1 || branching(i)) {
         leaders.extend(s);
     }
 
@@ -113,7 +119,7 @@ mod tests {
 
     /// The blocks of `code`'s function at `entry`, every call returning.
     fn blocks_of(code: &Code, entry: usize) -> Blocks {
-        blocks(code, &Stops::default(), entry)
+        blocks(code, &Stops::default(), &|_| false, entry)
     }
 
     /// Each block's instructions, by position.
