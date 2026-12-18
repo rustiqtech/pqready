@@ -2,14 +2,11 @@
 //! (`entry_values`); and a value a function shows, resolved through them (`resolve`).
 
 use crate::{
-    domain::{
-        closed::Val, const_set::ConstSet, offset::Offset, pointers::Pointers, value::MAX_SET,
-    },
+    domain::{closed::Val, pointers::Pointers, value::MAX_SET},
     interpret::function::FnInfo,
-    sbpf::{
-        Call, Calls,
-        registers::{Reg, Regs},
-    },
+    lattice::{const_set::ConstSet, offset::Offset},
+    program::code::{Call, Calls},
+    sbpf::registers::{Reg, Regs},
 };
 use std::collections::{BTreeMap, BTreeSet};
 

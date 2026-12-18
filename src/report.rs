@@ -1,7 +1,6 @@
-//! What pqready reports of one ELF (`ElfReport`): the program loaded (`program::elf`), each
-//! executable range analysed (`interpret`) with the ready-made observer (`observe::snapshots`)
-//! and the program's allocator where it is proved (`heap`), and the rules run over what it records
-//! (`rules`).
+//! What pqready reports of one ELF (`ElfReport`): the program analysed (`analyse`), each
+//! executable range with the program's allocator where it is proved, and the rules run over what
+//! the analysis observed (`rules`).
 //!
 //! A syscall site not reachable from any root through direct calls is counted separately as
 //! possible dead code.
@@ -13,14 +12,10 @@ use crate::rules::{
 };
 use anyhow::Result;
 #[cfg(test)]
-use sbpf_analysis::observe::snapshots::FnSnapshots;
-use sbpf_analysis::{
-    heap::analyse::analyze_range,
-    observe::snapshots::{RangeSnapshots, Snapshots},
-    program::elf::{Evidence, Program},
-    sbpf::{Call, classify_calls},
-    semantics::Semantics,
-    solana::cpi,
+use solana_sbpf_analysis::observed::FnSnapshots;
+use solana_sbpf_analysis::{
+    Semantics, analyse, cpi,
+    program::{Call, Evidence},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -76,15 +71,16 @@ pub struct ElfReport {
     pub chain_steps: Vec<hashchain::ChainStep>,
     /// Where invoked programs' IDs are read (see `cpi`).
     pub invokes: Vec<cpi::Invoke>,
-    /// The allocator each executable range was analysed with, or why none (sbpf-analysis
-    /// `heap::analyse::Heap`).
+    /// The allocator each executable range was analysed with, or why none
+    /// (`solana_sbpf_analysis::Heap`).
     pub allocators: Vec<String>,
 }
 
 /// What pqready reports of the ELF `bytes`, the runtime's syscalls being `semantics`, with the
 /// precompile IDs `rbs` located in it.
 pub fn scan_elf(bytes: &[u8], semantics: &Semantics, rbs: &[RefBytes]) -> Result<ElfReport> {
-    let program = Program::load(bytes)?;
+    let analysed = analyse(bytes, semantics)?;
+    let program = &analysed.program;
     let mut report = ElfReport {
         e_machine: program.e_machine,
         e_flags: program.e_flags,
@@ -100,31 +96,17 @@ pub fn scan_elf(bytes: &[u8], semantics: &Semantics, rbs: &[RefBytes]) -> Result
     let mut facts = vec![IdFacts::default(); report.located_ids.len()];
     let mut reachable_lddws: Vec<i64> = Vec::new();
 
-    // Analyse each range.
-    for code in &program.codes {
-        let calls = classify_calls(code, &program.reloc_calls, semantics);
-
-        let mut roots = program.roots(code);
-        let roots_found = !roots.is_empty();
-        if !roots_found && !code.instrs.is_empty() {
-            roots.insert(0); // analyse from the start; reachability not reported
-        }
+    // Each range, as analysed.
+    for analysed_range in analysed.ranges() {
+        let roots_found = analysed_range.roots_found;
         report.roots_found |= roots_found;
-
-        let snapshots = || Snapshots::new(code, &calls);
-        let (analysis, heap) = analyze_range(code, &calls, &roots, semantics, &snapshots);
-        report.allocators.push(heap.to_string());
-        let range = RangeSnapshots::of(code, &calls, semantics, &analysis);
+        report.allocators.push(analysed_range.allocator.to_string());
+        let range = &analysed_range.observed;
         for (id, f) in report.located_ids.iter().zip(facts.iter_mut()) {
-            f.merge(&precompile::region_facts(id, &range, regions));
+            f.merge(&precompile::region_facts(id, range, regions));
         }
-        report.invokes.extend(cpi::invokes(
-            &range,
-            &roots,
-            program.entry_vaddr.and_then(|v| code.idx_at_vaddr(v)),
-            regions,
-        ));
-        report.chain_steps.extend(hashchain::chain_steps(&range));
+        report.invokes.extend(analysed_range.invokes());
+        report.chain_steps.extend(hashchain::chain_steps(range));
 
         #[cfg(test)]
         report.snapshots.push(range.snapshots.clone());
@@ -135,10 +117,10 @@ pub fn scan_elf(bytes: &[u8], semantics: &Semantics, rbs: &[RefBytes]) -> Result
                 .values()
                 .flat_map(|f| f.lddws.values().copied()),
         );
-        report.functions += analysis.functions.len();
-        let pda_checks = pda::off_curve_checks(&range, regions);
+        report.functions += analysed_range.functions();
+        let pda_checks = pda::off_curve_checks(range, regions);
 
-        for (&idx, call) in &calls {
+        for (&idx, call) in analysed_range.calls {
             let (name, via_reloc) = match call {
                 Call::Syscall { name, via_reloc } => (name, *via_reloc),
                 Call::Unresolved(h) => {
@@ -162,11 +144,11 @@ pub fn scan_elf(bytes: &[u8], semantics: &Semantics, rbs: &[RefBytes]) -> Result
                 continue;
             }
             hit.count += 1;
-            if roots_found && !analysis.reaches_call(idx) {
+            if roots_found && !analysed_range.reaches_call(idx) {
                 hit.unreachable_sites += 1;
             }
             if selectors::takes_selector(name) {
-                match selectors::selectors_at(&analysis, idx) {
+                match selectors::selectors_at(&analysed_range, idx) {
                     Some(s) => hit.selectors.extend(s),
                     None => hit.unknown_selector_sites += 1,
                 }
@@ -213,9 +195,10 @@ mod tests {
     use super::*;
     use crate::rules::hashchain;
     use goblin::elf::Elf;
-    use sbpf_analysis::sbpf::registers::*;
-    use sbpf_analysis::{
-        domain::const_set::ConstSet, effects::HashFunction, program::elf::Evidence,
+    use solana_sbpf_analysis::observed::registers::*;
+    use solana_sbpf_analysis::{
+        observed::{ConstSet, HashFunction},
+        program::Evidence,
     };
 
     // Generated by tests/gen_dyn_elf.py: `r1 = 1; call sol_curve_group_op; exit`
@@ -482,11 +465,8 @@ mod rule_fixture_tests {
     //! listed there). These programs map file offsets to identical addresses.
     use super::*;
     use memchr::memmem;
-    use sbpf_analysis::sbpf::registers::*;
-    use sbpf_analysis::{
-        domain::{closed::Val, const_set::ConstSet, offset::Offset, pointers::Pointers},
-        observe::snapshots::FnSnapshots,
-    };
+    use solana_sbpf_analysis::observed::registers::*;
+    use solana_sbpf_analysis::observed::{ConstSet, FnSnapshots, Offset, Pointers, Val};
 
     const ED25519: &str = "Ed25519SigVerify111111111111111111111111111";
     const SYSVAR: &str = "Sysvar1nstructions1111111111111111111111111";

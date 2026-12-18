@@ -2,7 +2,8 @@
 //! function's own state resolved away.
 
 use crate::{
-    domain::{const_set::ConstSet, offset::Offset, pointers::Pointers, wrapped::Wrapped},
+    domain::pointers::Pointers,
+    lattice::{const_set::ConstSet, offset::Offset, wrapped::Wrapped},
     sbpf::registers::Reg,
 };
 use imbl::OrdMap;

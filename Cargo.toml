@@ -12,7 +12,7 @@ codegen-units = 1
 panic = "abort"
 
 [workspace]
-members = ["schema", "sbpf-analysis"]
+members = ["schema", "sbpf-analysis", "solana-sbpf-analysis"]
 
 [workspace.package]
 repository = "https://github.com/rustiqtech/pqready"
@@ -26,8 +26,6 @@ base64 = "0.22"
 bs58 = "0.5"
 clap = { version = "4", features = ["derive"] }
 csv = "1"
-curve25519-dalek = "4"
-flate2 = "1"
 goblin = { version = "0.9", default-features = false, features = ["elf32", "elf64", "endian_fd", "std"] }
 hex = "0.4"
 imbl = "7.0"
@@ -35,7 +33,7 @@ indicatif = "0.17"
 mimalloc = { version = "0.1", default-features = false }
 memchr = "2"
 pqready-schema = { path = "schema" }
-sbpf-analysis = { path = "sbpf-analysis" }
+solana-sbpf-analysis = { path = "solana-sbpf-analysis" }
 rayon = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 smallvec = "1"
@@ -45,4 +43,4 @@ sha2 = "0.10"
 zstd = "0.13"
 
 [dev-dependencies]
-sbpf-analysis = { path = "sbpf-analysis", features = ["testing"] }
+solana-sbpf-analysis = { path = "solana-sbpf-analysis", features = ["testing"] }

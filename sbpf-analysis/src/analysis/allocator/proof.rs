@@ -7,20 +7,24 @@
 //! given such an address what its callee writes. Where every obligation holds, the invariant holds
 //! in every execution, and the analysis made under it stands.
 //!
-//! Under the block model (`semantics::addressing`) and the provenance rule `heap` states, only an
-//! address counted from a constant in the heap's region reaches the cursor: one counted from what
-//! a register held on entry, from the frame, from a block handed out, or from a pointer read from
-//! memory points into memory the program was given or handed, which the cursor's word is not part
-//! of, as no block handed out starts below the word after it.
+//! Under the block model (`model::addressing`) and the provenance rule `model::allocator` states,
+//! only an address counted from a constant in the heap's region reaches the cursor: one counted
+//! from what a register held on entry, from the frame, from a block handed out, or from a pointer
+//! read from memory points into memory the program was given or handed, which the cursor's word is
+//! not part of, as no block handed out starts below the word after it.
 
 use crate::{
-    domain::{facts::Fact, symbolic::Base, value::Value},
-    effects::{Effects, MayEffect, memory::Memory, unknown},
+    domain::{facts::Fact, memory::Memory, symbolic::Base, value::Value},
+    effects::{Effects, MayEffect, unknown},
     flow::liveness::{self, RegSet},
-    heap::{Allocator, CursorAccess},
-    interpret::{range::Analysis, state::State},
-    observe::{Observer, StateView},
-    sbpf::{Call, Calls, Code, memory_map::in_heap, registers::Reg, store_size},
+    interpret::{
+        observer::{Observer, StateView},
+        range::Analysis,
+        state::State,
+    },
+    model::allocator::{Allocator, CursorAccess},
+    program::code::{Call, Calls, Code},
+    sbpf::{memory_map::in_heap, registers::Reg, store_size},
     semantics::Semantics,
 };
 use std::collections::BTreeMap;
@@ -116,7 +120,7 @@ impl Observer for Obligations<'_> {
             return;
         }
         let to = st.operand(i.dst).plus(i64::from(i.off));
-        if self.allocator.access(i, |n| st.operand(n)) == Some(CursorAccess::Store) {
+        if self.allocator.access(i, |n| st.constant_address(n)) == Some(CursorAccess::Store) {
             let stored = st.stored(i);
             let (lo, _) = self.allocator.stored();
             let within = Fact::Within {

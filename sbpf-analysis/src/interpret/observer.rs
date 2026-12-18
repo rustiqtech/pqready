@@ -1,7 +1,6 @@
 //! What rules see of the analysis as it goes: a hook (`Observer`), called before each instruction
 //! of a function once for each state reaching it, with a read-only view of that state in closed
-//! terms (`StateView`); and one ready-made observer, recording what this crate's rules read
-//! (`snapshots`).
+//! terms (`StateView`). Ready-made observers are `observe`'s.
 //!
 //! A view shows only closed forms (`domain::closed`), so an observer depends on none of the
 //! interpreter's internals. What it records is in terms of the function's own parameters, which
@@ -9,11 +8,12 @@
 //! function once for each time it is analysed: once, or once a round for the functions of a cycle
 //! of the call graph; what it records the last time is kept (`interpret::range::Analysis`).
 
-pub mod snapshots;
-
 use crate::{
-    domain::closed::{Slots, Val},
-    interpret::{call::RawCall, state::State},
+    domain::{
+        call::RawCall,
+        closed::{Slots, Val},
+    },
+    interpret::state::State,
     sbpf::registers::{R10, Reg, Regs},
 };
 
@@ -53,7 +53,7 @@ impl<'a> StateView<'a> {
         StateView { state }
     }
 
-    /// The state itself, for observers within the crate that ask it for facts (`heap::proof`).
+    /// The state itself, for observers within the crate that ask it for facts (`analysis::allocator::proof`).
     pub(crate) fn state(&self) -> &'a State {
         self.state
     }

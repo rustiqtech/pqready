@@ -417,7 +417,7 @@ mod tests {
     #[test]
     fn of_two_values_one_below_the_other_unsigned_each_narrows_by_the_other() {
         let within = |lo: u64, hi: u64| Value {
-            within: crate::domain::wrapped::Wrapped::from_to(lo, hi),
+            within: crate::lattice::wrapped::Wrapped::from_to(lo, hi),
             ..Value::default()
         };
         // low < high, high at most 100: low at most 99; low at least 10: high at least 11.
@@ -432,7 +432,7 @@ mod tests {
         );
         // An arc past the largest number to zero bounds nothing either way.
         let heap_or_null = Value {
-            within: crate::domain::wrapped::Wrapped::from_to(0x3_0000_0008, 0),
+            within: crate::lattice::wrapped::Wrapped::from_to(0x3_0000_0008, 0),
             ..Value::default()
         };
         assert_eq!(
@@ -509,7 +509,7 @@ mod tests {
         use crate::domain::symbolic::Ident;
         let result = Value::of(Ident::Affine(r));
         let bounded = Value {
-            within: crate::domain::wrapped::Wrapped::from_to(0, 100),
+            within: crate::lattice::wrapped::Wrapped::from_to(0, 100),
             ..Value::of(Ident::Affine(x))
         };
         // A mask of the high bits is past i64::MAX; a value not bounded may be.

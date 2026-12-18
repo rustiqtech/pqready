@@ -1,22 +1,21 @@
 //! Memory an effect acts on, named in a function's own terms (`ArgMemory`): from where a register
 //! points on entry, through pointers read on the way, at an offset, of a length. Translated through
-//! a call into the caller's terms (`ArgMemory::through_call`), and read at a call (`keys_at`).
+//! a call into the caller's terms (`ArgMemory::through_call`), and at a call as a place the caller
+//! names (`place_at`); what it holds at an observed call is `observe::memory`'s.
 
 use crate::{
     domain::{
+        call::RawCall,
         closed::{Place, Val},
-        const_set::ConstSet,
-        join::{Join, Merge},
-        offset::Offset,
         pointers::Pointers,
     },
-    interpret::call::RawCall,
-    observe::snapshots::AtCall,
-    program::regions::{self, DataRegion},
+    lattice::{
+        join::{Join, Merge},
+        offset::Offset,
+    },
+    model::addressing::Addressing,
     sbpf::registers::Reg,
-    semantics::addressing::Addressing,
 };
-use std::collections::BTreeSet;
 use std::fmt;
 
 /// Memory an effect acts on, as the function sees it: memory it reaches from one of its registers,
@@ -66,7 +65,7 @@ pub enum Len {
 impl Memory {
     /// This memory and `other` as one, where they differ only in offsets (see
     /// `ArgMemory::widened`).
-    pub(super) fn widened(self, other: Memory) -> Option<Memory> {
+    pub(crate) fn widened(self, other: Memory) -> Option<Memory> {
         match (self, other) {
             (Memory::Arg(a), Memory::Arg(b)) => a.widened(b).map(Memory::Arg),
             (Memory::OffStack, Memory::OffStack) => Some(Memory::OffStack),
@@ -76,7 +75,7 @@ impl Memory {
     }
 
     /// Memory a callee reads, in the calling function's terms (`ArgMemory::through_call`).
-    pub(super) fn through_call(self, c: &RawCall) -> Option<Memory> {
+    pub(crate) fn through_call(self, c: &RawCall) -> Option<Memory> {
         match self {
             Memory::Arg(m) => m.through_call(c),
             Memory::OffStack => Some(Memory::OffStack),
@@ -86,7 +85,7 @@ impl Memory {
 
     /// Memory a callee writes or locates, in the calling function's terms
     /// (`ArgMemory::located_through`).
-    pub(super) fn located_through(self, c: &RawCall, addressing: Addressing) -> Option<Memory> {
+    pub(crate) fn located_through(self, c: &RawCall, addressing: Addressing) -> Option<Memory> {
         match self {
             Memory::Arg(m) => m.located_through(c, addressing),
             Memory::OffStack => Some(Memory::OffStack),
@@ -130,7 +129,7 @@ impl ArgMemory {
 
     /// This memory and `other` as one, where they differ only in offsets: `self`'s widened by
     /// `other`'s.
-    pub(super) fn widened(self, other: ArgMemory) -> Option<ArgMemory> {
+    pub(crate) fn widened(self, other: ArgMemory) -> Option<ArgMemory> {
         let same = (self.reg, self.pointers, self.len) == (other.reg, other.pointers, other.len);
         same.then(|| ArgMemory {
             offset: self.offset.merged(&other.offset, Merge::Widen),
@@ -169,7 +168,7 @@ impl ArgMemory {
     /// memory hashed. As `through_call`, but a copy in the caller's frame is not the memory copied,
     /// a block the caller was handed is its own, as its frame is, and memory not told apart may be
     /// told outside the stack, as `addressing` takes addresses moved (`located`).
-    pub(super) fn located_through(self, c: &RawCall, addressing: Addressing) -> Option<Memory> {
+    pub(crate) fn located_through(self, c: &RawCall, addressing: Addressing) -> Option<Memory> {
         let len = self.len.through_call(c);
         let Some((held, pointers)) = self.followed(c) else {
             return Some(Memory::Unknown);
@@ -183,7 +182,7 @@ impl ArgMemory {
     /// What this memory's register holds at call `c`, and the pointers left to follow from there:
     /// those the caller keeps in its own frame read from the slots known at the call. None where
     /// such a slot is not known.
-    pub(super) fn followed(self, c: &RawCall) -> Option<(Val, Pointers)> {
+    pub(crate) fn followed(self, c: &RawCall) -> Option<(Val, Pointers)> {
         let (mut held, mut pointers) = (c[self.reg].clone(), self.pointers);
         while let (Val::Stack(k), Some((first, rest))) = (&held, pointers.split_first()) {
             let slot = k.exact()?.checked_add(first)?;
@@ -197,7 +196,7 @@ impl ArgMemory {
     /// each holding 8 bytes the caller loaded from consecutive offsets of memory it reaches from
     /// one register, over the whole fixed length. The memory is then that one, as it was when
     /// loaded.
-    pub(super) fn copied_from(self, c: &RawCall, k: i64) -> Option<(Reg, Pointers, Offset)> {
+    pub(crate) fn copied_from(self, c: &RawCall, k: i64) -> Option<(Reg, Pointers, Offset)> {
         let Len::Fixed(n) = self.len else {
             return None;
         };
@@ -229,7 +228,7 @@ impl ArgMemory {
 /// `held` is a number the offset leaves out of the stack as `addressing` takes it moved
 /// (`Addressing::off_stack`), memory outside it, as the VM has every access within one region of
 /// its memory map; else memory not told apart.
-pub(super) fn located(
+pub(crate) fn located(
     held: &Val,
     pointers: Pointers,
     offset: Offset,
@@ -256,7 +255,7 @@ pub(super) fn located(
 
 /// Memory reached from register, pointers and offset `reached`, `len` bytes; not told apart where
 /// it is not reached.
-pub(super) fn arg_or_unknown(reached: Option<(Reg, Pointers, Offset)>, len: Len) -> Memory {
+pub(crate) fn arg_or_unknown(reached: Option<(Reg, Pointers, Offset)>, len: Len) -> Memory {
     reached.map_or(Memory::Unknown, |(reg, pointers, offset)| {
         Memory::Arg(ArgMemory {
             reg,
@@ -272,7 +271,7 @@ pub(super) fn arg_or_unknown(reached: Option<(Reg, Pointers, Offset)>, len: Len)
 /// its registers, which moves the memory or, with pointers, where the first is; or a pointer the
 /// caller read from such memory, followed by `pointers`. None for any other address, or past the pointers
 /// a path holds.
-pub(super) fn behind(
+pub(crate) fn behind(
     held: &Val,
     pointers: Pointers,
     offset: Offset,
@@ -338,51 +337,5 @@ pub fn place_at(c: &RawCall, m: ArgMemory) -> Option<Place> {
                 offset,
             })
         }
-    }
-}
-
-/// Where argument memory starts at a call, in the calling function's terms.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Start {
-    /// At this offset in the calling function's frame.
-    Frame(i64),
-    /// At one of these addresses, in the program's data or elsewhere.
-    Data(ConstSet),
-}
-
-/// Where argument memory `m` starts given what call `c` is given, where the analysis knows its
-/// offset: the register's stack address or addresses. With one pointer, the register is a stack
-/// address whose slot that far on holds such an address.
-pub fn start_at(c: &AtCall, m: ArgMemory) -> Option<Start> {
-    let offset = m.offset.exact()?;
-    let pointer = m.pointers.split_first();
-    let base = match (pointer, c.raw[m.reg].stack_at()) {
-        (None, Some(k)) => Start::Frame(k),
-        (None, None) => Start::Data(c.regs[m.reg].clone()?),
-        (Some((at, Pointers::NONE)), Some(k)) => {
-            match c.slot(Place::Frame(Offset::at(k.checked_add(at)?)))? {
-                Val::Consts(s) => Start::Data(s),
-                v => Start::Frame(v.stack_at()?),
-            }
-        }
-        _ => return None,
-    };
-    Some(match base {
-        Start::Frame(k) => Start::Frame(k.checked_add(offset)?),
-        Start::Data(s) => Start::Data(s.iter().filter_map(|a| a.checked_add(offset)).collect()),
-    })
-}
-
-/// The 32-byte keys argument memory `m` can hold given what call `c` is given, where the analysis
-/// knows where it starts (`start_at`) and its bytes: four known 8-byte stack slots, or 32 bytes of
-/// the program's data.
-pub fn keys_at(c: &AtCall, m: ArgMemory, regions: &[DataRegion]) -> BTreeSet<[u8; 32]> {
-    match start_at(c, m) {
-        Some(Start::Frame(k)) => c.key_on_stack(k).into_iter().collect(),
-        Some(Start::Data(addresses)) => addresses
-            .into_iter()
-            .filter_map(|a| regions::entry_at(regions, u64::try_from(a).ok()?))
-            .collect(),
-        None => BTreeSet::new(),
     }
 }

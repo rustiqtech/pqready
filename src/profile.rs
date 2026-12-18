@@ -23,11 +23,12 @@
 //!
 //! Input CSVs are read by header name, so extra columns are ignored.
 
-use crate::{address, fetch, identity};
+use crate::fetch;
 use anyhow::{Context, Result, bail};
 use pqready_schema::Confidence;
 use rayon::prelude::*;
 use serde::Deserialize;
+use solana_sbpf_analysis::{address, identity};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};

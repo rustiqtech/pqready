@@ -3,19 +3,17 @@ use crate::sbpf::registers::*;
 use crate::{
     domain::{
         closed::{Place, Val},
-        const_set::ConstSet,
-        offset::Offset,
+        memory::{ArgStart, Len},
         pointers::Pointers,
-        wrapped::Wrapped,
+        store::{Contents, PartialStore, Word, merged_runs, met},
     },
     effects::{
-        memory::{ArgStart, Len},
         returns::{Exit, Outcome, ResultAt},
-        store::{Contents, PartialStore, Word, merged_runs, met},
         summaries::{grown, settle, settle_writes},
     },
+    lattice::{const_set::ConstSet, offset::Offset, wrapped::Wrapped},
     observe::snapshots::{AtCall, FnSnapshots},
-    sbpf::{Call, Calls},
+    program::code::{Call, Calls},
     semantics::Semantics,
 };
 use Val::Entry;
@@ -42,7 +40,7 @@ impl Returns {
 /// Every function's effects other than writes, which these tests are not about, where it has
 /// any (see `super::summaries`).
 fn summaries(s: &BTreeMap<usize, FnSnapshots>, c: &Calls) -> BTreeMap<usize, Effects> {
-    super::summaries::summaries(s, c)
+    crate::testing::summaries(s, c)
         .into_iter()
         .map(|(f, mut effects)| {
             effects.may.retain(|e| !matches!(e, MayEffect::Writes(_)));
@@ -249,7 +247,7 @@ fn a_hash_of_slices_described_in_the_callers_frame_stays_at_the_call() {
     let regs = forwards().with(R1, Val::Stack(Offset::at(-48)));
     let (s, c) = region(&[(10, &[(14, sha256(), regs)])]);
     let output = MayEffect::Writes(Memory::Arg(fact(R3, false, Len::Fixed(32))));
-    assert_eq!(super::summaries::summaries(&s, &c)[&10], [output].into());
+    assert_eq!(crate::testing::summaries(&s, &c)[&10], [output].into());
 }
 
 /// The effects of function 10, calling `callee` at 14 with `regs` and `slots`.
@@ -258,7 +256,7 @@ fn written_by_a_call(callee: Call, regs: Regs<Val>, slots: &[(i64, Val)]) -> Eff
     let fs = s.get_mut(&10).unwrap();
     let call = &mut fs.calls.get_mut(&14).unwrap()[0];
     call.raw = RawCall::with_slots(call.raw.regs.clone(), slots.iter().cloned());
-    super::summaries::summaries(&s, &c)
+    crate::testing::summaries(&s, &c)
         .remove(&10)
         .unwrap_or_default()
 }
@@ -368,7 +366,7 @@ fn a_write_behind_a_pointer_in_the_callers_frame_reads_the_pointer_there() {
         let mut s = s.clone();
         let call = &mut s.get_mut(&10).unwrap().calls.get_mut(&14).unwrap()[0];
         call.raw = RawCall::with_slots(call.raw.regs.clone(), [(-16, slot)]);
-        super::summaries::summaries(&s, &c)
+        crate::testing::summaries(&s, &c)
             .remove(&10)
             .unwrap_or_default()
     };

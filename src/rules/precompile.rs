@@ -2,21 +2,16 @@
 
 use memchr::memmem;
 use pqready_schema::Confidence;
-use sbpf_analysis::{
-    domain::{closed::Place, const_set::ConstSet, offset::Offset},
-    effects::{
-        self,
-        memory::{ArgMemory, Len, Memory, keys_at},
-    },
-    observe::snapshots::{AtCall, FnSnapshots, RangeSnapshots},
-    program::regions::DataRegion,
-    sbpf::{
-        Call,
+use serde::{Deserialize, Serialize};
+use solana_sbpf_analysis::{
+    keys,
+    observed::{
+        self, ArgMemory, AtCall, ConstSet, FnSnapshots, Len, Memory, Offset, Place, RangeSnapshots,
+        keys_at,
         registers::{R1, R2, R3, Reg, Regs},
     },
-    solana::keys,
+    program::{Call, DataRegion},
 };
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 const MIN_KEY_LIST_RUN: usize = 20;
@@ -254,7 +249,7 @@ pub fn region_facts(id: &LocatedId, range: &RangeSnapshots, regions: &[DataRegio
     let length_32 = ConstSet::from([32]);
     // The argument memory a call compares: `sol_memcmp_`'s, or a comparing function's.
     let compared_at =
-        |site: &usize| -> Vec<ArgMemory> { effects::compared(range.effects_at(*site)).collect() };
+        |site: &usize| -> Vec<ArgMemory> { observed::compared(range.effects_at(*site)).collect() };
 
     // The 32-byte entry at frame offset `k` given what a call is given: Some(Some(words)) when
     // all four 8-byte slots hold one known constant, Some(None) when only some do, None when none
@@ -529,19 +524,17 @@ pub fn confidence(v: &IdVerdict, sysvar_compared: bool) -> Option<Confidence> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sbpf_analysis::sbpf::registers::*;
-    use sbpf_analysis::{
-        domain::{closed::Val, const_set::ConstSet, offset::Offset, pointers::Pointers},
-        effects::{
-            Effects, MayEffect,
-            memory::{ArgMemory, Len, Memory, keys_at},
+    use solana_sbpf_analysis::observed::registers::*;
+    use solana_sbpf_analysis::{
+        Semantics,
+        observed::{
+            ArgMemory, AtCall, ConstSet, Effects, FnSnapshots, Len, MayEffect, Memory, Offset,
+            Pointers, Val, keys_at,
         },
-        interpret::{call::RawCall, range::analyze_range},
-        observe::snapshots::{AtCall, FnSnapshots, Snapshots},
-        program::regions::DataRegion,
-        sbpf::{self, Call, Calls, Code, RelocCalls, classify_calls},
-        semantics::Semantics,
-        testing::{LDXDW, STXDW, call_to, exit, instr, lddw, memcmp_in_a_loop, mov},
+        program::{Call, Calls, Code, DataRegion},
+        testing::{
+            Built, LDXDW, RawCall, STXDW, call_to, exit, instr, lddw, memcmp_in_a_loop, mov, sbpf,
+        },
     };
 
     use std::collections::BTreeMap;
@@ -1171,14 +1164,8 @@ mod tests {
             exit(),
         ]);
         prog.extend(memcmp_in_a_loop()); // 39
-        let text: Vec<u8> = prog.concat();
-        let mut code = Code::decode(&text, 0, 0);
-        code.model_alu = true;
-        let semantics = Semantics::agave_default();
-        let calls = classify_calls(&code, &RelocCalls::default(), &semantics);
-        let snapshots = || Snapshots::new(&code, &calls);
-        let analysis = analyze_range(&code, &calls, &[0].into(), &semantics, &snapshots);
-        let range = RangeSnapshots::of(&code, &calls, &semantics, &analysis);
+        let built = Built::of(&prog);
+        let range = built.range();
         let id = LocatedId {
             r: &REFS[1],
             addresses: BTreeSet::new(),

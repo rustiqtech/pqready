@@ -4,14 +4,14 @@
 
 use crate::{
     domain::{
-        const_set::ConstSet,
         facts::{Fact, entails, signed_alike, unsigned_ranges},
-        join::Merge,
-        offset::Offset,
+        frame::{Frame, Slot},
+        memory::ArgMemory,
         runs::{
             Held, Run, Runs, arg_start, closed_runs, forget_write, held_at, held_by, insert_run,
             trimmed,
         },
+        store::{Contents, Word, merged_runs},
         symbolic::{Affine, Base, Block, Def, Ident, Loc, Sym, Term, Var},
         value::{
             Equalities, MAX_SET, Value, joined_excluded, joined_within, names_one, offset_in,
@@ -19,18 +19,15 @@ use crate::{
         },
         zone::Zone,
     },
-    effects::{
-        memory::ArgMemory,
-        returns::Exit,
-        store::{Contents, Word, merged_runs},
-    },
+    effects::returns::Exit,
     interpret::joined::{JoinedAffine, derived, joined_runs, unbounded_computed},
+    lattice::{const_set::ConstSet, join::Merge, offset::Offset},
     sbpf::{
         self, Instr,
         registers::{R0, Reg, Regs},
     },
 };
-use imbl::{OrdMap, ordmap::DiffItem};
+use imbl::ordmap::DiffItem;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::borrow::Cow;
@@ -59,7 +56,7 @@ pub(crate) fn push_new<T: PartialEq>(seen: &mut PerState<T>, x: T) {
 /// known (`store`), which loads read and the function returns with, closed
 /// (`State::exit`), and those it has compared on every path here (`compared`); what the
 /// allocator's cursor holds, where the analysis takes an allocator and the function has read or
-/// written it since its entry or its last call (`cursor`, see `heap`); and how the numbers
+/// written it since its entry or its last call (`cursor`, see `model::allocator`); and how the numbers
 /// identities name compare (`zone`).
 ///
 /// A write through one base forgets every run through another (`forget_write`), as the bases may
@@ -78,20 +75,6 @@ pub(crate) struct State {
     pub(crate) zone: Zone,
 }
 
-/// Bytes of a function's own stack frame, from frame offset `offset`, as a load or store of `width`
-/// bytes (1, 2, 4 or 8) names them: what a frame slot is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct Slot {
-    pub(crate) offset: i64,
-    pub(crate) width: u8,
-}
-
-/// What the known slots of a function's own frame hold, none overlapping another. Each value is
-/// shared, between the states holding it and the calls given it (`RawCall`): a state is a slot
-/// write away from the one before it, and a map of values held in place would copy as many of
-/// its neighbours with each write as a node holds.
-pub(crate) type Frame = OrdMap<Slot, Arc<Value>>;
-
 /// The slot of `width` bytes at frame address `a`, where its offset is known.
 pub(super) fn slot_at(a: Affine, width: u8) -> Option<Slot> {
     match a {
@@ -109,6 +92,11 @@ impl State {
     /// What register number `n` of an instruction holds: nothing known of one that does not exist.
     pub(crate) fn operand(&self, n: u8) -> Value {
         Reg::new(n).map_or(Value::default(), |r| self.regs[r].clone())
+    }
+
+    /// The constant address register number `n` of an instruction holds, if it holds one.
+    pub(crate) fn constant_address(&self, n: u8) -> Option<i64> {
+        self.operand(n).address().and_then(|a| a.constant())
     }
 
     /// The value store instruction `i` stores: its source register's, or its immediate.
@@ -1042,7 +1030,7 @@ impl States {
 
 /// The two of `states` to join where there are too many, by position, the second after the first:
 /// those whose allocator's cursor holds zero alike, where two do, as an allocator's first
-/// allocation and those after it are told apart by that, which its proof needs (`heap::proof`);
+/// allocation and those after it are told apart by that, which its proof needs (`analysis::allocator::proof`);
 /// then with the fewest registers holding a constant each other than the other's, as a flag a
 /// later jump tests does, so that which path set it is lost last; then differing in the fewest
 /// registers.

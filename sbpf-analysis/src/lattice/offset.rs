@@ -9,7 +9,7 @@
 //! set of offsets has exactly one form, equality of offsets is equality of the sets, and a known
 //! offset is the one whose bounds are equal.
 
-use crate::domain::join::{Join, Merge};
+use crate::lattice::join::{Join, Merge};
 use std::{fmt, ops::Add};
 
 /// Bytes past where a base address points: every offset from `lo` to `hi`, both included;
@@ -170,7 +170,7 @@ impl fmt::Debug for Offset {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::join::Merge;
+    use crate::lattice::join::Merge;
 
     /// The offset with these bounds, written as a range: `range(Some(0), Some(8))` is `0..=8`.
     fn range(lo: Option<i64>, hi: Option<i64>) -> Offset {

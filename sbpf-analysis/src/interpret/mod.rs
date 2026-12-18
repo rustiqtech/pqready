@@ -17,16 +17,17 @@
 //! - Functions that may be entered other than by a direct call (the entry point, exported symbols,
 //!   functions whose address is taken) are roots: their parameters are unknown. If address-taken
 //!   functions are missed, the constants resolved for their parameters may be incomplete; indirect
-//!   calls (`sbpf::Call::Indirect`) flag programs where that could matter.
+//!   calls (`program::code::Call::Indirect`) flag programs where that could matter.
 //! - A register's constants at a call are known only if every path that reaches the call yields a
 //!   constant (`range::Analysis::constants_at_call`).
 
-pub mod call;
 pub mod entry;
 pub mod function;
 pub mod joined;
+pub mod observer;
 pub mod range;
 pub mod state;
+pub mod summaries;
 #[cfg(test)]
 mod tests;
 pub mod transfer;

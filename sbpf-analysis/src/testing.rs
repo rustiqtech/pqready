@@ -1,7 +1,17 @@
 //! Programs built instruction by instruction, for tests of this crate and of the rules built on
 //! it.
 
-use crate::sbpf::{self, syscalls::syscall_hash};
+use crate::{
+    effects::Effects,
+    flow::callgraph,
+    interpret::summaries::{Function, of_component},
+    observe::snapshots::FnSnapshots,
+    program::code::{Call, Calls, Stops},
+    sbpf::{self, syscalls::syscall_hash},
+    semantics::Semantics,
+};
+use rustc_hash::FxHashMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// One instruction: its opcode, registers, offset and immediate, as SBPF encodes them.
 pub fn instr(opc: u8, dst: u8, src: u8, off: i16, imm: i32) -> [u8; 8] {
@@ -95,4 +105,52 @@ pub fn memcmp_in_a_loop() -> Vec<[u8; 8]> {
         instr(0x1f, 0, 4, 0, 0),                // 42: r0 -= r4
         exit(),                                 // 43
     ]
+}
+
+/// Every function's effects, worked out callee first as `interpret` does, from snapshots, with
+/// Agave's syscalls, every call returning: for tests that make up their functions.
+pub fn summaries(
+    snapshots: &BTreeMap<usize, FnSnapshots>,
+    calls: &Calls,
+) -> BTreeMap<usize, Effects> {
+    let entries: BTreeSet<usize> = snapshots.keys().copied().collect();
+    let callees: FxHashMap<usize, Vec<usize>> = snapshots
+        .iter()
+        .map(|(&e, fs)| {
+            let called: BTreeSet<usize> = fs
+                .calls
+                .keys()
+                .filter_map(|site| match calls.get(site) {
+                    Some(Call::Internal(t)) if entries.contains(t) => Some(*t),
+                    _ => None,
+                })
+                .collect();
+            (e, called.into_iter().collect())
+        })
+        .collect();
+    let mut found: BTreeMap<usize, Effects> = BTreeMap::new();
+    for (members, cyclic) in callgraph::components(&entries, &callees) {
+        let functions: Vec<Function> = members
+            .iter()
+            .map(|&entry| {
+                let fs = &snapshots[&entry];
+                Function {
+                    entry,
+                    body: &fs.body_effects,
+                    calls: fs
+                        .calls
+                        .iter()
+                        .flat_map(|(&site, states)| states.iter().map(move |c| (site, &c.raw)))
+                        .collect(),
+                }
+            })
+            .collect();
+        let semantics = Semantics::agave_default();
+        let stops = Stops::default();
+        let component = of_component(&functions, cyclic, calls, &stops, &semantics, &|t| {
+            found.get(&t)
+        });
+        found.extend(component);
+    }
+    found
 }

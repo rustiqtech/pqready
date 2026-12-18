@@ -7,9 +7,7 @@
 //!   pqready profile --raw data/raw --scan data/scan --out data/profile \
 //!       --rpc https://api.mainnet.solana.com --labels labels.csv --sort-by authority_flagged_programs
 
-mod address;
 mod fetch;
-mod identity;
 mod profile;
 mod report;
 mod rules;
@@ -27,12 +25,7 @@ use pqready_schema::{
     VulnerableKind, VulnerableRow,
 };
 use precompile::RefName;
-use sbpf_analysis::{
-    domain::closed::Val,
-    program::elf,
-    semantics::{Semantics, addressing::Addressing},
-    solana::{cpi, keys},
-};
+use solana_sbpf_analysis::{Addressing, Semantics, cpi, keys, observed::Val, program};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 use std::{
@@ -85,7 +78,7 @@ enum Cmd {
         memory: Option<u64>,
         /// How addresses moved by numbers are taken: `exact`, as the VM computes them, or
         /// `within_block`, staying in the memory they point into as the program's language
-        /// requires (sbpf-analysis `semantics::addressing`). Recorded in each summary row.
+        /// requires (solana-sbpf-analysis `Addressing`). Recorded in each summary row.
         #[arg(long, value_parser = parse_addressing, default_value = "within_block")]
         addressing: Addressing,
     },
@@ -216,7 +209,7 @@ fn parse_address(s: &str) -> Result<u64, String> {
 
 fn inspect(path: &Path, address: u64, before: u64, after: u64) -> Result<()> {
     let bytes = fs::read(path).with_context(|| path.display().to_string())?;
-    let r = elf::inspect(&bytes, address, before, after)?;
+    let r = program::inspect(&bytes, address, before, after)?;
     let labels = keys::all();
     println!("entries (32 bytes each; * = {address:#x}):");
     for (a, e) in &r.entries {
@@ -862,11 +855,7 @@ fn scan_program(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sbpf_analysis::{
-        domain::{closed::Val, offset::Offset, pointers::Pointers},
-        effects::memory::{ArgMemory, Len},
-        sbpf::registers::R1,
-    };
+    use solana_sbpf_analysis::observed::{ArgMemory, Len, Offset, Pointers, Val, registers::R1};
 
     #[test]
     fn cpi_rows_give_one_row_per_id_and_spell_out_the_rest() {

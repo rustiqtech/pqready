@@ -4,8 +4,9 @@
 
 use crate::{
     domain::{
+        call::RawCall,
         closed::Val,
-        join::Merge,
+        memory::ArgMemory,
         runs::Runs,
         symbolic::{Affine, Base, Ident},
         value::Value,
@@ -13,19 +14,19 @@ use crate::{
     },
     effects::{
         self, Effects,
-        memory::ArgMemory,
         returns::Returns,
         summaries::{body_effects, written_by_store},
     },
     flow::{blocks, loops},
     interpret::{
-        call::RawCall,
+        observer::{Observer, StateView},
         state::{PerState, State, States, push_new},
         transfer::{refined, transfer},
     },
-    observe::{Observer, StateView},
+    lattice::join::Merge,
+    program::code::{Call, Calls, Code, Stops},
     sbpf::{
-        self, Call, Calls, Code, Stops,
+        self,
         registers::{R10, Reg, Regs},
         store_size,
     },

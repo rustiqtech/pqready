@@ -4,18 +4,14 @@
 
 use crate::{
     domain::{
-        const_set::ConstSet,
         facts::{Fact, entails},
-        join::Merge,
-        offset::Offset,
+        memory::{ArgMemory, ArgStart, Len},
+        store::Word,
         symbolic::{Affine, Base, Ident, Sym, Term},
         value::{MAX_SET, Value, part_of},
         zone::{Zone, hull},
     },
-    effects::{
-        memory::{ArgMemory, ArgStart, Len},
-        store::Word,
-    },
+    lattice::{const_set::ConstSet, join::Merge, offset::Offset},
     sbpf::registers::Reg,
 };
 use smallvec::SmallVec;

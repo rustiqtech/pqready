@@ -3,14 +3,12 @@
 //! digest, to make sure it is not an Ed25519 point. That check relies on no elliptic-curve
 //! security: a PDA has no private key to recover.
 
-use sbpf_analysis::{
-    domain::closed::Place,
-    observe::snapshots::{AtCall, RangeSnapshots},
-    program::regions::{self, DataRegion},
-    sbpf::{
-        Call,
+use solana_sbpf_analysis::{
+    observed::{
+        AtCall, Place, RangeSnapshots,
         registers::{R1, R2, R3},
     },
+    program::{Call, DataRegion, regions},
 };
 use std::collections::BTreeSet;
 

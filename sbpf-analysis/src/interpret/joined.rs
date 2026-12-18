@@ -2,12 +2,14 @@
 //! (`JoinedAffine`), the lengths of runs on both, and the steps of induction variables derived from
 //! them.
 
-use crate::domain::{
-    facts::{Fact, entails},
-    join::Merge,
-    runs::{Run, Runs},
-    symbolic::{Affine, Base, Term},
-    zone::{Zone, hull},
+use crate::{
+    domain::{
+        facts::{Fact, entails},
+        runs::{Run, Runs},
+        symbolic::{Affine, Base, Term},
+        zone::{Zone, hull},
+    },
+    lattice::join::Merge,
 };
 use std::sync::Arc;
 

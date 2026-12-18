@@ -2,36 +2,35 @@ use crate::sbpf::registers::*;
 use crate::{
     domain::{
         closed::{Place, Slots, Val, consts},
-        const_set::ConstSet,
-        join::Merge,
-        offset::Offset,
+        frame::Slot,
+        memory::{ArgMemory, ArgStart, Len, Memory},
         pointers::Pointers,
         runs::{Held, Run, Runs, forget_write, insert_run},
+        store::{Contents, PartialStore, Word},
         symbolic::{Affine, Base, Block, Def, Ident, Loc, Sym, Term, Var},
         value::Value,
-        wrapped::Wrapped,
         zone::Zone,
     },
     effects::{
         Effect, Effects, MayEffect, MustEffect,
-        memory::{ArgMemory, ArgStart, Len, Memory},
         returns::{Outcome, ResultAt, Returns},
-        store::{Contents, PartialStore, Word},
     },
     interpret::{
         function::{FnInfo, analyze_function, block_states, effects_at, entry_state},
         joined::{derived, joined_runs},
         range::{Summaries, analyze_range},
-        state::{MAX_STATES, PerState, Slot, State, States, one},
+        state::{MAX_STATES, PerState, State, States, one},
         transfer::{refined, transfer},
     },
+    lattice::{const_set::ConstSet, join::Merge, offset::Offset, wrapped::Wrapped},
+    model::addressing::Addressing,
     observe::snapshots::{FnSnapshots, RangeSnapshots, RawSnapshots, Snapshots, Store},
-    program::regions::{DataRegion, ReadOnly},
-    sbpf::{
-        self, Call, Calls, Code, OP_OR64_REG, OP_XOR64_REG, RelocCalls, Stops, classify_calls,
-        syscalls::syscall_hash,
+    program::{
+        code::{Call, Calls, Code, RelocCalls, Stops},
+        regions::{DataRegion, ReadOnly},
     },
-    semantics::{Semantics, addressing::Addressing},
+    sbpf::{self, OP_OR64_REG, OP_XOR64_REG, syscalls::syscall_hash},
+    semantics::{Semantics, classify_calls},
     testing::{LDXDW, STXDW, call_to, exit, instr, lddw, memcmp_in_a_loop, mov, syscall},
 };
 use std::collections::BTreeMap;

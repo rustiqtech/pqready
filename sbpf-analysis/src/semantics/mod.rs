@@ -1,27 +1,31 @@
 //! What the runtime provides that a program's code does not show: its syscalls, by name and by the
-//! hash a static call names them by, and what each does, as effects (`Semantics`); and what the
-//! analysis may take of addresses the program computes (`addressing`). A value the analysis is
-//! given, not built into it, so that a tool can describe another runtime release, or a syscall the
-//! tables lack, or choose what to assume, without changing the crate.
-
-pub mod addressing;
+//! hash a static call names them by, and what each does, as effects (`Semantics`), so the callee of
+//! each call instruction (`classify_calls`); and which of the model's hypotheses the analysis takes
+//! (`model`): how addresses move (`model::addressing`) and the program's allocator
+//! (`model::allocator`). A value the analysis is given, not built into it, so that a tool can
+//! describe another runtime release, or a syscall the tables lack, or choose what to assume,
+//! without changing the crate.
 
 use crate::{
-    domain::{offset::Offset, pointers::Pointers},
+    domain::{
+        memory::{ArgMemory, ArgStart, Len, Memory},
+        pointers::Pointers,
+        store::{Contents, PartialStore},
+    },
     effects::{
         Digest, Effects, HashFunction, MayEffect, MustEffect, WRITES_UNKNOWN,
-        memory::{ArgMemory, ArgStart, Len, Memory},
         returns::{Outcome, ResultAt, Returns},
-        store::{Contents, PartialStore},
         summaries::settle,
         unknown,
     },
-    heap::Allocator,
+    lattice::offset::Offset,
+    model::{addressing::Addressing, allocator::Allocator},
+    program::code::{Call, Calls, Code, RelocCall, RelocCalls},
     sbpf::{
+        OP_CALL, OP_CALLX,
         registers::{R1, R2, R3, R4},
         syscalls::syscall_hash,
     },
-    semantics::addressing::Addressing,
 };
 use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
@@ -98,7 +102,7 @@ const AGAVE_SYSCALLS: &[&str] = &[
 
 /// The runtime as the analysis sees it: its syscalls, and what each of them does; how it takes an
 /// address moved by a number; and the program's allocator, where the analysis takes one
-/// (`heap::Allocator`).
+/// (`model::allocator::Allocator`).
 #[derive(Debug, Clone)]
 pub struct Semantics {
     /// Each syscall's name, by the hash a static call names it by (`sbpf::syscalls::syscall_hash`).
@@ -158,6 +162,16 @@ impl Semantics {
     /// The syscall a static call names by `hash`, if the runtime has one.
     pub fn named_by(&self, hash: u32) -> Option<&str> {
         self.names.get(&hash).map(String::as_str)
+    }
+
+    /// Whether a call other than to an internal function returns, by its effects: a syscall's, by
+    /// these semantics, and for anything not known, that it does.
+    pub fn returns(&self, call: &Call) -> bool {
+        let effects = match call {
+            Call::Syscall { name, .. } => self.syscall_effects(name),
+            _ => unknown(),
+        };
+        effects.must().returns().is_some()
     }
 
     /// The effects of the syscall `name`: those known, and for any other, that it may write memory
@@ -265,6 +279,49 @@ fn agave_effects() -> FxHashMap<String, Effects> {
             (name.to_string(), effects)
         })
         .collect()
+}
+
+/// The calls in `code`: each one's callee, by the relocation at it (`reloc_calls`), or by its
+/// immediate: a syscall's hash, as `semantics` names syscalls, or a relative target.
+pub fn classify_calls(code: &Code, reloc_calls: &RelocCalls, semantics: &Semantics) -> Calls {
+    let mut calls = Calls::default();
+    for (idx, i) in code.instrs.iter().enumerate() {
+        let call = match i.opc {
+            OP_CALLX => Call::Indirect,
+            OP_CALL => {
+                if let Some(rc) = reloc_calls.get(&code.file_off(idx)) {
+                    match rc {
+                        RelocCall::Syscall(name) => Call::Syscall {
+                            name: name.clone(),
+                            via_reloc: true,
+                        },
+                        RelocCall::Internal(t) => {
+                            code.idx_at_file(*t).map_or(Call::Unknown, Call::Internal)
+                        }
+                    }
+                } else if let Some(sc) = (i.src == 0)
+                    .then(|| semantics.named_by(i.imm as u32))
+                    .flatten()
+                {
+                    Call::Syscall {
+                        name: sc.to_string(),
+                        via_reloc: false,
+                    }
+                } else if i.imm == -1 {
+                    Call::Unknown
+                } else if let Some(t) = code.idx_at_slot(i.slot as i64 + 1 + i64::from(i.imm)) {
+                    Call::Internal(t)
+                } else if i.src == 0 {
+                    Call::Unresolved(i.imm as u32)
+                } else {
+                    Call::Unknown
+                }
+            }
+            _ => continue,
+        };
+        calls.insert(idx, call);
+    }
+    calls
 }
 
 #[cfg(test)]

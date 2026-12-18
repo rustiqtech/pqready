@@ -1,21 +1,31 @@
 use crate::{
-    domain::const_set::ConstSet,
-    domain::pointers::Pointers,
-    domain::value::Value,
-    effects::{
-        Effects, MayEffect,
+    analysis::{
+        Heap,
+        allocator::{
+            infer::{NotModelled, allocator},
+            proof::Obligation,
+        },
+        analyze_range,
+    },
+    domain::{
         memory::{ArgMemory, Memory},
+        pointers::Pointers,
         store::Contents,
     },
-    heap::{
-        Allocator, CursorAccess, HEAP_END,
-        analyse::{Heap, analyze_range},
-        infer::{NotModelled, allocator},
-        proof::Obligation,
+    effects::{Effects, MayEffect},
+    lattice::const_set::ConstSet,
+    model::{
+        addressing::Addressing,
+        allocator::{Allocator, CursorAccess},
     },
     observe::snapshots::Snapshots,
-    sbpf::{self, Code, RelocCalls, classify_calls, memory_map::MM_HEAP_START, registers::R1},
-    semantics::{Semantics, addressing::Addressing},
+    program::code::{Code, RelocCalls},
+    sbpf::{
+        self,
+        memory_map::{HEAP_END, MM_HEAP_START},
+        registers::R1,
+    },
+    semantics::{Semantics, classify_calls},
     testing::{LDXDW, STXDW, call_to, exit, instr, lddw, mov, syscall},
 };
 use std::collections::BTreeSet;
@@ -217,7 +227,7 @@ fn the_cursor_holds_zero_or_up_to_the_largest_heaps_end_and_stores_past_its_word
     };
     assert_eq!(
         allocator.held(),
-        crate::domain::wrapped::Wrapped::from_to(0, HEAP_END)
+        crate::lattice::wrapped::Wrapped::from_to(0, HEAP_END)
     );
     assert_eq!(
         allocator.stored(),
@@ -225,10 +235,7 @@ fn the_cursor_holds_zero_or_up_to_the_largest_heaps_end_and_stores_past_its_word
     );
     // Through r4, holding the cursor's address: its 8 bytes, loaded or stored, but no fewer and
     // none past them.
-    let r4 = |n: u8| match n {
-        4 => Value::number(CURSOR),
-        _ => Value::default(),
-    };
+    let r4 = |n: u8| (n == 4).then_some(CURSOR);
     let access = |op: [u8; 8]| allocator.access(&Code::decode(&op, 0, 0).instrs[0], r4);
     assert_eq!(access(instr(LDXDW, 1, 4, 0, 0)), Some(CursorAccess::Load));
     assert_eq!(access(instr(STXDW, 4, 1, 0, 0)), Some(CursorAccess::Store));

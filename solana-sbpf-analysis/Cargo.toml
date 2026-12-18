@@ -1,0 +1,26 @@
+[package]
+name = "solana-sbpf-analysis"
+version = "0.1.0"
+edition = "2024"
+description = "Analysis of Solana programs: the sBPF analysis, run as a program is, and what it means in Solana's terms"
+license = "Apache-2.0"
+repository.workspace = true
+
+[features]
+# Program builders and hand-made observations for tests of rules built on this crate.
+testing = ["sbpf-analysis/testing"]
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+bs58 = "0.5"
+curve25519-dalek = "4"
+flate2 = "1"
+hex = "0.4"
+memchr = "2"
+sbpf-analysis = { path = "../sbpf-analysis" }
+serde_json = "1"
+sha2 = "0.10"
+
+[dev-dependencies]
+sbpf-analysis = { path = "../sbpf-analysis", features = ["testing"] }

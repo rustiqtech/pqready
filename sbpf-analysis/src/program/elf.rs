@@ -19,8 +19,11 @@
 //! Roots (entry point, exported functions, functions whose address is taken) define reachability.
 
 use crate::{
-    program::regions::{self, DataRegion, ReadOnly},
-    sbpf::{Code, OP_LDDW, RelocCall, RelocCalls, has_jmp32, models_alu},
+    program::{
+        code::{Code, RelocCall, RelocCalls},
+        regions::{self, DataRegion, ReadOnly},
+    },
+    sbpf::{OP_LDDW, has_jmp32, models_alu},
 };
 use anyhow::{Context, Result, bail};
 use goblin::container::{Container, Ctx};

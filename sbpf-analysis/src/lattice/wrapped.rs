@@ -7,7 +7,7 @@
 //! Unlike an offset past a base (`offset::Offset`), which is an integer taken never to overflow,
 //! as an address is taken to stay in the same memory, these bounds hold of the numbers the VM
 //! computes with, wrapping included; what an address may be assumed to stay in is
-//! `semantics::addressing`'s.
+//! `model::addressing`'s.
 
 use std::fmt;
 

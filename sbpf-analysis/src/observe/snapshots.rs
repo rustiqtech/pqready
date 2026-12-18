@@ -5,20 +5,21 @@
 
 use crate::{
     domain::{
-        closed::{Place, Val, consts},
-        const_set::ConstSet,
-        offset::Offset,
-    },
-    effects::{Effects, summaries::at_call},
-    interpret::{
         call::RawCall,
+        closed::{Place, Val, consts},
+    },
+    effects::Effects,
+    interpret::{
         entry::{EntryVals, resolve},
+        observer::{Observer, StateView},
         range::Analysis,
         state::{PerState, push_new},
+        summaries::at_call,
     },
-    observe::{Observer, StateView},
+    lattice::{const_set::ConstSet, offset::Offset},
+    program::code::{Calls, Code},
     sbpf::{
-        self, Calls, Code, OP_XOR64_IMM, OP_XOR64_REG, load_size,
+        self, OP_XOR64_IMM, OP_XOR64_REG, load_size,
         registers::{Reg, Regs},
         store_size,
     },
@@ -229,7 +230,7 @@ impl<'a> RangeSnapshots<'a> {
         }
     }
 
-    /// The effects of the call at `site`, in the callee's terms (`effects::summaries::at_call`).
+    /// The effects of the call at `site`, in the callee's terms (`interpret::summaries::at_call`).
     pub fn effects_at(&self, site: usize) -> &Effects {
         at_call(self.semantics, self.calls, &self.effects, site)
     }

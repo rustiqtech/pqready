@@ -2,13 +2,14 @@
 //! live-variable analysis, backward over the blocks to a fixpoint (Kildall, "A Unified Approach to
 //! Global Program Optimization", POPL 1973; Aho, Lam, Sethi and Ullman, "Compilers", 2nd ed.,
 //! §9.2.5); and, across calls, which registers a function reads on entry (`read_on_entry`), as a
-//! proof asks of a call given a value it must not write through (`heap::proof`).
+//! proof asks of a call given a value it must not write through (`analysis::allocator::proof`).
 
 use crate::{
     flow::blocks::{self, Blocks},
+    program::code::{Call, Calls, Code, Stops},
     sbpf::{
-        self, Call, Calls, Code, OP_CALL, OP_CALLX, OP_EXIT, OP_JA, OP_LDDW, OP_RETURN, Stops,
-        load_size, registers::Reg, store_size,
+        self, OP_CALL, OP_CALLX, OP_EXIT, OP_JA, OP_LDDW, OP_RETURN, load_size, registers::Reg,
+        store_size,
     },
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -222,8 +223,9 @@ fn live_in_calling(
 mod tests {
     use super::*;
     use crate::{
-        sbpf::{RelocCalls, classify_calls, registers::*},
-        semantics::Semantics,
+        program::code::RelocCalls,
+        sbpf::registers::*,
+        semantics::{Semantics, classify_calls},
         testing::{call_to, exit, instr, mov},
     };
 

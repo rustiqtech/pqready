@@ -3,9 +3,9 @@
 //!
 //! A syscall's effects are known (`semantics`). A function's own body adds those it shows, and each
 //! call passes its callee's effects up, translated through the registers at the call
-//! (`memory::ArgMemory::through_call`); `summaries` puts these together for the functions of one
-//! component of the call graph, as `interpret` analyses them callee first. `memory::keys_at` reads
-//! the keys argument memory holds at a call.
+//! (`domain::memory::ArgMemory::through_call`); `interpret::summaries` puts these together for the
+//! functions of one component of the call graph, as `interpret` analyses them callee first, and
+//! `summaries` widens and settles them.
 //!
 //! The effects are comparisons, which precompile ID checks are made of; invocations, whose
 //! memory holds the invoked program's ID; hashing, of which hash chains are made; and writes, so
@@ -14,25 +14,24 @@
 //! does (`returns::Outcome`): constants, words as its callers read them, among them blocks an
 //! allocator handed out during the call, and copies of memory it is given, by the result that
 //! tells returns apart where one does (`returns`); what holds at every return (`MustEffect`). The
-//! first
-//! are joined by union, the second by meet (`Effects`). A function's effects are all its callers
-//! see of it.
+//! first are joined by union, the second by meet (`Effects`). A function's effects are all its
+//! callers see of it.
 
-pub mod memory;
 pub mod returns;
-pub mod store;
 pub mod summaries;
 #[cfg(test)]
 mod tests;
 
 use crate::{
-    effects::{
+    domain::{
+        call::RawCall,
         memory::{ArgMemory, Memory},
+    },
+    effects::{
         returns::{Outcome, Returns},
         summaries::covered,
     },
-    interpret::call::RawCall,
-    semantics::addressing::Addressing,
+    model::addressing::Addressing,
 };
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
@@ -266,7 +265,7 @@ impl MayEffect {
     /// `c` is given; None where its memory is the caller's own, which its callers do not see (see
     /// `ArgMemory::through_call`). A hash of the caller's own slices still writes its digest. Memory
     /// written or hashed into is located as `addressing` takes addresses moved.
-    fn through_call(&self, c: &RawCall, addressing: Addressing) -> Option<MayEffect> {
+    pub(crate) fn through_call(&self, c: &RawCall, addressing: Addressing) -> Option<MayEffect> {
         match *self {
             MayEffect::Compares(m) => m.through_call(c).map(MayEffect::Compares),
             MayEffect::Invokes(m) => m.through_call(c).map(MayEffect::Invokes),

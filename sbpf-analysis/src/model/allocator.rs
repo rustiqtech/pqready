@@ -1,5 +1,5 @@
-//! The heap model: the program's allocator, which the scanner determines for each program
-//! (`infer`), and what the analysis may take of the memory it hands out.
+//! The allocator model: the program's allocator, which the analysis infers and proves for each
+//! program (`analysis::allocator`), and what it may take of the memory it hands out.
 //!
 //! The model is a bump allocator handing out memory downward, as the Solana SDK's `BumpAllocator`
 //! (`solana-program-entrypoint`) and Pinocchio's are: a cursor, an 8-byte word at a constant
@@ -10,14 +10,13 @@
 //! What the analysis takes of it (`Allocator`): the cursor holds zero or an address past its own
 //! word, up to the end of the largest heap (`Allocator::held`); a store to it stores no more than
 //! it held, unless it held zero; and the block handed out starts at the value stored, which no
-//! memory reached before then is part of (`symbolic::Base::Fresh`). That is an inductive invariant,
-//! proved for each program on the states the analysis reaches with it assumed (`proof`): the
-//! runtime zero-fills the heap, so it holds before the program runs, and each store to the cursor
-//! keeps it, which the proof checks of every one. Where a check fails, the program is analysed
-//! again without the model (`analyse`).
+//! memory reached before then is part of (`domain::symbolic::Base::Fresh`). That is an inductive
+//! invariant, proved for each program on the states the analysis reaches with it assumed
+//! (`analysis::allocator::proof`): the runtime zero-fills the heap, so it holds before the program
+//! runs, and each store to the cursor keeps it, which the proof checks of every one. Where a check
+//! fails, the program is analysed again without the model (`analysis`).
 //!
-//! Assumed, not checked, as the block model of addresses is (`semantics::addressing`), and only
-//! with it:
+//! Assumed, not checked, as the block model of addresses is (`addressing`), and only with it:
 //! - the allocator keeps `GlobalAlloc`'s contract (core `alloc::GlobalAlloc`): it does not touch a
 //!   block once handed out, and the program stays within the block it was handed;
 //! - no pointer into the heap is made from a number but by the allocator handing it out. Rust's
@@ -33,28 +32,15 @@
 //! An allocator handing out memory upward, from its cursor to a higher address, is not the model's:
 //! its stores to the cursor break `CursorMonotone`, and the program is analysed without it.
 //!
-//! References: the heap's region, sbpf `ebpf.rs` (`MM_HEAP_START`); its largest size, agave's
-//! compute budget (`MAX_HEAP_FRAME_BYTES`, 256 KiB); that it starts zeroed, agave
+//! References: the heap's region and its largest size (`memory_map::HEAP_END`); that it starts
+//! zeroed, agave
 //! `program-runtime` (VERIFY: `create_vm!` takes the heap from its memory pool, `mem_pool.rs`,
 //! zero-filled; the SDK allocator's branch for its first allocation relies on it).
 
-pub mod analyse;
-pub mod infer;
-pub mod proof;
-#[cfg(test)]
-mod tests;
-
 use crate::{
-    domain::{value::Value, wrapped::Wrapped},
-    sbpf::{Instr, load_size, memory_map::MM_HEAP_START, store_size},
+    lattice::wrapped::Wrapped,
+    sbpf::{Instr, load_size, memory_map::HEAP_END, store_size},
 };
-
-/// Bytes of the largest heap a transaction may request (agave compute budget
-/// `MAX_HEAP_FRAME_BYTES`).
-pub const MAX_HEAP_BYTES: u64 = 256 * 1024;
-
-/// Where the largest heap ends.
-pub const HEAP_END: u64 = MM_HEAP_START + MAX_HEAP_BYTES;
 
 /// A bump allocator handing out memory downward from the heap's end, its cursor the 8-byte word at
 /// address `cursor` (see the module's documentation).
@@ -76,22 +62,19 @@ impl Allocator {
         (self.cursor + 8, HEAP_END)
     }
 
-    /// The access instruction `i` makes of the cursor, where `value` gives what each register it
-    /// names holds before it: a load or a store of 8 bytes at the cursor's address, the address
-    /// through its register plus its offset that constant; none for any other access, or none.
-    /// The one test of which accesses are the cursor's, for the analysis to model them
-    /// (`interpret::transfer`) and the proof to check them (`proof`).
-    pub(crate) fn access(self, i: &Instr, value: impl Fn(u8) -> Value) -> Option<CursorAccess> {
+    /// The access instruction `i` makes of the cursor, where `address` gives the constant address
+    /// a register it names holds before it, if one: a load or a store of 8 bytes at the cursor's
+    /// address, the address through its register plus its offset; none for any other access, or
+    /// none. The one test of which accesses are the cursor's, for the analysis to model them
+    /// (`interpret::transfer`) and the proof to check them (`analysis::allocator::proof`).
+    pub fn access(self, i: &Instr, address: impl Fn(u8) -> Option<i64>) -> Option<CursorAccess> {
         let (access, through, size) = match (load_size(i.opc), store_size(i.opc)) {
             (Some(size), _) => (CursorAccess::Load, i.src, size),
             (None, Some(size)) => (CursorAccess::Store, i.dst, size),
             (None, None) => return None,
         };
-        let address = value(through)
-            .address()
-            .and_then(|a| a.plus(i64::from(i.off)))
-            .and_then(|a| a.constant());
-        (size == 8 && address == Some(self.cursor as i64)).then_some(access)
+        let at = address(through).and_then(|a| a.checked_add(i64::from(i.off)));
+        (size == 8 && at == Some(self.cursor as i64)).then_some(access)
     }
 }
 

@@ -3,19 +3,21 @@
 //! constants a register holds at a call, resolved through them (`Analysis::constants_at_call`).
 
 use crate::{
-    domain::const_set::ConstSet,
     effects::{
         Effects, MustEffect,
         returns::{Outcome, Returns},
-        summaries::{Function, grown, of_component, settle},
+        summaries::{grown, settle},
     },
     flow::callgraph::{self, CallGraph},
     interpret::{
         entry::{EntryVals, entry_values, merge, resolve},
         function::{FnInfo, analyze_function},
+        observer::Observer,
+        summaries::{Function, of_component},
     },
-    observe::Observer,
-    sbpf::{Call, Calls, Code, Stops, registers::Reg},
+    lattice::const_set::ConstSet,
+    program::code::{Call, Calls, Code, Stops},
+    sbpf::registers::Reg,
     semantics::Semantics,
 };
 use rayon::prelude::*;
@@ -110,7 +112,7 @@ pub fn analyze_range<O: Observer>(
         Call::Internal(t) => Some(*t),
         _ => None,
     }));
-    let graph = callgraph::of_code(code, calls, &entries, semantics);
+    let graph = callgraph::of_code(code, calls, &entries, &|c| semantics.returns(c));
     let (functions, summaries) = analyze_callees_first(code, calls, &graph, semantics, observer);
 
     // Functions reachable from the roots through direct calls.
@@ -164,7 +166,7 @@ fn analyze_callees_first<O: Observer>(
     semantics: &Semantics,
     observer: &(dyn Fn() -> O + Sync),
 ) -> (BTreeMap<usize, FnInfo<O::Facts>>, Summaries) {
-    let stops = graph.stops(calls, semantics);
+    let stops = graph.stops(calls, &|c| semantics.returns(c));
     let (components, callees) = (&graph.components, &graph.callees);
     let mut component_of: FxHashMap<usize, usize> = FxHashMap::default();
     let mut level_of = vec![0; components.len()];

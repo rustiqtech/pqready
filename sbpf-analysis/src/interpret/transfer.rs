@@ -4,26 +4,28 @@
 
 use crate::{
     domain::{
-        const_set::ConstSet,
         facts::{Comparison, Fact, of_and, of_comparison},
-        offset::Offset,
+        frame::Slot,
+        memory::{Len, Memory},
         pointers::Pointers,
         runs::{Held, Run, Runs, forget_bytes, held_by, insert_run},
+        store::{Contents, PartialStore, Word},
         symbolic::{Affine, Base, Block, Def, Ident, Loc, Sym, Term},
         value::{Equalities, Value, added, names_one, offset_in},
-        wrapped::Wrapped,
     },
     effects::{
         Effects, MayEffect,
-        memory::{Len, Memory},
         returns::{Outcome, ResultAt, Returns},
-        store::{Contents, PartialStore, Word},
     },
-    interpret::state::{PerState, Slot, State, forget_from},
-    program::regions::ReadOnly,
+    interpret::state::{PerState, State, forget_from},
+    lattice::{const_set::ConstSet, offset::Offset, wrapped::Wrapped},
+    program::{
+        code::{Call, Code},
+        regions::ReadOnly,
+    },
     sbpf::{
-        self, Call, Code, Instr, OP_AND64_IMM, OP_AND64_REG, OP_LSH64_IMM, OP_MUL64_IMM,
-        OP_OR64_REG, OP_RSH64_IMM, OP_SUB64_REG, OP_XOR64_IMM, OP_XOR64_REG, load_size,
+        self, Instr, OP_AND64_IMM, OP_AND64_REG, OP_LSH64_IMM, OP_MUL64_IMM, OP_OR64_REG,
+        OP_RSH64_IMM, OP_SUB64_REG, OP_XOR64_IMM, OP_XOR64_REG, load_size,
         registers::{R0, R10, Reg},
         store_size,
     },
@@ -403,7 +405,7 @@ pub(super) fn called(
 /// register an instruction sets to a value with no other identity holds the value it computed
 /// (`computed`). A number added to a value moves the numbers it may be as `semantics` takes an
 /// address moved (`Value::moved`, `added`). An and is at most each operand, read unsigned
-/// (`facts::of_and`). Where `semantics` takes an allocator (`heap::Allocator`), the cursor is a
+/// (`facts::of_and`). Where `semantics` takes an allocator (`model::allocator::Allocator`), the cursor is a
 /// location the state follows: a load of it reads what the state says it holds, or else a value
 /// of its own, one of the numbers it may hold (`Allocator::held`), which the cursor then holds;
 /// a store to it is no write to memory a function is given, and hands out the block starting at
@@ -425,7 +427,7 @@ pub(super) fn transfer(
     let mut out = st.clone();
     let computed = |r: Reg| computed(at, r);
     let value = |n: u8| st.operand(n);
-    let cursor = allocator.filter(|a| a.access(i, value).is_some());
+    let cursor = allocator.filter(|a| a.access(i, |n| st.constant_address(n)).is_some());
     // `d` is meaningful where `writable` (r0 to r9) or `fp` (r10, the frame pointer) holds.
     let (d, writable, fp) = match Reg::new(i.dst) {
         Some(R10) => (R10, false, true),

@@ -7,13 +7,8 @@
 //! functions passing their own arguments on to one.
 
 use pqready_schema::Confidence;
-use sbpf_analysis::{
-    domain::closed::{Place, Val},
-    effects::{
-        self, Digest, HashFunction,
-        memory::{Memory, place_at},
-    },
-    observe::snapshots::{AtCall, FnSnapshots, RangeSnapshots},
+use solana_sbpf_analysis::observed::{
+    self, AtCall, Digest, FnSnapshots, HashFunction, Memory, Place, RangeSnapshots, Val, place_at,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -49,7 +44,7 @@ pub fn chain_steps(range: &RangeSnapshots) -> Vec<ChainStep> {
             else {
                 continue;
             };
-            let Some(function) = effects::hashed(range.effects_at(site))
+            let Some(function) = observed::hashed(range.effects_at(site))
                 .find(|&d| states.iter().any(|c| feeds_back_alone(fs, c, body, d)))
                 .map(|d| d.function)
             else {
@@ -171,22 +166,15 @@ pub fn confidence(steps: &[ChainStep]) -> Option<Confidence> {
 mod tests {
     use super::*;
     use Val::{Loaded, Stack, Unknown};
-    use sbpf_analysis::sbpf::registers::*;
-    use sbpf_analysis::{
-        domain::{
-            closed::{
-                Place,
-                Val::{self, Entry},
-            },
-            const_set::ConstSet,
-            offset::Offset,
-            pointers::Pointers,
+    use solana_sbpf_analysis::observed::registers::*;
+    use solana_sbpf_analysis::{
+        Semantics,
+        observed::{
+            AtCall, ConstSet, Effects, FnSnapshots, HashFunction, Offset, Place, Pointers, Store,
+            Val::{self, Entry},
         },
-        effects::{Effects, HashFunction},
-        interpret::{call::RawCall, state::PerState},
-        observe::snapshots::{AtCall, FnSnapshots, Store},
-        sbpf::{Call, Calls, Code},
-        semantics::Semantics,
+        program::{Call, Calls, Code},
+        testing::{PerState, RawCall},
     };
     use std::collections::BTreeSet;
 

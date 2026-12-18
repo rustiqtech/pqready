@@ -1,7 +1,7 @@
 //! What the analysis may take of an address moved by a number (`Addressing`): exactly what the
 //! VM computes, or that it stays in the memory the address points into.
 
-use crate::{domain::wrapped::Wrapped, sbpf::memory_map};
+use crate::{lattice::wrapped::Wrapped, sbpf::memory_map};
 
 /// How an address moved by a number is taken.
 ///
@@ -14,7 +14,7 @@ use crate::{domain::wrapped::Wrapped, sbpf::memory_map};
 /// pointer provenance", POPL 2019). Analyses of executables take the same rule: a value-set
 /// analysis's address is a region and an offset, and arithmetic moves only the offset (Balakrishnan
 /// and Reps, "WYSINWYX", TOPLAS 2010). Offsets past the frame or a register's memory are taken so
-/// already (`domain::offset`); this says how addresses known only by their numbers are.
+/// already (`lattice::offset`); this says how addresses known only by their numbers are.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Addressing {
     /// As the VM computes: the numbers an address moved may be are what modular arithmetic

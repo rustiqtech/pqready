@@ -4,10 +4,13 @@
 //! lowest word of the heap's region the code stores 8 bytes to at a constant address.
 
 use crate::{
-    heap::Allocator,
-    program::regions::ReadOnly,
+    model::allocator::Allocator,
+    program::{
+        code::{Call, Calls, Code},
+        regions::ReadOnly,
+    },
     sbpf::{
-        Call, Calls, Code, OP_LDDW,
+        OP_LDDW,
         memory_map::in_heap,
         registers::{Reg, Regs},
         store_size,
@@ -33,7 +36,7 @@ pub enum NotModelled {
     /// code loads from such data at a constant address is one, which the proof checks as such.
     CursorAddressInData(u64),
     /// An obligation of the proof does not hold at this instruction (address).
-    Unproved(crate::heap::proof::Obligation, u64),
+    Unproved(crate::analysis::allocator::proof::Obligation, u64),
 }
 
 impl fmt::Display for NotModelled {

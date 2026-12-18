@@ -2,24 +2,25 @@
 //! ID comes from.
 //!
 //! An invoke syscall reads the ID from memory its instruction argument points to (see
-//! `semantics`). A function that passes such memory on from its own arguments has
+//! `sbpf_analysis::semantics`). A function that passes such memory on from its own arguments has
 //! the invocation among its effects, so the ID is read where the memory stops being an argument:
 //! at the call in the function that holds it. Where it is still an argument of a function no call
 //! reaches, the ID comes from outside the code: from the program's input, where that function is
 //! the entrypoint and the memory is reached through r1, or from an indirect or external caller.
 
-use crate::{
+use sbpf_analysis::{
     domain::{
         closed::{Place, Val},
-        offset::Offset,
+        memory::{ArgMemory, Memory},
     },
-    effects::{
-        self,
-        memory::{ArgMemory, Memory, Start, keys_at, start_at},
+    effects,
+    lattice::offset::Offset,
+    observe::{
+        memory::{Start, keys_at, start_at},
+        snapshots::{AtCall, RangeSnapshots},
     },
-    observe::snapshots::{AtCall, RangeSnapshots},
-    program::regions::DataRegion,
-    sbpf::{Call, registers::R1},
+    program::{code::Call, regions::DataRegion},
+    sbpf::registers::R1,
 };
 use std::collections::BTreeSet;
 
@@ -139,23 +140,24 @@ fn unknown(c: &AtCall, m: ArgMemory) -> Target {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sbpf::registers::*;
-    use crate::{
+    use sbpf_analysis::sbpf::registers::*;
+    use sbpf_analysis::{
         domain::{
+            call::RawCall,
             closed::{Place, Val},
-            const_set::ConstSet,
-            offset::Offset,
+            memory::{ArgMemory, Len},
             pointers::Pointers,
         },
-        effects::{
-            memory::{ArgMemory, Len},
-            summaries::summaries,
-        },
-        interpret::{call::RawCall, range::analyze_range},
+        interpret::range::analyze_range,
+        lattice::{const_set::ConstSet, offset::Offset},
         observe::snapshots::{FnSnapshots, Snapshots},
-        program::regions::DataRegion,
-        sbpf::{self, Call, Calls, Code, RelocCalls, classify_calls, syscalls::syscall_hash},
-        semantics::Semantics,
+        program::{
+            code::{Call, Calls, Code, RelocCalls},
+            regions::DataRegion,
+        },
+        sbpf::{self, syscalls::syscall_hash},
+        semantics::{Semantics, classify_calls},
+        testing::summaries,
     };
     use std::collections::BTreeMap;
 

@@ -30,7 +30,7 @@
 //! precompile IDs, presence is not use.
 
 use memchr::memmem;
-use sbpf_analysis::program::regions::DataRegion;
+use solana_sbpf_analysis::program::DataRegion;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const WINDOW: usize = 8;
@@ -368,8 +368,8 @@ pub fn weak_signals(imm32s: impl Iterator<Item = i32>, lddw_values: &[i64]) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sbpf_analysis::program::regions::DataRegion;
     use sha2::{Digest, Sha256};
+    use solana_sbpf_analysis::program::DataRegion;
 
     fn sha(vals: &[i64], width: usize, signed: bool) -> String {
         hex::encode(Sha256::digest(pack(vals, width, signed).unwrap()))

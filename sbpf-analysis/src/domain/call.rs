@@ -4,9 +4,9 @@
 use crate::{
     domain::{
         closed::{Place, Val},
+        frame::{Frame, Slot},
         zone::Zone,
     },
-    interpret::state::{Frame, Slot},
     sbpf::registers::{Reg, Regs},
 };
 

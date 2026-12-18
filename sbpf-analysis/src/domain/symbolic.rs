@@ -16,7 +16,7 @@
 use crate::{domain::pointers::Pointers, sbpf::registers::Reg};
 
 /// A location a function's state follows: a register, the 8-byte slot of its own frame at this
-/// offset, or the word an allocator keeps its cursor in (`heap::Allocator`).
+/// offset, or the word an allocator keeps its cursor in (`model::allocator::Allocator`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Loc {
     Reg(Reg),
@@ -118,7 +118,7 @@ impl Var {
 /// following `pointers`, each the 8 bytes at an offset into the memory before (none: where the
 /// register points); the frame pointer on entry; or the start of a block an allocator last handed
 /// out (`Block`), by a store to its cursor or a call yielding it or leaving it in memory
-/// (`heap::Allocator`), which no memory the function reached before then is part of.
+/// (`model::allocator::Allocator`), which no memory the function reached before then is part of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Base {
     Zero,

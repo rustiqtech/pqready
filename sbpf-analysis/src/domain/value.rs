@@ -5,14 +5,11 @@
 use crate::{
     domain::{
         closed::{Place, Val, consts},
-        const_set::ConstSet,
-        join::Merge,
-        offset::Offset,
         symbolic::{Affine, Base, Ident, Sym, Term, Var},
-        wrapped::Wrapped,
         zone::Zone,
     },
-    semantics::addressing::Addressing,
+    lattice::{const_set::ConstSet, join::Merge, offset::Offset, wrapped::Wrapped},
+    model::addressing::Addressing,
 };
 use std::sync::Arc;
 

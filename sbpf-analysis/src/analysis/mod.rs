@@ -1,17 +1,23 @@
-//! A range analysed with the program's allocator (`analyze_range`): once with the model assumed,
-//! its proof checked on the states reached (`proof`); again without it, only where the proof fails
-//! or the model cannot be tried (`infer`).
+//! A range analysed as a program is: under the hypotheses the code justifies, each discharged on
+//! the states the analysis reaches, and again without one where it is not (`analyze_range`). The
+//! one such hypothesis is the program's allocator (`allocator`): once with the model assumed, its
+//! proof checked on the states reached (`allocator::proof`); again without it, only where the
+//! proof fails or the model cannot be tried (`allocator::infer`).
+
+pub mod allocator;
 
 use crate::{
-    heap::{
-        Allocator,
+    analysis::allocator::{
         infer::{self, NotModelled},
         proof::{self, Obligations},
     },
-    interpret::range::{self, Analysis},
-    observe::Observer,
-    sbpf::{Calls, Code},
-    semantics::{Semantics, addressing::Addressing},
+    interpret::{
+        observer::Observer,
+        range::{self, Analysis},
+    },
+    model::{addressing::Addressing, allocator::Allocator},
+    program::code::{Calls, Code},
+    semantics::Semantics,
 };
 use std::collections::BTreeSet;
 use std::fmt;

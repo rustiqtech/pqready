@@ -10,9 +10,8 @@
 //! point, from no function returning.
 
 use crate::{
-    effects,
-    sbpf::{self, Call, Calls, Code, Stops},
-    semantics::Semantics,
+    program::code::{Call, Calls, Code, Stops, successors},
+    sbpf,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeSet;
@@ -36,23 +35,23 @@ pub enum Step {
 }
 
 /// The call graph of the functions entered at `entries` in `code`: at each instruction, a call to
-/// an internal function, a call that never returns (`returns`, by `semantics`), an exit, or a jump
-/// or the next instruction (`sbpf::successors`).
+/// an internal function, a call that never returns (`returns` says which others do), an exit, or a
+/// jump or the next instruction (`program::code::successors`).
 pub fn of_code(
     code: &Code,
     calls: &Calls,
     entries: &BTreeSet<usize>,
-    semantics: &Semantics,
+    returns: &dyn Fn(&Call) -> bool,
 ) -> CallGraph {
     let none_stop = Stops::default();
     walk(entries, &|_, idx, out| {
         if matches!(code.instrs[idx].opc, sbpf::OP_EXIT | sbpf::OP_RETURN) {
             return Step::Exit;
         }
-        sbpf::successors(code, &none_stop, idx, out);
+        successors(code, &none_stop, idx, out);
         match calls.get(&idx) {
             Some(Call::Internal(t)) => Step::Call(*t),
-            Some(call) if !returns(call, semantics) => {
+            Some(call) if !returns(call) => {
                 out.clear();
                 Step::Next
             }
@@ -61,25 +60,15 @@ pub fn of_code(
     })
 }
 
-/// Whether a call other than to an internal function returns, by its effects: a syscall's, by
-/// `semantics`, and for anything not known, that it does.
-fn returns(call: &Call, semantics: &Semantics) -> bool {
-    let effects = match call {
-        Call::Syscall { name, .. } => semantics.syscall_effects(name),
-        _ => effects::unknown(),
-    };
-    effects.must().returns().is_some()
-}
-
 impl CallGraph {
     /// The call instructions among `calls` after which execution does not go on: calls whose callee
-    /// does not return, by `semantics` for those not to an internal function.
-    pub fn stops(&self, calls: &Calls, semantics: &Semantics) -> Stops {
+    /// does not return, as `returns` says of those not to an internal function.
+    pub fn stops(&self, calls: &Calls, returns: &dyn Fn(&Call) -> bool) -> Stops {
         calls
             .iter()
             .filter(|(_, call)| match call {
                 Call::Internal(t) => !self.returning.contains(t),
-                call => !returns(call, semantics),
+                call => !returns(call),
             })
             .map(|(&idx, _)| idx)
             .collect()
@@ -230,7 +219,7 @@ pub fn walk(
 
 /// The components of the call graph `callees` between `nodes`, callees before their callers, each
 /// with whether it is a cycle: as `walk` finds them, for a graph given rather than code.
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub fn components(
     nodes: &BTreeSet<usize>,
     callees: &FxHashMap<usize, Vec<usize>>,
@@ -264,7 +253,11 @@ pub fn components(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sbpf::{self, Code, RelocCalls, classify_calls, syscalls::syscall_hash};
+    use crate::{
+        program::code::{Code, RelocCalls},
+        sbpf::{self, syscalls::syscall_hash},
+        semantics::{Semantics, classify_calls},
+    };
 
     #[test]
     fn components_come_callee_first() {
@@ -310,13 +303,13 @@ mod tests {
         let code = Code::decode(&prog.concat(), 0, 0);
         let semantics = Semantics::agave_default();
         let calls = classify_calls(&code, &RelocCalls::default(), &semantics);
-        let graph = of_code(
-            &code,
-            &calls,
-            &entries.iter().copied().collect(),
-            &semantics,
-        );
-        let stops = graph.stops(&calls, &semantics).into_iter().collect();
+        let graph = of_code(&code, &calls, &entries.iter().copied().collect(), &|c| {
+            semantics.returns(c)
+        });
+        let stops = graph
+            .stops(&calls, &|c| semantics.returns(c))
+            .into_iter()
+            .collect();
         (graph, stops)
     }
 

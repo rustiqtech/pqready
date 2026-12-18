@@ -19,7 +19,7 @@ pub fn entry_at(regions: &[DataRegion<'_>], a: u64) -> Option<[u8; 32]> {
 }
 
 /// The data the VM maps read-only with a program's code, owned, so that the code can carry it
-/// (`sbpf::Code::read_only`): the loader rejects writable sections and maps the rest as one
+/// (`program::code::Code::read_only`): the loader rejects writable sections and maps the rest as one
 /// read-only region (sbpf `elf.rs`: `WritableSectionNotSupported`, `get_ro_region`), so a load from
 /// a constant address in it reads what the ELF holds there, which no write changes.
 #[derive(Clone, Debug, Default)]

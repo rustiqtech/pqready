@@ -2,11 +2,13 @@
 //! every return, or by the result that tells its returns apart.
 
 use crate::{
-    domain::{const_set::ConstSet, symbolic::Block, value::MAX_SET},
-    effects::{
+    domain::{
         memory::{ArgMemory, Len},
         store::{Contents, PartialStore, Word, met},
+        symbolic::Block,
+        value::MAX_SET,
     },
+    lattice::const_set::ConstSet,
     sbpf::registers::Reg,
 };
 use std::collections::{BTreeMap, BTreeSet};

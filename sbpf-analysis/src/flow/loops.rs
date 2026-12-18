@@ -125,7 +125,8 @@ mod tests {
     use super::*;
     use crate::{
         flow::blocks,
-        sbpf::{self, Code, Stops},
+        program::code::{Code, Stops},
+        sbpf,
     };
 
     fn instr(opc: u8, dst: u8, off: i16, imm: i32) -> [u8; 8] {

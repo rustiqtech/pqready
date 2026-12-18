@@ -923,8 +923,6 @@ dependencies = [
  "bs58",
  "clap",
  "csv",
- "curve25519-dalek",
- "flate2",
  "goblin",
  "hex",
  "imbl",
@@ -934,11 +932,11 @@ dependencies = [
  "pqready-schema",
  "rayon",
  "reqwest",
- "sbpf-analysis",
  "serde",
  "serde_json",
  "sha2",
  "smallvec",
+ "solana-sbpf-analysis",
  "zstd",
 ]
 
@@ -1221,7 +1219,6 @@ name = "sbpf-analysis"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bs58",
  "goblin",
  "imbl",
  "rayon",
@@ -1353,6 +1350,22 @@ checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "solana-sbpf-analysis"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "bs58",
+ "curve25519-dalek",
+ "flate2",
+ "hex",
+ "memchr",
+ "sbpf-analysis",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

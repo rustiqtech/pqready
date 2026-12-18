@@ -3,14 +3,12 @@
 
 use crate::{
     domain::{
-        const_set::ConstSet,
-        offset::Offset,
+        memory::{ArgMemory, ArgStart, Len},
         pointers::Pointers,
         symbolic::{Affine, Base, Block, Ident, Term},
         value::{MAX_SET, Value},
-        wrapped::Wrapped,
     },
-    effects::memory::{ArgMemory, ArgStart, Len},
+    lattice::{const_set::ConstSet, offset::Offset, wrapped::Wrapped},
     sbpf::{memory_map, registers::Reg},
 };
 use imbl::OrdMap;

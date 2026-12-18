@@ -4,7 +4,7 @@
 
 use crate::{
     flow::loops,
-    sbpf::{self, Code, Stops},
+    program::code::{Code, Stops, successors},
 };
 use rustc_hash::FxHashMap;
 use std::collections::BTreeSet;
@@ -45,7 +45,7 @@ pub fn blocks(
         if succs.contains_key(&i) {
             continue;
         }
-        sbpf::successors(code, stops, i, &mut out);
+        successors(code, stops, i, &mut out);
         for &n in &out {
             *preds.entry(n).or_default() += 1;
             work.push(n);
@@ -101,7 +101,7 @@ pub fn blocks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sbpf::{Code, Stops};
+    use crate::program::code::{Code, Stops};
 
     /// Instructions from 8-byte encodings: opcode, registers, offset.
     fn code(instrs: &[(u8, i16)]) -> Code {
