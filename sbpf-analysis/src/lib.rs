@@ -11,6 +11,8 @@
 //! - `interpret`: the abstract interpreter, function by function, callees first;
 //! - `effects`: what a function does, as its callers see it;
 //! - `semantics`: the runtime's syscalls and what they do, given to the analysis;
+//! - `heap`: the program's allocator, determined and proved for each program, and the analysis run
+//!   with it;
 //! - `observe`: what rules see: each state before each instruction, through an observer;
 //! - `solana`: facts about Solana programs over these: the programs a program invokes.
 //!
@@ -21,6 +23,7 @@
 pub mod domain;
 pub mod effects;
 pub mod flow;
+pub mod heap;
 pub mod interpret;
 pub mod observe;
 pub mod program;

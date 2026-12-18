@@ -5,31 +5,32 @@
 use crate::{
     domain::{
         const_set::ConstSet,
-        facts::{Comparison, Fact, of_comparison},
+        facts::{Comparison, Fact, of_and, of_comparison},
         offset::Offset,
         pointers::Pointers,
         runs::{Held, Run, Runs, forget_bytes, held_by, insert_run},
-        symbolic::{Affine, Base, Def, Ident, Loc, Sym, Term},
+        symbolic::{Affine, Base, Block, Def, Ident, Loc, Sym, Term},
         value::{Equalities, Value, added, names_one, offset_in},
         wrapped::Wrapped,
     },
     effects::{
         Effects, MayEffect,
         memory::{Len, Memory},
-        returns::{ResultAt, Returns},
+        returns::{Outcome, ResultAt, Returns},
         store::{Contents, PartialStore, Word},
     },
     interpret::state::{PerState, Slot, State, forget_from},
     program::regions::ReadOnly,
     sbpf::{
-        self, Call, Code, Instr, OP_AND64_IMM, OP_LSH64_IMM, OP_MUL64_IMM, OP_OR64_REG,
-        OP_RSH64_IMM, OP_SUB64_REG, OP_XOR64_IMM, OP_XOR64_REG, load_size,
+        self, Call, Code, Instr, OP_AND64_IMM, OP_AND64_REG, OP_LSH64_IMM, OP_MUL64_IMM,
+        OP_OR64_REG, OP_RSH64_IMM, OP_SUB64_REG, OP_XOR64_IMM, OP_XOR64_REG, load_size,
         registers::{R0, R10, Reg},
         store_size,
     },
-    semantics::addressing::Addressing,
+    semantics::Semantics,
 };
 use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Forget what a call may write, from its callee's `effects` (see `MayEffect::written`) with what it
@@ -39,8 +40,11 @@ use std::sync::Arc;
 /// behind a pointer, everything from each frame address it is given, and every run; through a
 /// register at offsets with no lower bound, everything from where the register points. A write
 /// through an address neither in the frame nor in memory reached from a register may be into any
-/// argument's memory, as may a write outside the stack, which reaches no frame.
+/// argument's memory, as may a write outside the stack, which reaches no frame; one into a block
+/// the caller was handed, only what such a block may be (`State::forget_fresh_write`). The
+/// allocator's cursor is forgotten at every call: the callee may allocate.
 pub(super) fn call_forgets(out: &mut State, effects: &Effects, st: &State) {
+    out.cursor = None;
     let written = || effects.may().filter_map(MayEffect::written);
     let address = |r: Reg| st.regs[r].address();
     let anywhere = |m: &Memory| match m {
@@ -84,6 +88,9 @@ pub(super) fn call_forgets(out: &mut State, effects: &Effects, st: &State) {
                 let bytes = (offset_in(a, &st.zone) + offset).bytes(len);
                 forget_bytes(&mut out.store, &st.zone, a.base, bytes);
             }
+            Some(a) if matches!(a.base, Base::Fresh(_)) && m.pointers.is_none() => {
+                out.forget_fresh_write()
+            }
             _ => out.store = Runs::default(),
         }
     }
@@ -104,7 +111,7 @@ pub(super) fn caller_address(
         at = match word.base {
             Base::Frame => st.slot(word)?.address()?,
             Base::Arg { .. } => Ident::Loaded(word, 8).as_address()?,
-            Base::Zero => return None,
+            Base::Zero | Base::Fresh(_) => return None,
         };
     }
     at.plus(offset)
@@ -122,9 +129,9 @@ pub(super) struct Returned {
 }
 
 /// What a callee returning with partial store `returned` leaves its caller, whose state just before
-/// the call is `st`. Each run opens in the caller's terms: where it is, through the caller's
-/// registers (`caller_address`); its length, fixed, or what the register it is taken from holds
-/// at the call; a copy's source likewise, the value on entry to the callee being the caller's at
+/// the call is `st`, naming the blocks the callee hands out as `named` does. Each run opens in the
+/// caller's terms: where it is, through the caller's registers (`caller_address`); its length,
+/// fixed, or what the register it is taken from holds at the call; a copy's source likewise, the value on entry to the callee being the caller's at
 /// the call. In the caller's frame, unit by unit and of a known length: constants, each unit a
 /// slot, a word as the caller reads it (`word_at_call`), or what a load of the memory copied reads
 /// (`State::load`), word by word; slots past the VM's stack (`STACK_SIZE`) cannot be.
@@ -140,6 +147,7 @@ pub(super) struct Returned {
 pub(super) fn returned_with(
     returned: &PartialStore,
     st: &State,
+    named: &BTreeMap<Block, Block>,
     read_only: &ReadOnly,
     off_stack: bool,
 ) -> Returned {
@@ -183,7 +191,7 @@ pub(super) fn returned_with(
         let unit = |j: i64| -> Option<Value> {
             match contents {
                 Contents::Constant { values, .. } => Some(Value::one_of(values.clone())),
-                Contents::Word(word) => Some(word_at_call(word, st)),
+                Contents::Word(word) => Some(word_at_call(word, st, named)),
                 Contents::CopyOf(_) => Some(loaded(st, read_only, source?.plus(j)?, 8)),
             }
         };
@@ -206,7 +214,7 @@ pub(super) fn returned_with(
                     },
                 }),
                 (Contents::Word(word), _) => {
-                    if let Some(held) = held_by(&word_at_call(word, st), 8) {
+                    if let Some(held) = held_by(&word_at_call(word, st, named), 8) {
                         out.runs.push(Run {
                             start: to,
                             len,
@@ -245,28 +253,13 @@ pub(super) fn returned_with(
     out
 }
 
-/// The value word `word`, a callee's, is in its caller, whose state just before the call is `st`:
-/// what the caller passed in the register it names, plus the offset, where it names one and no
-/// numbers; else one of the numbers, or of those the registers it names may be plus the offsets.
-fn word_at_call(word: &Word, st: &State) -> Value {
-    let given = |&(reg, k): &(Reg, i64)| st.regs[reg].plus(k);
-    let only = word.given.iter().next().filter(|_| word.given.len() == 1);
-    match (word.numbers, only) {
-        (None, Some(one)) => given(one),
-        (numbers, _) => {
-            let within = word
-                .given
-                .iter()
-                .map(|g| given(g).bounds())
-                .chain(numbers)
-                .reduce(Wrapped::hull)
-                .unwrap_or(Wrapped::ALL);
-            Value {
-                within,
-                ..Value::default()
-            }
-        }
-    }
+/// The value word `word`, a callee's, is in its caller, whose state just before the call is `st`
+/// (`Word::read`): what a register held on entry is what the caller passed in it, and a block the
+/// callee handed out is the caller's as `named` names it.
+fn word_at_call(word: &Word, st: &State, named: &BTreeMap<Block, Block>) -> Value {
+    let passed = |reg: Reg, k| st.regs[reg].plus(k);
+    word.read(passed, |b| named.get(&b).copied())
+        .unwrap_or_default()
 }
 
 /// What a load of `size` bytes at address `a` reads, in `st`: at a constant address in data the VM
@@ -295,8 +288,11 @@ pub(super) fn computed(at: usize, r: Reg) -> Option<Ident> {
 /// the states allow (`States::add`). What the callee may write is forgotten first (`call_forgets`).
 /// The VM hands a syscall r1 to r5 by value and sets only r0. After an internal call, r0 to r5 are
 /// what the callee left; r6 to r9 and r10 are restored (sbpf interpreter: `push_frame` and `EXIT`).
-/// r0 is the value the call computed, one of the numbers the callee returns
-/// (`MustEffects::r0_within`), but where it is the result's constant.
+/// r0 is what the callee yields then, as the caller reads it (`word_at_call`), but where it is the
+/// result's constant; the value the call computed where nothing names it, of the numbers it may
+/// be. Each block the callee hands out, yielded or left in memory, is a block of the call's, one
+/// for each of the callee's (`Block::nth`), so that two blocks are never taken for one; a call
+/// handing out blocks hands out new ones each time it is made (`State::reallocated`).
 pub(super) fn called(
     at: usize,
     st: &State,
@@ -304,44 +300,66 @@ pub(super) fn called(
     callee: &Effects,
     read_only: &ReadOnly,
 ) -> PerState<State> {
-    let empty = PartialStore::new();
+    let nothing = Outcome::default();
     let mut constants = ConstSet::new();
-    let (result, cases): (Option<ResultAt>, Vec<(Option<i64>, &PartialStore)>) =
+    let (result, cases): (Option<ResultAt>, Vec<(Option<i64>, &Outcome)>) =
         match callee.must().returns() {
-            None => (None, vec![(None, &empty)]),
-            Some(Returns::Always(store)) => (None, vec![(None, store)]),
+            None => (None, vec![(None, &nothing)]),
+            Some(Returns::Always(outcome)) => (None, vec![(None, outcome)]),
             Some(Returns::By {
                 result,
                 cases,
                 otherwise,
             }) => {
-                let each = cases.iter().map(|(&c, store)| (Some(c), store));
+                let each = cases.iter().map(|(&c, outcome)| (Some(c), outcome));
                 constants = cases.keys().copied().collect();
-                let rest = otherwise.iter().map(|store| (None, store));
+                let rest = otherwise.iter().map(|outcome| (None, outcome));
                 (Some(*result), each.chain(rest).collect())
             }
         };
     let off_stack = callee.may().any(|e| e.written() == Some(Memory::OffStack));
     let mut forgotten = st.clone();
     call_forgets(&mut forgotten, callee, st);
+    let site = at as u32;
+    let handed: BTreeSet<Block> = cases.iter().flat_map(|(_, o)| o.blocks()).collect();
+    let named: BTreeMap<Block, Block> = handed
+        .into_iter()
+        .zip(0..)
+        .map(|(block, nth)| (block, Block { site, nth }))
+        .collect();
+    if !named.is_empty() {
+        forgotten.reallocated(site);
+    }
     match call {
         Some(Call::Syscall { .. }) => {}
         _ => {
             Reg::changed_by_internal_call().for_each(|r| forgotten.regs_mut()[r] = Value::default())
         }
     }
-    forgotten.regs_mut()[R0] = Value {
-        ident: computed(at, R0),
-        within: callee.must().r0_within(),
-        ..Value::default()
-    };
+    let computed = Ident::Affine(Affine::sym(Sym {
+        at: Def::Computed(site),
+        loc: Loc::Reg(R0),
+        earlier: false,
+    }));
     cases
         .into_iter()
-        .map(|(constant, store)| {
+        .map(|(constant, outcome)| {
             let mut out = forgotten.clone();
+            let yielded = outcome
+                .yields
+                .as_ref()
+                .map_or_else(Value::default, |word| word_at_call(word, st, &named));
+            out.regs_mut()[R0] = match yielded.ident {
+                Some(_) => yielded,
+                None => Value {
+                    ident: Some(computed),
+                    ..yielded
+                },
+            };
+            let store = &outcome.store;
             let returned = match store.is_empty() {
                 true => Returned::default(),
-                false => returned_with(store, st, read_only, off_stack),
+                false => returned_with(store, st, &named, read_only, off_stack),
             };
             for (slot, v) in returned.slots {
                 let a = Affine::of(Base::Frame)
@@ -383,8 +401,13 @@ pub(super) fn called(
 /// The states after instruction `i`, at index `at`, from `st` before it: one, but after a call
 /// (`called`). If `i` is a call, `call` is what it calls, and `callee` that callee's effects. A
 /// register an instruction sets to a value with no other identity holds the value it computed
-/// (`computed`). A number added to a value moves the numbers it may be as `addressing` takes an
-/// address moved (`Value::moved`, `added`).
+/// (`computed`). A number added to a value moves the numbers it may be as `semantics` takes an
+/// address moved (`Value::moved`, `added`). An and is at most each operand, read unsigned
+/// (`facts::of_and`). Where `semantics` takes an allocator (`heap::Allocator`), the cursor is a
+/// location the state follows: a load of it reads what the state says it holds, or else a value
+/// of its own, one of the numbers it may hold (`Allocator::held`), which the cursor then holds;
+/// a store to it is no write to memory a function is given, and hands out the block starting at
+/// the value stored (`State::handed_out`).
 pub(super) fn transfer(
     at: usize,
     i: &Instr,
@@ -392,16 +415,17 @@ pub(super) fn transfer(
     code: &Code,
     call: Option<&Call>,
     callee: &Effects,
-    addressing: Addressing,
+    semantics: &Semantics,
 ) -> PerState<State> {
+    let (addressing, allocator) = (semantics.addressing, semantics.allocator);
     if matches!(i.opc, sbpf::OP_CALL | sbpf::OP_CALLX) {
         return called(at, st, call, callee, &code.read_only);
     }
     let model_alu = code.model_alu;
     let mut out = st.clone();
     let computed = |r: Reg| computed(at, r);
-    // Registers an instruction names but that do not exist hold nothing known.
-    let value = |n: u8| Reg::new(n).map_or(Value::default(), |r| st.regs[r].clone());
+    let value = |n: u8| st.operand(n);
+    let cursor = allocator.filter(|a| a.access(i, value).is_some());
     // `d` is meaningful where `writable` (r0 to r9) or `fp` (r10, the frame pointer) holds.
     let (d, writable, fp) = match Reg::new(i.dst) {
         Some(R10) => (R10, false, true),
@@ -467,7 +491,17 @@ pub(super) fn transfer(
                 _ => Equalities::default(),
             };
             let within = match opc {
-                OP_AND64_IMM => Wrapped::from_to(0, i64::from(i.imm) as u64),
+                OP_AND64_IMM => match rounding_down(i64::from(i.imm)) {
+                    // Rounding down is monotone: the operand's ends, rounded down.
+                    Some(_) => match st.regs[d].bounds().bounds() {
+                        (lo, hi) if lo <= hi => {
+                            let mask = i64::from(i.imm) as u64;
+                            Wrapped::from_to(lo & mask, hi & mask)
+                        }
+                        _ => Wrapped::ALL,
+                    },
+                    None => Wrapped::from_to(0, i64::from(i.imm) as u64),
+                },
                 OP_RSH64_IMM if (1..64).contains(&i.imm) => Wrapped::from_to(0, u64::MAX >> i.imm),
                 _ => Wrapped::ALL,
             };
@@ -477,11 +511,13 @@ pub(super) fn transfer(
                 _ => None,
             };
             out.regs_mut()[d] = match (opc, factor) {
+                // A difference naming no single number is a number of its own (`computed`).
                 (OP_SUB64_REG, _) => Value {
                     ident: st.regs[d]
                         .affine()
                         .zip(value(i.src).affine())
                         .and_then(|(a, b)| Affine::subtracted(a, b))
+                        .filter(|a| a.base != Base::Zero || a.term != Term::Unknown)
                         .map(Ident::Affine),
                     ..Value::default()
                 },
@@ -505,15 +541,18 @@ pub(super) fn transfer(
         }
         opc if sbpf::is_store(opc) => match store_size(opc).filter(|_| model_alu) {
             Some(size) => {
-                let stored = if sbpf::stores_register(opc) {
-                    value(i.src)
-                } else {
-                    Value::number(i64::from(i.imm))
-                };
-                let at = value(i.dst)
+                let stored = st.stored(i);
+                let to = value(i.dst)
                     .address()
                     .and_then(|a| a.plus(i64::from(i.off)));
-                out.store(at, size, stored);
+                match cursor {
+                    Some(_) => {
+                        let holding = Reg::new(i.src).filter(|_| sbpf::stores_register(opc));
+                        out.cursor = Some(stored.clone());
+                        out.handed_out(at, &stored, holding);
+                    }
+                    None => out.store(to, size, stored),
+                }
             }
             None => out.store = Runs::default(),
         },
@@ -521,11 +560,34 @@ pub(super) fn transfer(
             && model_alu
             && let Some(size) = load_size(opc) =>
         {
-            let at = value(i.src)
+            let from = value(i.src)
                 .address()
                 .and_then(|a| a.plus(i64::from(i.off)));
-            out.regs_mut()[d] =
-                at.map_or(Value::default(), |a| loaded(st, &code.read_only, a, size));
+            out.regs_mut()[d] = match (cursor, from) {
+                (Some(allocator), _) => match &st.cursor {
+                    Some(held) => held.clone(),
+                    None => {
+                        let held = Value {
+                            ident: computed(d),
+                            within: allocator.held(),
+                            ..Value::default()
+                        };
+                        // The zone bounds it as its numbers are, none past `i64::MAX`.
+                        let (lo, hi) = allocator.held().bounds();
+                        if let Some(a) = held.affine() {
+                            let lowest = Fact::less_eq(Affine::number(lo as i64), a, 0);
+                            let highest = Fact::less_eq(a, Affine::number(hi as i64), 0);
+                            if out.assume(&lowest).and(out.assume(&highest)).is_none() {
+                                return PerState::new();
+                            }
+                        }
+                        out.cursor = Some(held.clone());
+                        held
+                    }
+                },
+                (None, Some(a)) => loaded(st, &code.read_only, a, size),
+                (None, None) => Value::default(),
+            };
         }
         _ if writable => out.regs_mut()[d] = Value::default(),
         _ => {}
@@ -535,7 +597,34 @@ pub(super) fn transfer(
     if writable && sets_register && out.regs[d].ident.is_none() {
         out.regs_mut()[d].ident = computed(d);
     }
+    if writable && model_alu && matches!(i.opc, OP_AND64_IMM | OP_AND64_REG) {
+        let mask = match i.opc {
+            OP_AND64_IMM => Value::number(i64::from(i.imm)),
+            _ => value(i.src),
+        };
+        let result = out.regs[d].clone();
+        let mut facts = of_and(&result, [&st.regs[d], &mask], &st.zone);
+        // Rounding down by `step` moves the operand down by less than `step`.
+        let step = (i.opc == OP_AND64_IMM)
+            .then(|| rounding_down(i64::from(i.imm)))
+            .flatten();
+        if let (Some(step), Some(x), Some(r)) = (step, st.regs[d].affine(), result.affine()) {
+            facts.push(Fact::less_eq(x, r, step - 1));
+        }
+        for fact in facts {
+            if out.assume(&fact).is_none() {
+                return PerState::new();
+            }
+        }
+    }
     smallvec::smallvec![out]
+}
+
+/// The step an and with `mask` rounds down to, where it does: a mask of the high bits only, from
+/// some bit up, is `-step` for `step` a power of two.
+fn rounding_down(mask: i64) -> Option<i64> {
+    let step = mask.checked_neg()?;
+    (step > 0 && step.count_ones() == 1).then_some(step)
 }
 
 /// The values equal where `a ^ b` is zero: `a` and `b`, where one is loaded and the other a value
@@ -573,7 +662,7 @@ pub(super) fn refined<'a>(st: &'a State, i: &Instr, taken: bool) -> Option<Cow<'
         return Some(Cow::Borrowed(st));
     }
     let registers = i.opc & 0x08 != 0;
-    let value = |n: u8| Reg::new(n).map_or(Value::default(), |r| st.regs[r].clone());
+    let value = |n: u8| st.operand(n);
     let (left, right) = match registers {
         true => (value(i.dst), value(i.src)),
         false => (value(i.dst), Value::number(i64::from(i.imm))),

@@ -284,6 +284,9 @@ pub const OP_OR64_REG: u8 = 0x4f;
 /// `and64` with an immediate.
 pub const OP_AND64_IMM: u8 = 0x57;
 
+/// `and64` with a register.
+pub const OP_AND64_REG: u8 = 0x5f;
+
 /// `rsh64` (logical) by an immediate.
 pub const OP_RSH64_IMM: u8 = 0x77;
 

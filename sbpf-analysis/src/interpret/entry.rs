@@ -25,8 +25,9 @@ pub fn resolve(v: &Val, ev: &EntryVals) -> Option<ConstSet> {
         // An argument plus an offset could resolve to the callers' constants plus the offset.
         // Left unresolved for now, so that existing results do not change.
         Val::Entry(..) => None,
-        // A stack address is not a constant: it depends on where the frame is.
-        Val::Stack(_) | Val::Loaded(..) | Val::Within(_) | Val::Unknown => None,
+        // A stack address is not a constant: it depends on where the frame is; nor is an address
+        // in a block handed out.
+        Val::Stack(_) | Val::Fresh(_) | Val::Loaded(..) | Val::Within(_) | Val::Unknown => None,
     }
 }
 

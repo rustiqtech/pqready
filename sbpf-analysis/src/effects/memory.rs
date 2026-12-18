@@ -167,15 +167,15 @@ impl ArgMemory {
     /// This memory, a callee's, as the calling function sees it, where only the address matters,
     /// not what the memory holds when the call is made: memory written, or the descriptors of
     /// memory hashed. As `through_call`, but a copy in the caller's frame is not the memory copied,
-    /// and memory not told apart may be told outside the stack, as `addressing` takes addresses
-    /// moved (`located`).
+    /// a block the caller was handed is its own, as its frame is, and memory not told apart may be
+    /// told outside the stack, as `addressing` takes addresses moved (`located`).
     pub(super) fn located_through(self, c: &RawCall, addressing: Addressing) -> Option<Memory> {
         let len = self.len.through_call(c);
         let Some((held, pointers)) = self.followed(c) else {
             return Some(Memory::Unknown);
         };
         match (&held, pointers.is_none()) {
-            (Val::Stack(_) | Val::Consts(_), true) => None,
+            (Val::Stack(_) | Val::Consts(_) | Val::Fresh(_), true) => None,
             _ => Some(located(&held, pointers, self.offset, len, addressing)),
         }
     }

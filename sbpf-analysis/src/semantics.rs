@@ -11,11 +11,12 @@ use crate::{
     effects::{
         Digest, Effects, HashFunction, MayEffect, MustEffect, WRITES_UNKNOWN,
         memory::{ArgMemory, ArgStart, Len, Memory},
-        returns::{ResultAt, Returns},
+        returns::{Outcome, ResultAt, Returns},
         store::{Contents, PartialStore},
         summaries::settle,
         unknown,
     },
+    heap::Allocator,
     sbpf::{
         registers::{R1, R2, R3, R4},
         syscalls::syscall_hash,
@@ -95,8 +96,9 @@ const AGAVE_SYSCALLS: &[&str] = &[
     "sol_remaining_compute_units",
 ];
 
-/// The runtime as the analysis sees it: its syscalls, and what each of them does; and how it takes
-/// an address moved by a number.
+/// The runtime as the analysis sees it: its syscalls, and what each of them does; how it takes an
+/// address moved by a number; and the program's allocator, where the analysis takes one
+/// (`heap::Allocator`).
 #[derive(Debug, Clone)]
 pub struct Semantics {
     /// Each syscall's name, by the hash a static call names it by (`sbpf::syscalls::syscall_hash`).
@@ -104,11 +106,12 @@ pub struct Semantics {
     /// The effects of the syscalls whose effects are known, by name.
     effects: FxHashMap<String, Effects>,
     pub addressing: Addressing,
+    pub allocator: Option<Allocator>,
 }
 
 impl Semantics {
     /// Agave's syscalls (`AGAVE_SYSCALLS`), with the effects of those whose effects are known
-    /// (`agave_effects`); addresses taken exactly (`Addressing::Exact`).
+    /// (`agave_effects`); addresses taken exactly (`Addressing::Exact`); no allocator.
     pub fn agave_default() -> Semantics {
         Semantics {
             names: AGAVE_SYSCALLS
@@ -117,12 +120,18 @@ impl Semantics {
                 .collect(),
             effects: agave_effects(),
             addressing: Addressing::Exact,
+            allocator: None,
         }
     }
 
     /// These semantics, taking addresses moved as `addressing` says.
     pub fn with_addressing(self, addressing: Addressing) -> Semantics {
         Semantics { addressing, ..self }
+    }
+
+    /// These semantics, with the program's allocator `allocator`, or none.
+    pub fn with_allocator(self, allocator: Option<Allocator>) -> Semantics {
+        Semantics { allocator, ..self }
     }
 
     /// These semantics, with the syscall `name`, doing `effects`, settled (`summaries::settle`),
@@ -230,8 +239,8 @@ fn agave_effects() -> FxHashMap<String, Effects> {
     let copied = PartialStore::unit(from_start(R1, Len::Reg(R3)), Contents::CopyOf(r2));
     let compared = Returns::By {
         result: ResultAt::Memory(from_start(R4, Len::Fixed(4))),
-        cases: BTreeMap::from([(0, copied.clone())]),
-        otherwise: Some(PartialStore::new()),
+        cases: BTreeMap::from([(0, Outcome::holding(copied.clone()))]),
+        otherwise: Some(Outcome::default()),
     };
     let returning = hashes
         .into_iter()
@@ -240,9 +249,9 @@ fn agave_effects() -> FxHashMap<String, Effects> {
         .chain(others)
         .map(|(name, may)| {
             let returns = match name {
-                "sol_memcpy_" | "sol_memmove_" => Returns::Always(copied.clone()),
+                "sol_memcpy_" | "sol_memmove_" => Returns::Always(Outcome::holding(copied.clone())),
                 "sol_memcmp_" => compared.clone(),
-                _ => Returns::Always(PartialStore::new()),
+                _ => Returns::Always(Outcome::default()),
             };
             let mut effects: Effects = may.into_iter().collect();
             effects.insert(MustEffect::Returns(returns));

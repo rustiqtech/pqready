@@ -9,7 +9,6 @@ use crate::{
         runs::Runs,
         symbolic::{Affine, Base, Ident},
         value::Value,
-        wrapped::Wrapped,
         zone::Zone,
     },
     effects::{
@@ -27,7 +26,7 @@ use crate::{
     observe::{Observer, StateView},
     sbpf::{
         self, Call, Calls, Code, Stops,
-        registers::{R0, R10, Reg, Regs},
+        registers::{R10, Reg, Regs},
         store_size,
     },
     semantics::Semantics,
@@ -47,12 +46,9 @@ pub struct FnInfo<F> {
     pub calls: BTreeMap<usize, PerState<RawCall>>,
     /// Natural loops: header and body.
     pub loops: BTreeMap<usize, BTreeSet<usize>>,
-    /// What memory it is given holds at its exits, by the result it returns where that tells them
-    /// apart (see `effects::Returns`); none where it has none.
+    /// What it yields and what memory it is given holds at its exits, by the result it returns
+    /// where that tells them apart (see `effects::Returns`); none where it has none.
     pub returns: Option<Returns>,
-    /// The numbers `r0` may be at its exits, read unsigned (`Value::bounds`); none where it has
-    /// none.
-    pub r0_within: Option<Wrapped>,
     /// The memory it compares on some path to an exit, or to a call that does not return
     /// (`State::compared_memory`).
     pub compared: BTreeSet<ArgMemory>,
@@ -73,6 +69,7 @@ pub(super) fn entry_state() -> State {
         frame: OrdMap::new(),
         store: Runs::default(),
         compared: Runs::default(),
+        cursor: None,
         zone: Zone::default(),
     }
 }
@@ -151,7 +148,7 @@ pub fn analyze_function<'a, O: Observer>(
             code,
             call,
             effects_at(call, semantics, internal),
-            semantics.addressing,
+            semantics,
         )
     };
     // A call returning by cases ends a block, as its states are kept apart as a jump's edges are.
@@ -169,7 +166,6 @@ pub fn analyze_function<'a, O: Observer>(
     let mut written = BTreeSet::new();
     let mut compared = BTreeSet::new();
     let mut exits = Vec::new();
-    let mut r0_within: Option<Wrapped> = None;
     for (b, block) in cfg.blocks.iter().enumerate() {
         let instrs = &block.instrs;
         for start in state[b].0.iter() {
@@ -191,8 +187,6 @@ pub fn analyze_function<'a, O: Observer>(
                     let returns = matches!(i.opc, sbpf::OP_EXIT | sbpf::OP_RETURN);
                     if returns {
                         exits.push(st.exit());
-                        let here = st.regs[R0].bounds();
-                        r0_within = Some(r0_within.map_or(here, |kept| kept.hull(here)));
                     }
                     if returns || stops.contains(&idx) {
                         compared.extend(st.compared_memory());
@@ -210,7 +204,6 @@ pub fn analyze_function<'a, O: Observer>(
         loops: loops::natural_loops(&cfg),
         // By the result that tells exits apart, if one does (`effects::Returns::of_exits`).
         returns: Returns::of_exits(&exits),
-        r0_within,
         body_effects: body_effects(&compared, &written, code.model_alu),
         compared,
     }

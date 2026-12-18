@@ -8,10 +8,8 @@ use crate::{
         facts::{Fact, entails},
         join::Merge,
         offset::Offset,
-        pointers::Pointers,
         symbolic::{Affine, Base, Ident, Sym, Term},
         value::{MAX_SET, Value, part_of},
-        wrapped::Wrapped,
         zone::{Zone, hull},
     },
     effects::{
@@ -66,9 +64,7 @@ impl Held {
     fn word(&self) -> Option<Word> {
         match self {
             Held::Word(word) => Some(word.clone()),
-            Held::Constant { width: 8, values } => {
-                Wrapped::holding(values.iter().copied()).map(Word::numbers)
-            }
+            Held::Constant { width: 8, values } => Word::of_constants(values),
             _ => None,
         }
     }
@@ -288,7 +284,12 @@ pub(crate) fn held_at(runs: &Runs, zone: &Zone, at: Affine, size: u8) -> Option<
             Held::Word(word) => {
                 let whole = into.constant() == Some(0) && size == 8;
                 whole.then_some(())?;
-                word_value(word)
+                // In the function's own terms: a register's value on entry, its own blocks.
+                let entry = |reg, k| {
+                    let at = Affine::of(Base::entry(reg)).plus(k);
+                    at.map_or_else(Value::default, |a| Value::of(Ident::Affine(a)))
+                };
+                word.read(entry, Some)
             }
             Held::Copy(_) => match piece(zone, run, into, Affine::number(i64::from(size)))?.held {
                 Held::Copy(from) => Some(Value::of(Ident::Loaded(from, size))),
@@ -301,7 +302,7 @@ pub(crate) fn held_at(runs: &Runs, zone: &Zone, at: Affine, size: u8) -> Option<
 
 /// What a run holds where `size` bytes holding `v` are stored: one of a set of constants, cut to
 /// them (`Value::truncated`); of a value loaded from as many bytes, what memory reached from a
-/// register held; or, a word, as callers can read it (`word_of`).
+/// register held; or, a word, as callers can read it (`Word::of`).
 pub(crate) fn held_by(v: &Value, size: u8) -> Option<Held> {
     match (&v.truncated(size).consts, v.ident) {
         (Some(set), _) => Some(Held::Constant {
@@ -311,44 +312,7 @@ pub(crate) fn held_by(v: &Value, size: u8) -> Option<Held> {
         (_, Some(Ident::Loaded(from, n))) if n == size && matches!(from.base, Base::Arg { .. }) => {
             Some(Held::Copy(from))
         }
-        _ if size == 8 => word_of(v).map(Held::Word),
-        _ => None,
-    }
-}
-
-/// The word value `v` is, as the function's callers can read it: what a register held on entry
-/// plus a constant, or else the numbers it may be, where bounded.
-pub(crate) fn word_of(v: &Value) -> Option<Word> {
-    if v.consts.is_some() {
-        return None;
-    }
-    match v.affine() {
-        Some(Affine {
-            base:
-                Base::Arg {
-                    reg,
-                    pointers: Pointers::NONE,
-                },
-            term: Term::None,
-            k,
-        }) => Some(Word::given(reg, k)),
-        _ => (!v.within.is_all()).then(|| Word::numbers(v.within)),
-    }
-}
-
-/// The value a load of word `word` reads in the function that holds it: what a register held on
-/// entry plus a constant, or one of the numbers; nothing known of a word that may be either.
-pub(crate) fn word_value(word: &Word) -> Option<Value> {
-    let only = word.given.iter().next().filter(|_| word.given.len() == 1);
-    match (word.numbers, only) {
-        (None, Some(&(reg, k))) => {
-            let at = Affine::of(Base::entry(reg)).plus(k)?;
-            Some(Value::of(Ident::Affine(at)))
-        }
-        (Some(within), None) => Some(Value {
-            within,
-            ..Value::default()
-        }),
+        _ if size == 8 => Word::of(v).map(Held::Word),
         _ => None,
     }
 }

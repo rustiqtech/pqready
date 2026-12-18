@@ -10,9 +10,11 @@
 //! The effects are comparisons, which precompile ID checks are made of; invocations, whose
 //! memory holds the invoked program's ID; hashing, of which hash chains are made; and writes, so
 //! that a call forgets only what its callee can write (see `interpret`): what it may do on some
-//! path (`MayEffect`). And returning, with what memory it is given holds when it does
-//! (`store::PartialStore`): constants, and copies of memory it is given, by the result that tells
-//! returns apart where one does (`returns`); what holds at every return (`MustEffect`). The first
+//! path (`MayEffect`). And returning, with what it yields and what memory it is given holds when it
+//! does (`returns::Outcome`): constants, words as its callers read them, among them blocks an
+//! allocator handed out during the call, and copies of memory it is given, by the result that
+//! tells returns apart where one does (`returns`); what holds at every return (`MustEffect`). The
+//! first
 //! are joined by union, the second by meet (`Effects`). A function's effects are all its callers
 //! see of it.
 
@@ -24,11 +26,9 @@ pub mod summaries;
 mod tests;
 
 use crate::{
-    domain::wrapped::Wrapped,
     effects::{
         memory::{ArgMemory, Memory},
-        returns::Returns,
-        store::PartialStore,
+        returns::{Outcome, Returns},
         summaries::covered,
     },
     interpret::call::RawCall,
@@ -113,9 +113,6 @@ pub enum MustEffect {
     /// call is not walked. Not passed up through a call: a callee returning is what lets the
     /// caller's paths go on past the call.
     Returns(Returns),
-    /// Returns with `r0` one of these numbers, read unsigned, as an allocator returns zero or an
-    /// address in the heap. Not passed up through a call: it is what the caller's `r0` is after it.
-    R0Within(Wrapped),
 }
 
 /// Something a function does: on some path, or at every return.
@@ -146,28 +143,20 @@ pub struct Effects {
 }
 
 /// What holds at every return of a function, each kind at most once: absent where no return says
-/// it, as for a function that never returns, or, for `r0_within`, where none bounds `r0`.
+/// it, as for a function that never returns.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MustEffects {
     returns: Option<Returns>,
-    r0_within: Option<Wrapped>,
 }
 
 impl MustEffects {
-    /// What memory the function is given holds when it returns, if it returns.
+    /// What the function yields and what memory it is given holds when it returns, if it returns.
     pub fn returns(&self) -> Option<&Returns> {
         self.returns.as_ref()
     }
 
-    /// The numbers `r0` may be when the function returns, read unsigned: every number where no
-    /// return bounds it.
-    pub fn r0_within(&self) -> Wrapped {
-        self.r0_within.unwrap_or(Wrapped::ALL)
-    }
-
-    /// `e` added: where its kind is already there, what both imply (`Returns::met`, and for `r0`
-    /// the smallest arc holding both: `Wrapped::hull`); one exit returning with `e` adds to what
-    /// every exit says.
+    /// `e` added: where its kind is already there, what both imply (`Returns::met`); one exit
+    /// returning with `e` adds to what every exit says.
     fn add(&mut self, e: MustEffect) {
         match e {
             MustEffect::Returns(returns) => {
@@ -176,24 +165,20 @@ impl MustEffects {
                     None => returns,
                 });
             }
-            MustEffect::R0Within(within) => {
-                self.r0_within = Some(self.r0_within.map_or(within, |kept| kept.hull(within)));
-            }
         }
     }
 
-    /// `r0`'s bounds as `last` had them, or every number where they have moved since, so that a
-    /// cycle's passes end (see `summaries::grown`).
-    pub(super) fn widen_r0(&mut self, last: &MustEffects) {
-        if self.r0_within != last.r0_within && last.r0_within.is_some() {
-            self.r0_within = Some(Wrapped::ALL);
+    /// What it yields as `last` had it, or nothing known where that has moved since
+    /// (`Returns::widen_yields`).
+    pub(super) fn widen_yields(&mut self, last: &MustEffects) {
+        if let (Some(returns), Some(last)) = (self.returns.as_mut(), &last.returns) {
+            returns.widen_yields(last);
         }
     }
 
     /// Each one there.
     fn iter(&self) -> impl Iterator<Item = MustEffect> + '_ {
-        let returns = self.returns.iter().cloned().map(MustEffect::Returns);
-        returns.chain(self.r0_within.map(MustEffect::R0Within))
+        self.returns.iter().cloned().map(MustEffect::Returns)
     }
 }
 
@@ -202,10 +187,7 @@ impl Effects {
     pub const fn new() -> Effects {
         Effects {
             may: BTreeSet::new(),
-            must: MustEffects {
-                returns: None,
-                r0_within: None,
-            },
+            must: MustEffects { returns: None },
         }
     }
 
@@ -240,7 +222,7 @@ impl Effects {
 
     /// Whether it has none.
     pub fn is_empty(&self) -> bool {
-        self.may.is_empty() && self.must.returns.is_none() && self.must.r0_within.is_none()
+        self.may.is_empty() && self.must.returns.is_none()
     }
 }
 
@@ -324,7 +306,7 @@ pub fn unknown() -> &'static Effects {
 
 static UNKNOWN: LazyLock<Effects> = LazyLock::new(|| {
     let mut effects: Effects = [WRITES_UNKNOWN].into();
-    effects.insert(MustEffect::Returns(Returns::Always(PartialStore::new())));
+    effects.insert(MustEffect::Returns(Returns::Always(Outcome::default())));
     effects
 });
 

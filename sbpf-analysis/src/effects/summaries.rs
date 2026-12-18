@@ -118,14 +118,14 @@ pub fn summaries(
 /// and length, widening offsets (`widen_into`), and the hull of what it writes through each base,
 /// widened (`widen_writes`). That ends the passes: the registers, `MAX_POINTERS` and the lengths
 /// seen are finite. The partial store returned with, what both imply (`settle`), only weakens, to
-/// no more than `MAX_SET` constants a word; `r0`'s bounds, still moving, go (`widen_r0`).
+/// no more than `MAX_SET` constants a word; what is yielded, still moving, goes (`widen_yields`).
 pub fn grown(last: &Effects, found: Effects, widen: bool) -> Effects {
     let mut next = last.clone();
     if widen {
         widen_into(&mut next, found);
         settle(&mut next);
         widen_writes(last, &mut next);
-        next.must.widen_r0(&last.must);
+        next.must.widen_yields(&last.must);
     } else {
         next.add(found);
         settle(&mut next);
@@ -394,16 +394,17 @@ pub fn body_effects(
 }
 
 /// What a store of `size` bytes `offset` bytes on from address `addr` writes: memory the function
-/// reaches from its registers, none in its own frame or at a constant address, memory outside the
-/// stack through an address known to be there as `addressing` takes it moved, and memory not told
-/// apart through any other address (`located`).
+/// reaches from its registers, none in its own frame, at a constant address or in a block handed
+/// out during it, which its callers did not reach before the call, memory outside the stack
+/// through an address known to be there as `addressing` takes it moved, and memory not told apart
+/// through any other address (`located`).
 pub fn written_by_store(
     addr: &Val,
     offset: i64,
     size: u8,
     addressing: Addressing,
 ) -> Option<MayEffect> {
-    if matches!(addr, Val::Stack(_) | Val::Consts(_)) {
+    if matches!(addr, Val::Stack(_) | Val::Consts(_) | Val::Fresh(_)) {
         return None;
     }
     let len = Len::Fixed(i64::from(size));

@@ -24,6 +24,23 @@ pub const MM_INPUT_END: u64 = MM_INPUT_START + REGION_SIZE - 1;
 /// The addresses of the stack's region. No address outside them reaches a stack frame.
 pub const STACK_ADDRESSES: (u64, u64) = (MM_STACK_START, MM_HEAP_START - 1);
 
+/// The addresses of the heap's region.
+pub const HEAP_ADDRESSES: (u64, u64) = (MM_HEAP_START, MM_INPUT_START - 1);
+
+/// Whether `address` is in the heap's region (`HEAP_ADDRESSES`).
+pub fn in_heap(address: u64) -> bool {
+    let (lo, hi) = HEAP_ADDRESSES;
+    (lo..=hi).contains(&address)
+}
+
+/// Whether every one of `numbers` is below the stack's region: in the program's region, which the
+/// VM maps read-only, or below it, where nothing is mapped (sbpf `memory_region.rs`; the loader
+/// rejects writable sections), so that no write through such an address succeeds. A null or
+/// dangling pointer is such a number.
+pub fn below_stack(numbers: Wrapped) -> bool {
+    numbers.avoids(MM_STACK_START, u64::MAX)
+}
+
 /// The regions an address with numbers `numbers` points into, where some of them are addresses in
 /// the heap's or the input's region, none is in the stack's and none past the input's, where
 /// nothing is mapped, as a negative number is: the smallest arc of whole regions holding them all,
@@ -80,5 +97,13 @@ mod tests {
         assert_eq!(regions_of_address(Wrapped::from_to(0, 100)), None);
         assert_eq!(regions_of_address(Wrapped::of(0)), None);
         assert_eq!(regions_of_address(Wrapped::ALL), None);
+    }
+
+    #[test]
+    fn null_dangling_and_program_addresses_are_below_the_stack() {
+        assert!(below_stack(Wrapped::from_to(0, 8)));
+        assert!(below_stack(Wrapped::of(0x1_0000_0100)));
+        assert!(!below_stack(Wrapped::from_to(0, MM_HEAP_START)));
+        assert!(!below_stack(Wrapped::of(MM_STACK_START as i64)));
     }
 }

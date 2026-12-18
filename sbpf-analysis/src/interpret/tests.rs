@@ -7,7 +7,7 @@ use crate::{
         offset::Offset,
         pointers::Pointers,
         runs::{Held, Run, Runs, forget_write, insert_run},
-        symbolic::{Affine, Base, Def, Ident, Loc, Sym, Term, Var},
+        symbolic::{Affine, Base, Block, Def, Ident, Loc, Sym, Term, Var},
         value::Value,
         wrapped::Wrapped,
         zone::Zone,
@@ -15,7 +15,7 @@ use crate::{
     effects::{
         Effect, Effects, MayEffect, MustEffect,
         memory::{ArgMemory, ArgStart, Len, Memory},
-        returns::{ResultAt, Returns},
+        returns::{Outcome, ResultAt, Returns},
         store::{Contents, PartialStore, Word},
     },
     interpret::{
@@ -963,8 +963,17 @@ fn memcpy_wrapper() -> [[u8; 8]; 2] {
     [syscall("sol_memcpy_"), exit()]
 }
 
+/// What a function that never sets r0 returns with: r0 as it was given (`Word::given`), and memory
+/// holding `store`.
+fn leaving_r0(store: PartialStore) -> Outcome {
+    Outcome {
+        yields: Some(Word::given(R0, 0)),
+        store,
+    }
+}
+
 /// The effects of a function writing `len` bytes from `offset` in r1's memory, returning with
-/// the partial store of `runs`, and `r0` not bounded.
+/// the partial store of `runs`, and nothing known of what it yields.
 fn writes_r1<const N: usize>(offset: i64, len: Len, runs: [(ArgMemory, Contents); N]) -> Effects {
     let m = ArgMemory {
         reg: R1,
@@ -974,10 +983,9 @@ fn writes_r1<const N: usize>(offset: i64, len: Len, runs: [(ArgMemory, Contents)
     };
     [
         Effect::from(MayEffect::Writes(Memory::Arg(m))),
-        Effect::from(MustEffect::Returns(Returns::Always(
+        Effect::from(MustEffect::Returns(Returns::Always(Outcome::holding(
             runs.into_iter().collect(),
-        ))),
-        Effect::from(MustEffect::R0Within(Wrapped::ALL)),
+        )))),
     ]
     .into()
 }
@@ -993,10 +1001,15 @@ fn constant(reg: Reg, offset: i64, v: i64) -> (ArgMemory, Contents) {
     )
 }
 
+/// What a function with `effects` yields at every return, whatever the result.
+fn yielded(effects: &Effects) -> Option<Word> {
+    effects.must().returns()?.always().yields
+}
+
 /// The partial store a function with `effects` returns with.
 fn returned_store(effects: &Effects) -> &PartialStore {
     match effects.must().returns() {
-        Some(Returns::Always(store)) => store,
+        Some(Returns::Always(outcome)) => &outcome.store,
         returns => panic!("returning alike at every exit expected: {returns:?}"),
     }
 }
@@ -1161,8 +1174,7 @@ fn a_callee_writing_through_a_loaded_pointer_forgets_it() {
     );
     let expected = [
         Effect::from(MayEffect::Writes(Memory::Arg(behind))),
-        Effect::from(MustEffect::Returns(Returns::Always(returned))),
-        Effect::from(MustEffect::R0Within(Wrapped::ALL)),
+        Effect::from(MustEffect::Returns(Returns::Always(leaving_r0(returned)))),
     ];
     assert_eq!(r.summaries[&12], expected.into());
 }
@@ -1315,7 +1327,7 @@ fn constants_held_on_different_paths_are_a_case_each() {
     };
     let returns = Returns::By {
         result: ResultAt::Memory(word),
-        cases: [(5, holding(5)), (6, holding(6))].into(),
+        cases: [(5, leaving_r0(holding(5))), (6, leaving_r0(holding(6)))].into(),
         otherwise: None,
     };
     let getter = &r.summaries[&at_slot(&code, 7)];
@@ -1537,6 +1549,7 @@ fn state(regs: &[(Reg, Val)], slots: &[(i64, Val)]) -> State {
             .collect(),
         store: Runs::default(),
         compared: Runs::default(),
+        cursor: None,
         zone: Zone::default(),
     };
     for (reg, v) in regs {
@@ -1584,7 +1597,7 @@ fn states_before_with(prog: &[[u8; 8]], idx: usize, semantics: &Semantics) -> Ve
             &code,
             call,
             effects_at(call, semantics, &none),
-            semantics.addressing,
+            semantics,
         )
     };
     let (cfg, state) = block_states(&code, &Stops::default(), &|_| false, 0, &step);
@@ -2136,9 +2149,11 @@ fn a_comparison_wrapped_as_slice_inequality_is_recognised() {
     let r = analyzed(&code, &calls, &[0].into());
     // memcmp's comparisons in the caller's terms: r2 bytes.
     let mut returning = compared([R1, R3], Len::Reg(R2));
-    returning.insert(MustEffect::Returns(Returns::Always(PartialStore::new())));
-    // r0 is 0 or 1 at its exits: an and with 1.
-    returning.insert(MustEffect::R0Within(Wrapped::from_to(0, 1)));
+    // It yields 0 or 1 at its exits: an and with 1.
+    returning.insert(MustEffect::Returns(Returns::Always(Outcome {
+        yields: Some(Word::numbers(Wrapped::from_to(0, 1))),
+        store: PartialStore::new(),
+    })));
     assert_eq!(r.effects[&0], returning);
 }
 
@@ -2268,7 +2283,20 @@ fn a_buffer_filled_in_a_loop_through_an_argument_is_a_known_write() {
             exit(),                                 // 19
         ],
     );
-    let from = |offset| writes_r1(offset, Len::Unbounded, []);
+    // Neither sets r0.
+    let from = |offset| {
+        let m = ArgMemory {
+            offset: Offset::at(offset),
+            len: Len::Unbounded,
+            ..ArgMemory::word(R1, Pointers::NONE, 0)
+        };
+        let returned = Returns::Always(leaving_r0(PartialStore::new()));
+        let effects = [
+            Effect::from(MayEffect::Writes(Memory::Arg(m))),
+            Effect::from(MustEffect::Returns(returned)),
+        ];
+        Effects::from(effects)
+    };
     assert_eq!(r.summaries[&15], from(0));
     assert_eq!(r.summaries[&12], from(16));
 }
@@ -2562,7 +2590,23 @@ fn a_callee_returning_0_where_it_writes_a_key_has_a_case_for_it() {
     );
     let returns = Returns::By {
         result: ResultAt::R0,
-        cases: [(0, key), (1, PartialStore::new())].into(),
+        cases: [
+            (
+                0,
+                Outcome {
+                    yields: Some(Word::numbers(Wrapped::of(0))),
+                    store: key,
+                },
+            ),
+            (
+                1,
+                Outcome {
+                    yields: Some(Word::numbers(Wrapped::of(1))),
+                    store: PartialStore::new(),
+                },
+            ),
+        ]
+        .into(),
         otherwise: None,
     };
     assert_eq!(
@@ -2666,11 +2710,16 @@ fn memory_found_equal_by_sol_memcmp_holds_what_it_was_compared_with() {
     assert_eq!(one(read).raw[R2], consts(KEY_FIRST));
 }
 
-/// An allocator (six slots): zero, or `r1` where it is at least the heap's start plus 8, read
-/// unsigned, as a bump allocator's check of what it hands out has it.
+/// An allocator (nine slots): zero, or the word at the heap's start, read into r1, where it is at
+/// least the heap's start plus 8, read unsigned, as a bump allocator's check of what it hands out
+/// has it. Not what it is given: a number it does not know.
 fn allocator() -> Vec<[u8; 8]> {
+    let [h0, h1] = lddw(3, 0x3_0000_0000);
     let [a, b] = lddw(2, 0x3_0000_0008);
     vec![
+        h0,
+        h1,
+        instr(LDXDW, 1, 3, 0, 0),
         a,
         b,
         mov(0, 0),
@@ -2686,8 +2735,8 @@ fn an_unsigned_comparison_with_a_constant_bounds_the_other_operand() {
     // number to 0.
     let (_, r) = snaps(&allocator(), &[0], true);
     assert_eq!(
-        r.summaries[&0].must().r0_within(),
-        Wrapped::from_to(0x3_0000_0008, 0)
+        yielded(&r.summaries[&0]),
+        Some(Word::numbers(Wrapped::from_to(0x3_0000_0008, 0)))
     );
 }
 
@@ -2850,12 +2899,16 @@ fn a_callee_s_copy_of_read_only_data_holds_the_data() {
     assert_eq!(curve.raw[R2], consts(2));
 }
 
-/// An allocator handing out r1 where it is an address in the heap, up to its end, at least
-/// 0x3_0000_0008: in r0, else zero.
+/// An allocator handing out the word at the heap's start, read into r1, where it is an address in
+/// the heap, up to its end, at least 0x3_0000_0008: in r0, else zero.
 fn heap_allocator() -> Vec<[u8; 8]> {
+    let [h0, h1] = lddw(3, 0x3_0000_0000);
     let [a, b] = lddw(2, 0x3_0000_0008);
     let [c, d] = lddw(2, 0x3_0000_8000);
     vec![
+        h0,
+        h1,
+        instr(LDXDW, 1, 3, 0, 0),
         a,
         b,
         mov(0, 0),
@@ -2963,7 +3016,7 @@ fn an_address_a_callee_stores_keeps_its_bounds_at_the_caller() {
         panic!("one store at every return");
     };
     assert_eq!(
-        returned.get(&word),
+        returned.store.get(&word),
         Some(&Contents::Word(Word::numbers(heap)))
     );
     let curve = one(&r.snapshots[&0].calls[&at_slot(&code, 5)]);
@@ -2991,7 +3044,7 @@ fn a_word_a_callee_was_given_is_what_its_caller_passed() {
     };
     let word = ArgMemory::word(R1, Pointers::NONE, 0);
     assert_eq!(
-        returned.get(&word),
+        returned.store.get(&word),
         Some(&Contents::Word(Word::given(R2, 0)))
     );
     let curve = one(&r.snapshots[&0].calls[&at_slot(&code, 5)]);
@@ -3033,10 +3086,10 @@ fn a_word_allocated_or_given_is_either_at_the_caller() {
         panic!("returns by result");
     };
     let either = Word::numbers(heap).either(&Word::given(R2, 0)).unwrap();
-    assert_eq!(cases[&0].get(&word), Some(&Contents::Word(either)));
+    assert_eq!(cases[&0].store.get(&word), Some(&Contents::Word(either)));
     let allocated = Contents::Word(Word::numbers(heap));
     assert_eq!(
-        otherwise.as_ref().and_then(|s| s.get(&word)),
+        otherwise.as_ref().and_then(|o| o.store.get(&word)),
         Some(&allocated)
     );
     // At the root, on the one path the address or 1, on the other the address.
@@ -3055,11 +3108,52 @@ fn an_and_or_a_shift_right_by_a_constant_bounds_the_result() {
     let returned = |op: [u8; 8]| {
         let prog = [instr(sbpf::OP_MOV64_REG, 0, 1, 0, 0), op, exit()];
         let (_, r) = snaps(&prog, &[0], true);
-        r.summaries[&0].must().r0_within()
+        yielded(&r.summaries[&0])
     };
-    assert_eq!(
-        returned(instr(0x57, 0, 0, 0, 0xff)),
-        Wrapped::from_to(0, 0xff)
-    );
-    assert_eq!(returned(instr(0x77, 0, 0, 0, 60)), Wrapped::from_to(0, 15));
+    let up_to = |n| Some(Word::numbers(Wrapped::from_to(0, n)));
+    assert_eq!(returned(instr(0x57, 0, 0, 0, 0xff)), up_to(0xff));
+    assert_eq!(returned(instr(0x77, 0, 0, 0, 60)), up_to(15));
+}
+
+#[test]
+fn an_and_rounding_down_keeps_the_operands_range_rounded_and_moves_it_less_than_a_step() {
+    // 0x101 <= r1 <= 0x200, then r1 &= -8: from 0x100 to 0x200, at most 7 below r1 before.
+    let prog = [
+        instr(0x25, 1, 0, 4, 0x200),           // 0: if r1 > 0x200 goto 5
+        instr(0xa5, 1, 0, 3, 0x101),           // 1: if r1 < 0x101 goto 5
+        instr(sbpf::OP_MOV64_REG, 2, 1, 0, 0), // 2: r2 = r1
+        instr(0x57, 1, 0, 0, -8),              // 3: r1 &= -8
+        exit(),                                // 4
+        exit(),                                // 5
+    ];
+    let st = one_state(&prog, 4);
+    assert_eq!(st.regs[R1].within, Wrapped::from_to(0x100, 0x200));
+    let (Some(before), Some(after)) = (st.regs[R2].affine(), st.regs[R1].affine()) else {
+        panic!("affine values");
+    };
+    assert!(st.entails(&crate::domain::facts::Fact::less_eq(before, after, 7)));
+    assert!(st.entails(&crate::domain::facts::Fact::less_eq(after, before, 0)));
+}
+
+#[test]
+fn a_word_naming_a_block_handed_out_again_is_still_an_address_within_its_bounds() {
+    // r1's word holds a number up to 7, or the block handed out at 6, up to the heap's end. Once 6
+    // hands out again, the block it named is an older one: the word may still be its start, so a
+    // load reads up to the heap's end, not only up to 7.
+    let mut st = state(&[], &[]);
+    let at = Affine::of(Base::entry(R1));
+    let heap = Wrapped::from_to(0, 0x3_0004_0000);
+    let word = Word {
+        numbers: Some(Wrapped::from_to(0, 7)),
+        given: BTreeSet::new(),
+        fresh: Some(Block::stored_at(6)),
+        bounds: heap,
+    };
+    st.store = Arc::new(vec![Run {
+        start: at,
+        len: Affine::number(8),
+        held: Held::Word(word),
+    }]);
+    st.reallocated(6);
+    assert_eq!(st.load(at, 8).bounds(), heap);
 }

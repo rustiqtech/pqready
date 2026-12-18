@@ -6,8 +6,7 @@ use crate::{
     domain::const_set::ConstSet,
     effects::{
         Effects, MustEffect,
-        returns::Returns,
-        store::PartialStore,
+        returns::{Outcome, Returns},
         summaries::{Function, grown, of_component, settle},
     },
     flow::callgraph::{self, CallGraph},
@@ -60,6 +59,40 @@ impl<F> Analysis<F> {
         self.reachable
             .iter()
             .any(|f| self.functions[f].calls.contains_key(&site))
+    }
+}
+
+impl<A, B> Analysis<(A, B)> {
+    /// This analysis with what the first of two observers recorded in each function, and what the
+    /// second did, by function.
+    pub fn split(self) -> (Analysis<A>, BTreeMap<usize, B>) {
+        let mut second = BTreeMap::new();
+        let functions = self
+            .functions
+            .into_iter()
+            .map(|(f, info)| {
+                let (a, b) = info.facts;
+                second.insert(f, b);
+                let info = FnInfo {
+                    facts: a,
+                    calls: info.calls,
+                    loops: info.loops,
+                    returns: info.returns,
+                    compared: info.compared,
+                    body_effects: info.body_effects,
+                };
+                (f, info)
+            })
+            .collect();
+        let analysis = Analysis {
+            functions,
+            reachable: self.reachable,
+            entry_values: self.entry_values,
+            effects: self.effects,
+            #[cfg(test)]
+            summaries: self.summaries,
+        };
+        (analysis, second)
     }
 }
 
@@ -216,7 +249,7 @@ fn analyze_component<O: Observer>(
         .iter()
         .map(|&m| {
             let returned =
-                returns(m).then(|| MustEffect::Returns(Returns::Always(PartialStore::new())));
+                returns(m).then(|| MustEffect::Returns(Returns::Always(Outcome::default())));
             (m, returned.into_iter().collect())
         })
         .collect();
@@ -250,8 +283,8 @@ fn analyze_component<O: Observer>(
 /// The summaries of the functions of one component of the call graph, from what was recorded in
 /// them (`infos`), given those of the functions it calls (`done`) and of the syscalls
 /// (`semantics`), and the calls that never return (`stops`): their effects (`of_component`), and
-/// whether each returns (`Component::returning`, settled by the call graph), with what memory it
-/// is given holds then (`FnInfo::returns`) and the numbers `r0` may be (`FnInfo::r0_within`).
+/// whether each returns (`Component::returning`, settled by the call graph), with what it yields
+/// and what memory it is given holds then (`FnInfo::returns`).
 fn summarize<F>(
     component: &Component,
     infos: &[FnInfo<F>],
@@ -288,9 +321,8 @@ fn summarize<F>(
             let mut effects = found.remove(m).unwrap_or_default();
             if returning.contains(m) {
                 let returned = info.returns.clone();
-                let returned = returned.unwrap_or_else(|| Returns::Always(PartialStore::new()));
+                let returned = returned.unwrap_or_else(|| Returns::Always(Outcome::default()));
                 effects.insert(MustEffect::Returns(returned));
-                effects.extend(info.r0_within.map(MustEffect::R0Within));
             }
             settle(&mut effects);
             (*m, effects)

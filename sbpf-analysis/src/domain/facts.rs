@@ -17,6 +17,49 @@ use crate::{
     sbpf::registers::Reg,
 };
 
+/// The least bound `zone` puts on the numbers `added` less the numbers `taken`, each taken with one
+/// added, or with zero where one side has more, as a sum of differences each the zone bounds: of
+/// the ways to pair them, the one bounding the sum most. Pairs are tried among at most three a side,
+/// the most a store's address and its operands name.
+fn bounded_sum(zone: &Zone, added: &[Var], taken: &[Var]) -> Option<i64> {
+    let n = added.len().max(taken.len());
+    if n > 3 {
+        return None;
+    }
+    let pad = |vars: &[Var]| -> Vec<Var> {
+        let mut padded = vars.to_vec();
+        padded.resize(n, Var::Zero);
+        padded
+    };
+    let (added, taken) = (pad(added), pad(taken));
+    let orders: &[&[usize]] = match n {
+        0 => &[&[]],
+        1 => &[&[0]],
+        2 => &[&[0, 1], &[1, 0]],
+        _ => &[
+            &[0, 1, 2],
+            &[0, 2, 1],
+            &[1, 0, 2],
+            &[1, 2, 0],
+            &[2, 0, 1],
+            &[2, 1, 0],
+        ],
+    };
+    orders
+        .iter()
+        .filter_map(|order| {
+            added
+                .iter()
+                .zip(order.iter())
+                .try_fold(0_i64, |sum, (&x, &j)| {
+                    let y = taken[j];
+                    let bound = if x == y { 0 } else { zone.bound(x, y)? };
+                    sum.checked_add(bound)
+                })
+        })
+        .min()
+}
+
 /// Something a state may say of its values.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Fact {
@@ -43,6 +86,37 @@ pub(crate) enum Fact {
         strict: bool,
         holding: [Option<Reg>; 2],
     },
+}
+
+/// What `result`, the bitwise and of `operands`, says of them: it is at most each, read unsigned, as
+/// an and clears bits and sets none; so, where an operand's numbers are none past `i64::MAX`, by
+/// their range or as `zone` bounds them from zero up, from zero up to it, as the zone compares
+/// numbers. Only the zone is told: the numbers each may be stay as they are, which would otherwise
+/// tell paths apart that nothing after does.
+pub(crate) fn of_and(result: &Value, operands: [&Value; 2], zone: &Zone) -> Vec<Fact> {
+    let Some(r) = result.affine() else {
+        return Vec::new();
+    };
+    let from_zero = |v: &Value| {
+        signed_alike(unsigned_range(v))
+            || v.affine()
+                .is_some_and(|a| entails(zone, &Fact::less_eq(Affine::number(0), a, 0)))
+    };
+    operands
+        .into_iter()
+        .filter(|high| from_zero(high))
+        .filter_map(|high| match (high.affine(), high.consts.as_ref()) {
+            (Some(x), _) => Some(x),
+            (None, Some(set)) if set.len() == 1 => set.first().map(|&c| Affine::number(c)),
+            _ => None,
+        })
+        .flat_map(|x| {
+            [
+                Fact::less_eq(Affine::number(0), r, 0),
+                Fact::less_eq(r, x, 0),
+            ]
+        })
+        .collect()
 }
 
 /// Where the numbers `v` may be lie, read unsigned, without going past the largest to zero: the
@@ -83,20 +157,16 @@ impl Fact {
 /// Whether `zone`, with the constants and identities the values carry, entails `fact`: a
 /// difference the zone bounds by `k` or less, or of two constants, one no more than `k`; equal
 /// values, by one constant each, one identity naming one value, or a zone bounding their
-/// difference by zero both ways; numbers all within the range.
+/// difference by zero both ways; numbers all within the range, or, none past `i64::MAX`, an affine
+/// value the zone bounds by both ends, as it does signed.
 pub(crate) fn entails(zone: &Zone, fact: &Fact) -> bool {
     match fact {
         &Fact::LessEq { a, b, k } => {
-            let Some((x, y, d)) = Affine::difference(a, b) else {
+            let Some((added, taken, d)) = Affine::sum(a, b) else {
                 return false;
             };
-            let Some(c) = k.checked_sub(d) else {
-                return false;
-            };
-            match (x, y) {
-                (Var::Zero, Var::Zero) => c >= 0,
-                (x, y) => zone.proves(x, y, c),
-            }
+            k.checked_sub(d)
+                .is_some_and(|c| bounded_sum(zone, &added, &taken).is_some_and(|s| s <= c))
         }
         Fact::Equal { a, b, .. } => {
             let single = |v: &Value| v.consts.as_ref().filter(|c| c.len() == 1).cloned();
@@ -108,7 +178,17 @@ pub(crate) fn entails(zone: &Zone, fact: &Fact) -> bool {
             constants || named || bounded
         }
         Fact::Within { value, lo, hi, .. } => {
-            value.bounds().meet_range(*lo, *hi) == Some(value.bounds())
+            let by_bounds = value.bounds().meet_range(*lo, *hi) == Some(value.bounds());
+            let by_zone = || {
+                let (Ok(lo), Ok(hi)) = (i64::try_from(*lo), i64::try_from(*hi)) else {
+                    return false;
+                };
+                value.affine().is_some_and(|a| {
+                    entails(zone, &Fact::less_eq(Affine::number(lo), a, 0))
+                        && entails(zone, &Fact::less_eq(a, Affine::number(hi), 0))
+                })
+            };
+            by_bounds || by_zone()
         }
         Fact::UnsignedLess {
             low, high, strict, ..
@@ -118,8 +198,14 @@ pub(crate) fn entails(zone: &Zone, fact: &Fact) -> bool {
                 true => hi_low < lo_high,
                 false => hi_low <= lo_high,
             };
-            // Numbers none of which is past `i64::MAX` compare alike signed, as the zone bounds them.
-            let alike = signed_alike(unsigned_range(low)) && signed_alike(unsigned_range(high));
+            // Numbers none of which is past `i64::MAX` compare alike signed, as the zone bounds them:
+            // by their ranges, or where the zone bounds them from zero up.
+            let from_zero = |v: &Value| {
+                signed_alike(unsigned_range(v))
+                    || v.affine()
+                        .is_some_and(|a| entails(zone, &Fact::less_eq(Affine::number(0), a, 0)))
+            };
+            let alike = from_zero(low) && from_zero(high);
             let by_zone = alike
                 && low
                     .affine()
@@ -255,7 +341,7 @@ pub(crate) fn of_comparison(
 mod tests {
     use super::*;
     use crate::{
-        domain::symbolic::Base,
+        domain::symbolic::{Base, Block},
         sbpf::registers::{R1, R2},
     };
 
@@ -378,5 +464,69 @@ mod tests {
                 holding: [Some(R2), Some(R1)],
             }]
         );
+    }
+
+    #[test]
+    fn a_sum_of_three_numbers_is_bounded_by_pairs() {
+        // A block's start less b, against c: start - c ≤ 0 and b ≥ 0 make (start - b) - c ≤ 0,
+        // though no two numbers do.
+        let sym = |n| crate::domain::symbolic::Sym {
+            at: crate::domain::symbolic::Def::Join(n),
+            loc: crate::domain::symbolic::Loc::Reg(R1),
+            earlier: false,
+        };
+        let (start, b, c) = (
+            Var::Fresh(Block::stored_at(7)),
+            Var::Sym(sym(2)),
+            Var::Sym(sym(3)),
+        );
+        let mut zone = Zone::default();
+        zone.add(start, c, 0);
+        zone.add(Var::Zero, b, 0);
+        let lower = Affine {
+            base: Base::Fresh(Block::stored_at(7)),
+            term: crate::domain::symbolic::Term::Sym(sym(2), -1),
+            k: 0,
+        };
+        assert!(entails(
+            &zone,
+            &Fact::less_eq(lower, Affine::sym(sym(3)), 0)
+        ));
+        assert!(!entails(
+            &zone,
+            &Fact::less_eq(lower, Affine::sym(sym(3)), -1)
+        ));
+    }
+
+    #[test]
+    fn an_and_is_from_zero_up_to_each_operand_none_of_whose_numbers_is_past_the_largest_signed() {
+        let sym = |n| crate::domain::symbolic::Sym {
+            at: crate::domain::symbolic::Def::Join(n),
+            loc: crate::domain::symbolic::Loc::Reg(R1),
+            earlier: false,
+        };
+        let (r, x) = (Affine::sym(sym(1)), Affine::sym(sym(2)));
+        use crate::domain::symbolic::Ident;
+        let result = Value::of(Ident::Affine(r));
+        let bounded = Value {
+            within: crate::domain::wrapped::Wrapped::from_to(0, 100),
+            ..Value::of(Ident::Affine(x))
+        };
+        // A mask of the high bits is past i64::MAX; a value not bounded may be.
+        let zone = Zone::default();
+        let facts = of_and(&result, [&bounded, &Value::number(-8)], &zone);
+        assert_eq!(
+            facts,
+            [
+                Fact::less_eq(Affine::number(0), r, 0),
+                Fact::less_eq(r, x, 0)
+            ]
+        );
+        let unbounded = [&Value::of(Ident::Affine(x)), &Value::number(-8)];
+        assert!(of_and(&result, unbounded, &zone).is_empty());
+        // Bounded from zero by the zone instead.
+        let mut zone = Zone::default();
+        zone.add(Var::Zero, Var::Sym(sym(2)), 0);
+        assert_eq!(of_and(&result, unbounded, &zone).len(), 2);
     }
 }

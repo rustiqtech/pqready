@@ -623,9 +623,36 @@ fn data_regions<'a>(elf: &Elf, bytes: &'a [u8]) -> Vec<DataRegion<'a>> {
     loaded_data(elf, bytes, true)
 }
 
-/// Loaded, non-code data the VM maps read-only: as `data_regions`, but none writable.
+/// The sections besides the code that the loader maps into the program's read-only region, by name
+/// (sbpf `elf.rs`, `parse_ro_sections`); it maps no other, though a writable `.data.rel.ro` too.
+const READ_ONLY_SECTIONS: [&str; 3] = [".rodata", ".data.rel.ro", ".eh_frame"];
+
+/// Loaded, non-code data the VM maps read-only: with section headers, the sections the loader maps
+/// (`READ_ONLY_SECTIONS`); without, as `data_regions`, but no segment writable.
 fn read_only_regions<'a>(elf: &Elf, bytes: &'a [u8]) -> Vec<DataRegion<'a>> {
-    loaded_data(elf, bytes, false)
+    if elf.section_headers.is_empty() {
+        return loaded_data(elf, bytes, false);
+    }
+    elf.section_headers
+        .iter()
+        .enumerate()
+        .filter(|(_, sh)| {
+            let name = elf.shdr_strtab.get_at(sh.sh_name).unwrap_or_default();
+            READ_ONLY_SECTIONS.contains(&name) && sh.sh_type != section_header::SHT_NOBITS
+        })
+        .filter_map(|(i, sh)| {
+            let r = make_range(
+                bytes.len(),
+                sh.sh_offset,
+                sh.sh_size,
+                section_address(elf, i)?,
+            )?;
+            Some(DataRegion {
+                bytes: &bytes[r.file_start..r.file_end],
+                address: r.vaddr_start,
+            })
+        })
+        .collect()
 }
 
 /// Loaded, non-code data (see `data_regions`), writable too where `writable`.

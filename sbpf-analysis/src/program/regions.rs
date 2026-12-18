@@ -49,6 +49,23 @@ impl ReadOnly {
         Some(i64::from_le_bytes(word))
     }
 
+    /// Each 8-byte word at an address that is a multiple of 8, with its address, as a load of it
+    /// reads.
+    pub fn words(&self) -> impl Iterator<Item = (u64, i64)> + '_ {
+        self.0.iter().flat_map(|(address, bytes)| {
+            let skip = address.next_multiple_of(8) - address;
+            bytes
+                .get(skip as usize..)
+                .unwrap_or_default()
+                .chunks_exact(8)
+                .enumerate()
+                .map(move |(n, w)| {
+                    let at = address + skip + 8 * n as u64;
+                    (at, i64::from_le_bytes(w.try_into().expect("8 bytes")))
+                })
+        })
+    }
+
     /// Whether every one of the `len` bytes from address `a` is in it.
     pub fn holds(&self, a: u64, len: u64) -> bool {
         self.0.iter().any(|(address, bytes)| {
@@ -76,5 +93,16 @@ mod tests {
         assert_eq!(ro.read(0xff, 1), None);
         assert!(ro.holds(0x100, 9));
         assert!(!ro.holds(0x101, 9));
+    }
+
+    #[test]
+    fn read_only_words_are_those_at_multiples_of_8() {
+        let bytes = [9, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0];
+        let ro = ReadOnly::of(&[DataRegion {
+            bytes: &bytes,
+            address: 0x107,
+        }]);
+        let words: Vec<(u64, i64)> = ro.words().collect();
+        assert_eq!(words, [(0x108, 1), (0x110, 2)]);
     }
 }

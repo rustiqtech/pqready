@@ -15,12 +15,13 @@
 
 use crate::{domain::pointers::Pointers, sbpf::registers::Reg};
 
-/// A location a function's state follows: a register, or the 8-byte slot of its own frame at this
-/// offset.
+/// A location a function's state follows: a register, the 8-byte slot of its own frame at this
+/// offset, or the word an allocator keeps its cursor in (`heap::Allocator`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Loc {
     Reg(Reg),
     Slot(i32),
+    Cursor,
 }
 
 /// Where a symbol's value comes from.
@@ -54,14 +55,32 @@ impl Sym {
     }
 }
 
+/// A block an allocator hands out, as a function names it: by the instruction that hands it out
+/// there (`site`), a store to the cursor or a call, and which of the blocks one call there hands out
+/// it is (`nth`), as a callee may yield one block and leave others in memory; 0 for a store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Block {
+    pub site: u32,
+    pub nth: u32,
+}
+
+impl Block {
+    /// The block a store to the cursor at instruction `site` hands out.
+    pub const fn stored_at(site: u32) -> Block {
+        Block { site, nth: 0 }
+    }
+}
+
 /// A number a function's state names: zero, a register's value on entry, the frame pointer on
-/// entry, a symbol, or a symbol times a factor of 2 or more, a number of its own whose bounds are
-/// derived from the symbol's where it first appears (see `zone::Zone`).
+/// entry, the start of the block an allocator last handed out at an instruction (`Base::Fresh`), a
+/// symbol, or a symbol times a factor of 2 or more, a number of its own whose bounds are derived
+/// from the symbol's where it first appears (see `zone::Zone`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Var {
     Zero,
     Entry(Reg),
     Frame,
+    Fresh(Block),
     Sym(Sym),
     Times(Sym, i64),
 }
@@ -97,12 +116,15 @@ impl Var {
 
 /// What an affine form is counted from: zero; memory reached from register `reg` on entry,
 /// following `pointers`, each the 8 bytes at an offset into the memory before (none: where the
-/// register points); or the frame pointer on entry.
+/// register points); the frame pointer on entry; or the start of a block an allocator last handed
+/// out (`Block`), by a store to its cursor or a call yielding it or leaving it in memory
+/// (`heap::Allocator`), which no memory the function reached before then is part of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Base {
     Zero,
     Arg { reg: Reg, pointers: Pointers },
     Frame,
+    Fresh(Block),
 }
 
 impl Base {
@@ -124,6 +146,7 @@ impl Base {
             } => Some(Var::Entry(reg)),
             Base::Arg { .. } => None,
             Base::Frame => Some(Var::Frame),
+            Base::Fresh(block) => Some(Var::Fresh(block)),
         }
     }
 }
@@ -253,6 +276,20 @@ impl Affine {
     /// terms both have cancel is at most one number added and one taken away, a symbol's multiple
     /// being a number of its own (`Var::Times`). Either may be zero. None where a factor overflows.
     pub fn difference(a: Affine, b: Affine) -> Option<(Var, Var, i64)> {
+        let (added, taken, k) = Affine::sum(a, b)?;
+        match (added.as_slice(), taken.as_slice()) {
+            ([], []) => Some((Var::Zero, Var::Zero, k)),
+            ([x], []) => Some((*x, Var::Zero, k)),
+            ([], [y]) => Some((Var::Zero, *y, k)),
+            ([x], [y]) => Some((*x, *y, k)),
+            _ => None,
+        }
+    }
+
+    /// `a - b` as numbers added, numbers taken away and a constant, each number once, a symbol's
+    /// multiple being a number of its own (`Var::Times`), where the terms both have cancel. None
+    /// where a number is not known (`Term::Unknown`), a base names none, or a factor overflows.
+    pub fn sum(a: Affine, b: Affine) -> Option<(Vec<Var>, Vec<Var>, i64)> {
         let mut terms: Vec<(Var, i64)> = Vec::new();
         let mut add = |v: Var, by: i64| -> Option<()> {
             if v == Var::Zero {
@@ -276,15 +313,14 @@ impl Affine {
             }
         }
         terms.retain(|&(_, n)| n != 0);
-        let (mut x, mut y) = (Var::Zero, Var::Zero);
+        let (mut added, mut taken) = (Vec::new(), Vec::new());
         for (v, n) in terms {
             match n {
-                n if n > 0 && x == Var::Zero => x = Var::times(v, n)?,
-                n if n < 0 && y == Var::Zero => y = Var::times(v, n.checked_neg()?)?,
-                _ => return None,
+                n if n > 0 => added.push(Var::times(v, n)?),
+                n => taken.push(Var::times(v, n.checked_neg()?)?),
             }
         }
-        Some((x, y, a.k.checked_sub(b.k)?))
+        Some((added, taken, a.k.checked_sub(b.k)?))
     }
 
     /// The symbol it names, if any.

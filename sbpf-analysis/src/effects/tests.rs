@@ -6,11 +6,12 @@ use crate::{
         const_set::ConstSet,
         offset::Offset,
         pointers::Pointers,
+        wrapped::Wrapped,
     },
     effects::{
         memory::{ArgStart, Len},
-        returns::{Exit, ResultAt},
-        store::{Contents, merged_runs, met},
+        returns::{Exit, Outcome, ResultAt},
+        store::{Contents, PartialStore, Word, merged_runs, met},
         summaries::{grown, settle, settle_writes},
     },
     observe::snapshots::{AtCall, FnSnapshots},
@@ -31,7 +32,7 @@ impl Returns {
     /// What memory holds at every return, where it is the same whatever the result.
     fn always_store(&self) -> &PartialStore {
         match self {
-            Returns::Always(store) => store,
+            Returns::Always(outcome) => &outcome.store,
             returns => panic!("returning alike at every exit expected: {returns:?}"),
         }
     }
@@ -456,9 +457,9 @@ fn copy_of(reg: Reg, offset: i64) -> Contents {
 
 /// `effects`, returning with the partial store of `runs`, settled.
 fn returning<const N: usize>(mut effects: Effects, runs: [(ArgMemory, Contents); N]) -> Effects {
-    effects.insert(MustEffect::Returns(Returns::Always(
+    effects.insert(MustEffect::Returns(Returns::Always(Outcome::holding(
         runs.into_iter().collect(),
-    )));
+    ))));
     settle(&mut effects);
     effects
 }
@@ -485,6 +486,25 @@ fn rounds_joined_add_effects_and_keep_what_both_imply() {
     assert_eq!(
         grown(&last, found, false),
         returning(r1_writes(&[(0, Len::Fixed(16))]), joined)
+    );
+}
+
+#[test]
+fn what_a_function_yields_still_moving_past_the_first_passes_is_not_known() {
+    let yielding = |n| -> Effects {
+        let outcome = Outcome {
+            yields: Some(Word::numbers(Wrapped::from_to(0, n))),
+            store: PartialStore::new(),
+        };
+        [MustEffect::Returns(Returns::Always(outcome))].into()
+    };
+    // Before widening, what both may yield; past it, the same, or nothing known.
+    assert_eq!(grown(&yielding(1), yielding(2), false), yielding(2));
+    assert_eq!(grown(&yielding(1), yielding(1), true), yielding(1));
+    let widened = grown(&yielding(1), yielding(2), true);
+    assert_eq!(
+        widened.must().returns().map(|r| r.always().yields),
+        Some(None)
     );
 }
 
@@ -538,12 +558,12 @@ fn a_second_return_is_met_with_the_first() {
         },
     );
     let mut effects = Effects::new();
-    effects.insert(MustEffect::Returns(Returns::Always(
+    effects.insert(MustEffect::Returns(Returns::Always(Outcome::holding(
         [five.clone(), six].into_iter().collect(),
-    )));
-    effects.insert(MustEffect::Returns(Returns::Always(
+    ))));
+    effects.insert(MustEffect::Returns(Returns::Always(Outcome::holding(
         [five.clone()].into_iter().collect(),
-    )));
+    ))));
     let returned = PartialStore::unit(five.0, five.1);
     assert_eq!(
         effects.must().returns().map(Returns::always_store),
@@ -565,11 +585,11 @@ fn may_effects_add_up_and_must_effects_meet() {
         },
     );
     let mut one: Effects = [compares(R1)].into();
-    one.insert(MustEffect::Returns(Returns::Always(
+    one.insert(MustEffect::Returns(Returns::Always(Outcome::holding(
         [five.clone()].into_iter().collect(),
-    )));
+    ))));
     let mut other: Effects = [compares(R2)].into();
-    other.insert(MustEffect::Returns(Returns::Always(PartialStore::new())));
+    other.insert(MustEffect::Returns(Returns::Always(Outcome::default())));
     one.add(other);
     assert_eq!(
         one.may().cloned().collect::<Vec<_>>(),
@@ -581,9 +601,9 @@ fn may_effects_add_up_and_must_effects_meet() {
     );
     // A function that never returns adds nothing to what every return says.
     let mut returning: Effects = [compares(R1)].into();
-    returning.insert(MustEffect::Returns(Returns::Always(
+    returning.insert(MustEffect::Returns(Returns::Always(Outcome::holding(
         [five.clone()].into_iter().collect(),
-    )));
+    ))));
     returning.add([compares(R3)].into());
     assert_eq!(
         returning.must().returns().map(Returns::always_store),
@@ -860,6 +880,16 @@ fn holding(offset: i64, value: i64) -> PartialStore {
     PartialStore::unit(word, constant([value]))
 }
 
+/// What a return with r0 not known shows, memory holding `store`.
+fn exit_with(store: PartialStore) -> Exit {
+    Exit {
+        store,
+        yields: None,
+        r0: None,
+        no_bytes: BTreeSet::new(),
+    }
+}
+
 #[test]
 fn a_return_whose_result_is_not_known_is_in_every_case() {
     // r0 = 0 with r1's first word 5; r0 not known with it 5 and its next 6; r0 = 1 with it 7:
@@ -869,38 +899,39 @@ fn a_return_whose_result_is_not_known_is_in_every_case() {
         PartialStore::unit(ArgMemory::word(R1, Pointers::NONE, 0), constant([5, 7]));
     let exits = [
         Exit {
-            store: holding(0, 5),
             r0: Some([0].into()),
-            no_bytes: BTreeSet::new(),
+            ..exit_with(holding(0, 5))
         },
+        exit_with(unknown.clone()),
         Exit {
-            store: unknown.clone(),
-            r0: None,
-            no_bytes: BTreeSet::new(),
-        },
-        Exit {
-            store: holding(0, 7),
             r0: Some([1].into()),
-            no_bytes: BTreeSet::new(),
+            ..exit_with(holding(0, 7))
         },
     ];
     let returns = Returns::By {
         result: ResultAt::R0,
-        cases: [(0, holding(0, 5)), (1, five_or_seven)].into(),
-        otherwise: Some(unknown),
+        cases: [
+            (0, Outcome::holding(holding(0, 5))),
+            (1, Outcome::holding(five_or_seven)),
+        ]
+        .into(),
+        otherwise: Some(Outcome::holding(unknown)),
     };
     assert_eq!(Returns::of_exits(&exits), Some(returns));
 }
 
 #[test]
 fn returns_alike_whatever_the_result_are_not_told_apart() {
-    // r0 is 0 or 1, but memory holds the same either way.
+    // r0 is 0 or 1, but memory holds the same either way: one outcome, yielding 0 or 1.
     let exit = |r0: i64| Exit {
-        store: holding(0, 5),
+        yields: Some(Word::numbers(Wrapped::of(r0))),
         r0: Some([r0].into()),
-        no_bytes: BTreeSet::new(),
+        ..exit_with(holding(0, 5))
     };
-    let returns = Returns::Always(holding(0, 5));
+    let returns = Returns::Always(Outcome {
+        yields: Some(Word::numbers(Wrapped::from_to(0, 1))),
+        store: holding(0, 5),
+    });
     assert_eq!(Returns::of_exits(&[exit(0), exit(1)]), Some(returns));
 }
 
@@ -908,16 +939,21 @@ fn returns_alike_whatever_the_result_are_not_told_apart() {
 fn returns_by_different_results_meet_whatever_the_result() {
     let by = |result, value| Returns::By {
         result,
-        cases: [(0, holding(0, value)), (1, PartialStore::new())].into(),
+        cases: [
+            (0, Outcome::holding(holding(0, value))),
+            (1, Outcome::default()),
+        ]
+        .into(),
         otherwise: None,
     };
     let memory = ResultAt::Memory(ArgMemory::word(R1, Pointers::NONE, 16));
     let one = by(ResultAt::R0, 5);
-    assert_eq!(
-        one.met(&by(memory, 5)),
-        Returns::Always(PartialStore::new())
-    );
-    let cases = [(0, holding(0, 5)), (1, PartialStore::new())].into();
+    assert_eq!(one.met(&by(memory, 5)), Returns::Always(Outcome::default()));
+    let cases = [
+        (0, Outcome::holding(holding(0, 5))),
+        (1, Outcome::default()),
+    ]
+    .into();
     let same = Returns::By {
         result: ResultAt::R0,
         cases,
@@ -937,16 +973,14 @@ fn a_run_of_no_bytes_at_a_return_holds_what_the_others_say() {
     let r1_bytes = start(R1).memory(Len::Reg(R3));
     let copied = PartialStore::unit(r1_bytes, Contents::CopyOf(start(R2)));
     let exits = [
+        exit_with(copied.clone()),
         Exit {
-            store: copied.clone(),
-            r0: None,
-            no_bytes: BTreeSet::new(),
-        },
-        Exit {
-            store: PartialStore::new(),
-            r0: None,
             no_bytes: [R3].into(),
+            ..exit_with(PartialStore::new())
         },
     ];
-    assert_eq!(Returns::of_exits(&exits), Some(Returns::Always(copied)));
+    assert_eq!(
+        Returns::of_exits(&exits),
+        Some(Returns::Always(Outcome::holding(copied)))
+    );
 }

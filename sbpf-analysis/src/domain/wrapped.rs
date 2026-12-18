@@ -126,20 +126,31 @@ impl Wrapped {
         Wrapped::from_to(start, start.wrapping_add(span as u64))
     }
 
-    /// Those of these numbers from `lo` up to `hi` (`lo ≤ hi`, not wrapping): the smallest arc
-    /// holding them, or none.
-    pub fn meet_range(self, lo: u64, hi: u64) -> Option<Wrapped> {
+    /// These numbers as ranges that do not wrap: one, or two either side of zero.
+    fn ranges(self) -> impl Iterator<Item = (u64, u64)> {
         let parts = match self.lo <= self.hi {
             true => [Some((self.lo, self.hi)), None],
             false => [Some((self.lo, u64::MAX)), Some((0, self.hi))],
         };
-        parts
-            .into_iter()
-            .flatten()
+        parts.into_iter().flatten()
+    }
+
+    /// Those of these numbers from `lo` up to `hi` (`lo ≤ hi`, not wrapping): the smallest arc
+    /// holding them, or none.
+    pub fn meet_range(self, lo: u64, hi: u64) -> Option<Wrapped> {
+        self.ranges()
             .filter_map(|(a, b)| {
                 let (a, b) = (a.max(lo), b.min(hi));
                 (a <= b).then(|| Wrapped::from_to(a, b))
             })
+            .reduce(Wrapped::hull)
+    }
+
+    /// The numbers both hold: the smallest arc holding them, or none.
+    pub fn meet(self, other: Wrapped) -> Option<Wrapped> {
+        other
+            .ranges()
+            .filter_map(|(lo, hi)| self.meet_range(lo, hi))
             .reduce(Wrapped::hull)
     }
 

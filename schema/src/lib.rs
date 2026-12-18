@@ -224,6 +224,10 @@ pub struct SummaryRow {
     pub unknown_imports: String,
     /// How the scan took addresses moved by numbers; empty in files written before it was recorded.
     pub addressing: Option<Addressing>,
+    /// The program's allocator as the scan took it (sbpf-analysis `heap`), one per executable
+    /// range, ';'-separated: `bump_down at 0x…`, proved; `no_cursor`; or `not_modelled: ` and why,
+    /// with the address it concerns. Empty in files written before it was recorded.
+    pub allocator: Option<String>,
 }
 
 /// One row of vulnerable.csv: one piece of evidence for quantum-vulnerable crypto.
@@ -393,6 +397,7 @@ mod tests {
             roots_found: false,
             unknown_imports: String::new(),
             addressing: Some(Addressing::WithinBlock),
+            allocator: Some("bump_down at 0x300000000".into()),
         });
         check(VulnerableRow {
             program_id: "P".into(),

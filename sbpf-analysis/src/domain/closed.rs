@@ -138,6 +138,9 @@ pub enum Val {
     Stack(Offset),
     /// The value read from this place: 1, 2, 4 or 8 bytes.
     Loaded(Place, u8),
+    /// An address in a block an allocator handed out during the current function, plus an offset
+    /// (`symbolic::Base::Fresh`): memory nothing the function was given reaches.
+    Fresh(Offset),
     /// None of those, but one of these numbers, read unsigned.
     Within(Wrapped),
 }

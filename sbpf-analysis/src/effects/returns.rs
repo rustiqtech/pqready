@@ -1,11 +1,11 @@
-//! How a function returns (`Returns`): with what memory holds at every return, or by the result
-//! that tells its returns apart.
+//! How a function returns (`Returns`): with what it yields and what memory holds (`Outcome`) at
+//! every return, or by the result that tells its returns apart.
 
 use crate::{
-    domain::{const_set::ConstSet, value::MAX_SET},
+    domain::{const_set::ConstSet, symbolic::Block, value::MAX_SET},
     effects::{
         memory::{ArgMemory, Len},
-        store::{Contents, PartialStore, met},
+        store::{Contents, PartialStore, Word, met},
     },
     sbpf::registers::Reg,
 };
@@ -19,27 +19,68 @@ pub enum ResultAt {
     Memory(ArgMemory),
 }
 
-/// What memory a function is given holds when it returns: at every return; or at every return
-/// whose result (`ResultAt`) may be each constant, and where it is none of them (`otherwise`), as
-/// a specification has one case for each way a function returns (JML's `normal_behavior` and
+/// What holds at a function's returns: the value it yields, as its callers read it, where
+/// anything is known of it; and what memory it is given holds.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Outcome {
+    pub yields: Option<Word>,
+    pub store: PartialStore,
+}
+
+impl Outcome {
+    /// Memory holding `store`, with nothing known of what is yielded.
+    pub fn holding(store: PartialStore) -> Outcome {
+        Outcome {
+            yields: None,
+            store,
+        }
+    }
+
+    /// What both imply: a word either may yield (`Word::either`), and what memory both hold
+    /// (`store::met`).
+    pub fn met(&self, other: &Outcome) -> Outcome {
+        let yields = match (&self.yields, &other.yields) {
+            (Some(a), Some(b)) => a.either(b),
+            _ => None,
+        };
+        Outcome {
+            yields,
+            store: met(&self.store, &other.store),
+        }
+    }
+
+    /// The blocks it says were handed out during the call: one it yields, and those memory holds.
+    pub fn blocks(&self) -> impl Iterator<Item = Block> + '_ {
+        let held = self.store.values().filter_map(|c| match c {
+            Contents::Word(w) => w.fresh,
+            _ => None,
+        });
+        self.yields.iter().filter_map(|w| w.fresh).chain(held)
+    }
+}
+
+/// How a function returns (`Outcome`): at every return; or at every return whose result
+/// (`ResultAt`) may be each constant, and where it is none of them (`otherwise`), as a
+/// specification has one case for each way a function returns (JML's `normal_behavior` and
 /// `exceptional_behavior`; Rust's `Ok` and `Err`). A return whose result is not known may return
 /// any, so what it holds is in every case, each the meet over the returns that may give it, and
 /// in `otherwise`, the meet over those returns alone; None where every result is known.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Returns {
-    Always(PartialStore),
+    Always(Outcome),
     By {
         result: ResultAt,
-        cases: BTreeMap<i64, PartialStore>,
-        otherwise: Option<PartialStore>,
+        cases: BTreeMap<i64, Outcome>,
+        otherwise: Option<Outcome>,
     },
 }
 
-/// What one return shows of what a function returns with: what memory it is given holds, the
-/// constants `r0` may be, where known, and the registers whose value on entry it proves at most
-/// zero (`no_bytes`), so that a run of their length holds no bytes there.
+/// What one return shows of what a function returns with: what memory it is given holds, what it
+/// yields (`yields`), the constants `r0` may be, where known, and the registers whose value on
+/// entry it proves at most zero (`no_bytes`), so that a run of their length holds no bytes there.
 pub struct Exit {
     pub store: PartialStore,
+    pub yields: Option<Word>,
     pub r0: Option<ConstSet>,
     pub no_bytes: BTreeSet<Reg>,
 }
@@ -59,28 +100,87 @@ impl Exit {
     }
 }
 
+/// What every one of `outcomes` implies (`Outcome::met`); None for none.
+fn met_all<'a>(outcomes: impl IntoIterator<Item = &'a Outcome>) -> Option<Outcome> {
+    let mut outcomes = outcomes.into_iter();
+    let first = outcomes.next()?.clone();
+    Some(outcomes.fold(first, |kept, here| kept.met(here)))
+}
+
 impl Returns {
-    /// What memory holds at every return, whatever the result: the meet over the cases.
-    pub(super) fn always(&self) -> PartialStore {
+    /// What holds at every return, whatever the result: the meet over the cases.
+    pub fn always(&self) -> Outcome {
+        met_all(self.outcomes()).unwrap_or_default()
+    }
+
+    /// The result that tells its returns apart, if one does.
+    fn result(&self) -> Option<ResultAt> {
         match self {
-            Returns::Always(store) => store.clone(),
+            Returns::Always(_) => None,
+            Returns::By { result, .. } => Some(*result),
+        }
+    }
+
+    /// What holds at the returns that may give the result constant `c`: its case, or else
+    /// `otherwise`, whose returns may give any; with `c` none, at those giving none of the cases'
+    /// constants, `otherwise`. At every return, where no result tells them apart. None where no
+    /// return gives it.
+    fn case(&self, c: Option<i64>) -> Option<&Outcome> {
+        match self {
+            Returns::Always(outcome) => Some(outcome),
             Returns::By {
                 cases, otherwise, ..
-            } => {
-                let mut stores = cases.values().chain(otherwise);
-                let first = stores.next().cloned().unwrap_or_default();
-                stores.fold(first, |kept, here| met(&kept, here))
-            }
+            } => c.and_then(|c| cases.get(&c)).or(otherwise.as_ref()),
+        }
+    }
+
+    /// Each outcome: of every return, or of each case, `otherwise` last.
+    pub fn outcomes(&self) -> Box<dyn Iterator<Item = &Outcome> + '_> {
+        match self {
+            Returns::Always(outcome) => Box::new(std::iter::once(outcome)),
+            Returns::By {
+                cases, otherwise, ..
+            } => Box::new(cases.values().chain(otherwise)),
+        }
+    }
+
+    /// Each outcome, with the constant its case is for (none: every return, or `otherwise`), to be
+    /// changed.
+    fn outcomes_mut(&mut self) -> Vec<(Option<i64>, &mut Outcome)> {
+        match self {
+            Returns::Always(outcome) => vec![(None, outcome)],
+            Returns::By {
+                cases, otherwise, ..
+            } => cases
+                .iter_mut()
+                .map(|(&c, o)| (Some(c), o))
+                .chain(otherwise.as_mut().map(|o| (None, o)))
+                .collect(),
         }
     }
 
     /// Each store, to be changed alike.
     pub(super) fn stores_mut(&mut self) -> Vec<&mut PartialStore> {
-        match self {
-            Returns::Always(store) => vec![store],
-            Returns::By {
-                cases, otherwise, ..
-            } => cases.values_mut().chain(otherwise.as_mut()).collect(),
+        let outcomes = self.outcomes_mut().into_iter();
+        outcomes.map(|(_, o)| &mut o.store).collect()
+    }
+
+    /// What it yields in each case as `last` had it, or nothing known where that has moved since,
+    /// so that a cycle's passes end (see `summaries::grown`): its case in `last`, by the same
+    /// result (`case`), or else what every return of `last` says. A case `last` did not have keeps
+    /// it: there are at most `MAX_SET`.
+    pub(super) fn widen_yields(&mut self, last: &Returns) {
+        let same_result = self.result() == last.result();
+        let every = last.always();
+        for (c, o) in self.outcomes_mut() {
+            let was = if same_result {
+                last.case(c)
+            } else {
+                Some(&every)
+            };
+            if was.is_some_and(|was| was.yields != o.yields) {
+                o.yields = None;
+            }
         }
     }
 
@@ -89,52 +189,27 @@ impl Returns {
     /// whose returns may give it, or nothing, having no return that does), while at most `MAX_SET`;
     /// otherwise what every return says (`always`).
     pub(super) fn met(&self, other: &Returns) -> Returns {
-        match (self, other) {
-            (
+        let keys = |r: &Returns| match r {
+            Returns::Always(_) => BTreeSet::new(),
+            Returns::By { cases, .. } => cases.keys().copied().collect(),
+        };
+        let keys: BTreeSet<i64> = keys(self).union(&keys(other)).copied().collect();
+        match self.result().filter(|_| keys.len() <= MAX_SET) {
+            Some(result) if other.result() == Some(result) => {
+                let both = |c: Option<i64>| match (self.case(c), other.case(c)) {
+                    (Some(a), Some(b)) => Some(a.met(b)),
+                    (a, b) => a.or(b).cloned(),
+                };
                 Returns::By {
                     result,
-                    cases,
-                    otherwise,
-                },
-                Returns::By {
-                    result: theirs,
-                    cases: their_cases,
-                    otherwise: their_otherwise,
-                },
-            ) if result == theirs
-                && cases
-                    .keys()
-                    .chain(their_cases.keys())
-                    .collect::<BTreeSet<_>>()
-                    .len()
-                    <= MAX_SET =>
-            {
-                let side =
-                    |cases: &BTreeMap<i64, PartialStore>,
-                     otherwise: &Option<PartialStore>,
-                     c: &i64| { cases.get(c).or(otherwise.as_ref()).cloned() };
-                let both = |a: Option<PartialStore>, b: Option<PartialStore>| match (a, b) {
-                    (Some(a), Some(b)) => Some(met(&a, &b)),
-                    (a, b) => a.or(b),
-                };
-                let keys: BTreeSet<i64> = cases.keys().chain(their_cases.keys()).copied().collect();
-                let cases = keys
-                    .into_iter()
-                    .filter_map(|c| {
-                        let store = both(
-                            side(cases, otherwise, &c),
-                            side(their_cases, their_otherwise, &c),
-                        )?;
-                        Some((c, store))
-                    })
-                    .collect();
-                Returns::By {
-                    result: *result,
-                    cases,
-                    otherwise: both(otherwise.clone(), their_otherwise.clone()),
+                    cases: keys
+                        .into_iter()
+                        .filter_map(|c| Some((c, both(Some(c))?)))
+                        .collect(),
+                    otherwise: both(None),
                 }
             }
-            _ => Returns::Always(met(&self.always(), &other.always())),
+            _ => Returns::Always(self.always().met(&other.always())),
         }
     }
 
@@ -142,14 +217,20 @@ impl Returns {
     /// register, pointers and offset, that tells them apart: where each return's result is one of
     /// known constants, or not known, and the cases (`otherwise` too) do not all say the same.
     /// Over `MAX_SET` constants, or where no result tells returns apart, what every return says.
-    /// Each return holds the runs of no bytes there (`Exit::holding`). None for no return.
+    /// The memory they hold tells cases apart; what each yields goes with it. Each return holds
+    /// the runs of no bytes there (`Exit::holding`). None for no return.
     pub fn of_exits(exits: &[Exit]) -> Option<Returns> {
-        let holding: Vec<PartialStore> = exits.iter().map(|e| e.holding(exits)).collect();
-        let first = holding.first()?;
-        let always = || {
-            let rest = holding[1..].iter();
-            Returns::Always(rest.fold(first.clone(), |kept, here| met(&kept, here)))
-        };
+        let holding: Vec<Outcome> = exits
+            .iter()
+            .map(|e| Outcome {
+                yields: e.yields.clone(),
+                store: e.holding(exits),
+            })
+            .collect();
+        if holding.is_empty() {
+            return None;
+        }
+        let always = || Returns::Always(met_all(&holding).unwrap_or_default());
         let mut candidates = vec![ResultAt::R0];
         let mut memory: BTreeSet<ArgMemory> = BTreeSet::new();
         for e in exits {
@@ -177,27 +258,24 @@ impl Returns {
             if keys.is_empty() || keys.len() > MAX_SET {
                 continue;
             }
-            let meet = |stores: &mut dyn Iterator<Item = &PartialStore>| {
-                let first = stores.next()?.clone();
-                Some(stores.fold(first, |kept, here| met(&kept, here)))
-            };
-            let cases: BTreeMap<i64, PartialStore> = keys
+            let cases: BTreeMap<i64, Outcome> = keys
                 .iter()
                 .filter_map(|&c| {
-                    let mut giving = holding.iter().zip(&results).filter_map(|(store, r)| {
+                    let giving = holding.iter().zip(&results).filter_map(|(outcome, r)| {
                         r.as_ref()
                             .is_none_or(|set| set.contains(&c))
-                            .then_some(store)
+                            .then_some(outcome)
                     });
-                    Some((c, meet(&mut giving)?))
+                    Some((c, met_all(giving)?))
                 })
                 .collect();
-            let mut not_known = holding
+            let not_known = holding
                 .iter()
                 .zip(&results)
-                .filter_map(|(store, r)| r.is_none().then_some(store));
-            let otherwise = meet(&mut not_known);
-            let stores: Vec<&PartialStore> = cases.values().chain(&otherwise).collect();
+                .filter_map(|(outcome, r)| r.is_none().then_some(outcome));
+            let otherwise = met_all(not_known);
+            let stores: Vec<&PartialStore> =
+                cases.values().chain(&otherwise).map(|o| &o.store).collect();
             if stores.iter().all(|&store| store == stores[0]) {
                 continue;
             }

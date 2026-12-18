@@ -2,9 +2,16 @@
 //! a word as its callers can read it, or copies of memory it is given; met over its returns.
 
 use crate::{
-    domain::{const_set::ConstSet, offset::Offset, value::MAX_SET, wrapped::Wrapped},
+    domain::{
+        const_set::ConstSet,
+        offset::Offset,
+        pointers::Pointers,
+        symbolic::{Affine, Base, Block, Ident, Term},
+        value::{MAX_SET, Value},
+        wrapped::Wrapped,
+    },
     effects::memory::{ArgMemory, ArgStart, Len},
-    sbpf::registers::Reg,
+    sbpf::{memory_map, registers::Reg},
 };
 use imbl::OrdMap;
 use std::collections::BTreeSet;
@@ -29,14 +36,19 @@ pub enum Contents {
     CopyOf(ArgStart),
 }
 
-/// An 8-byte word a function leaves in memory, as its callers can read it: one of `numbers`, read
-/// unsigned, or what one of `given`'s registers holds on entry plus an offset, as an address a
-/// function stores there may be one it allocated or one it was given. None of `numbers`: only
-/// those. At most `MAX_SET` of `given`.
+/// An 8-byte word as callers of the function holding it can read it, in memory it leaves or as what
+/// it yields: one of `numbers`, read unsigned, what one of `given`'s registers holds on entry plus
+/// an offset, or the start of a block an allocator handed out during the function (`fresh`, as the
+/// function names it: `symbolic::Block`), as an address a function stores there may be one it
+/// allocated or one it was given. None of `numbers`: only the others. At most `MAX_SET` of
+/// `given`. Whichever it is, it is one of `bounds`, read unsigned: what the function learned of
+/// its numbers on the way, as a register's value it compared.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Word {
     pub numbers: Option<Wrapped>,
     pub given: BTreeSet<(Reg, i64)>,
+    pub fresh: Option<Block>,
+    pub bounds: Wrapped,
 }
 
 impl Word {
@@ -45,6 +57,8 @@ impl Word {
         Word {
             numbers: Some(numbers),
             given: BTreeSet::new(),
+            fresh: None,
+            bounds: numbers,
         }
     }
 
@@ -53,27 +67,137 @@ impl Word {
         Word {
             numbers: None,
             given: [(reg, offset)].into(),
+            fresh: None,
+            bounds: Wrapped::ALL,
         }
     }
 
-    /// What a word holding this or `other` holds: the smallest arc holding either's numbers, and
-    /// either's registers; None past `MAX_SET` of those.
+    /// The start of block `block`.
+    pub fn fresh(block: Block) -> Word {
+        Word {
+            numbers: None,
+            given: BTreeSet::new(),
+            fresh: Some(block),
+            bounds: Wrapped::ALL,
+        }
+    }
+
+    /// This word within `bounds` too.
+    pub fn within(self, bounds: Wrapped) -> Word {
+        Word {
+            bounds: self.bounds.meet(bounds).unwrap_or(self.bounds),
+            ..self
+        }
+    }
+
+    /// The word value `v` is, as callers of the function holding it read it: the numbers its
+    /// constants are on; what a register held on entry plus a constant; the start of a block handed
+    /// out; or else the numbers it may be, where bounded; each within the numbers `v` may be. None
+    /// where nothing is known of it.
+    pub(crate) fn of(v: &Value) -> Option<Word> {
+        let bounds = v.bounds();
+        let word = match (&v.consts, v.affine()) {
+            (Some(_), _) => Word::numbers(bounds),
+            (
+                None,
+                Some(Affine {
+                    base: Base::Fresh(block),
+                    term: Term::None,
+                    k: 0,
+                }),
+            ) => Word::fresh(block),
+            (
+                None,
+                Some(Affine {
+                    base:
+                        Base::Arg {
+                            reg,
+                            pointers: Pointers::NONE,
+                        },
+                    term: Term::None,
+                    k,
+                }),
+            ) => Word::given(reg, k),
+            _ if bounds.is_all() => return None,
+            _ => Word::numbers(bounds),
+        };
+        Some(word.within(bounds))
+    }
+
+    /// The value this word is to a reader that has what a register held on entry plus an offset as
+    /// `given` gives it, and names block `b` as `name` does (none: a block it does not tell apart):
+    /// the start of the block, where the word is that or a number below the stack's region
+    /// (`fresh_or_below_stack`); nothing known of a word that may be a block or something else;
+    /// what the one register it names held plus the offset, where it names no numbers; else one of
+    /// the numbers, or of those the registers it names may be plus the offsets; each within its
+    /// bounds. None where nothing is known. The one reading of a word: by the function holding it
+    /// (`runs::held_at`), and by its callers (`interpret::transfer`).
+    pub(crate) fn read(
+        &self,
+        given: impl Fn(Reg, i64) -> Value,
+        name: impl Fn(Block) -> Option<Block>,
+    ) -> Option<Value> {
+        let only = self.given.iter().next().filter(|_| self.given.len() == 1);
+        let read = match (self.fresh_or_below_stack().and_then(name), self.fresh, only) {
+            (Some(block), _, _) => Value::of(Ident::Affine(Affine::of(Base::Fresh(block)))),
+            (None, Some(_), _) => Value::default(),
+            (None, None, Some(&(reg, k))) if self.numbers.is_none() => given(reg, k),
+            (None, None, _) => {
+                let registers = self.given.iter().map(|&(reg, k)| given(reg, k).bounds());
+                let within = registers.chain(self.numbers).reduce(Wrapped::hull);
+                Value {
+                    within: within.unwrap_or(Wrapped::ALL),
+                    ..Value::default()
+                }
+            }
+        };
+        let read = Value {
+            within: read.within.meet(self.bounds).unwrap_or(read.within),
+            ..read
+        };
+        let known = read.ident.is_some() || read.consts.is_some() || !read.within.is_all();
+        known.then_some(read)
+    }
+
+    /// Whether it is the start of a block handed out, or else a number below the stack's region,
+    /// as a null or dangling pointer is (`memory_map::below_stack`): an address through which a
+    /// write reaches no memory the function was given.
+    pub fn fresh_or_below_stack(&self) -> Option<Block> {
+        let below = self.numbers.is_none_or(memory_map::below_stack);
+        self.fresh.filter(|_| below && self.given.is_empty())
+    }
+
+    /// What a word holding this or `other` holds: the smallest arc holding either's numbers,
+    /// either's registers, and the block either was handed, within the smallest arc holding
+    /// either's bounds; None past `MAX_SET` registers, or for two blocks.
     pub fn either(&self, other: &Word) -> Option<Word> {
         let numbers = match (self.numbers, other.numbers) {
             (Some(a), Some(b)) => Some(a.hull(b)),
             (a, b) => a.or(b),
         };
         let given: BTreeSet<(Reg, i64)> = self.given.union(&other.given).copied().collect();
-        (given.len() <= MAX_SET).then_some(Word { numbers, given })
+        let fresh = match (self.fresh, other.fresh) {
+            (Some(a), Some(b)) if a != b => return None,
+            (a, b) => a.or(b),
+        };
+        (given.len() <= MAX_SET).then_some(Word {
+            numbers,
+            given,
+            fresh,
+            bounds: self.bounds.hull(other.bounds),
+        })
+    }
+
+    /// The word 8 bytes holding one of `values` are.
+    pub fn of_constants(values: &ConstSet) -> Option<Word> {
+        Wrapped::holding(values.iter().copied()).map(Word::numbers)
     }
 
     /// The word a run of contents `c` holds, as one: a word's, or 8 bytes of one of constants.
     pub fn of_contents(c: &Contents) -> Option<Word> {
         match c {
             Contents::Word(word) => Some(word.clone()),
-            Contents::Constant { width: 8, values } => {
-                Wrapped::holding(values.iter().copied()).map(Word::numbers)
-            }
+            Contents::Constant { width: 8, values } => Word::of_constants(values),
             _ => None,
         }
     }

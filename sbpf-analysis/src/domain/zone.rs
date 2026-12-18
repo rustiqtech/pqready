@@ -273,16 +273,27 @@ impl Zone {
         self.bounds.iter().any(|&((x, y), _)| on(x) || on(y))
     }
 
-    /// The bounds both zones have, each the weaker of the two: what holds on either path. Closed,
-    /// as both are.
+    /// The bounds both zones imply, each the weaker of the two: what holds on either path, on each
+    /// pair either holds, so that one implied through zero on one path is kept where the other
+    /// holds it. Closed, as both are.
     pub fn join(&self, other: &Zone) -> Zone {
         if self.same(other) {
             return self.clone();
         }
-        let bounds = self
+        let mut pairs: Vec<(Var, Var)> = self
             .bounds
             .iter()
-            .filter_map(|&((x, y), a)| Some(((x, y), a.max(other.closed_bound(x, y)?))))
+            .chain(other.bounds.iter())
+            .map(|&(pair, _)| pair)
+            .collect();
+        pairs.sort_unstable();
+        pairs.dedup();
+        let bounds = pairs
+            .into_iter()
+            .filter_map(|(x, y)| {
+                let weaker = self.closed_bound(x, y)?.max(other.closed_bound(x, y)?);
+                Some(((x, y), weaker))
+            })
             .collect();
         Zone::of(bounds)
     }
@@ -443,5 +454,19 @@ mod tests {
         assert_eq!(z.bound(Var::Zero, Var::Times(sym(2), 8)), None);
         assert_eq!(z.bound(Var::Entry(R3), Var::Times(sym(1), 8)), Some(8));
         assert_eq!(z.bound(Var::Zero, Var::Times(sym(1), 8)), Some(0));
+    }
+
+    #[test]
+    fn a_join_keeps_a_bound_one_side_implies_through_zero_and_the_other_holds() {
+        // s1 = 0 ≤ s2 on one path; s1 = s2 - 8 on the other: s1 ≤ s2 on both, whichever comes
+        // first.
+        let mut zero = Zone::default();
+        zero.equate(s(1), Var::Zero, 0);
+        zero.add(Var::Zero, s(2), 0);
+        let mut below = Zone::default();
+        below.equate(s(1), s(2), -8);
+        for joined in [zero.join(&below), below.join(&zero)] {
+            assert_eq!(joined.bound(s(1), s(2)), Some(0));
+        }
     }
 }

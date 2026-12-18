@@ -1,6 +1,7 @@
 //! What pqready reports of one ELF (`ElfReport`): the program loaded (`program::elf`), each
-//! executable range analysed (`interpret`) with the ready-made observer (`observe::snapshots`),
-//! and the rules run over what it records (`rules`).
+//! executable range analysed (`interpret`) with the ready-made observer (`observe::snapshots`)
+//! and the program's allocator where it is proved (`heap`), and the rules run over what it records
+//! (`rules`).
 //!
 //! A syscall site not reachable from any root through direct calls is counted separately as
 //! possible dead code.
@@ -14,7 +15,7 @@ use anyhow::Result;
 #[cfg(test)]
 use sbpf_analysis::observe::snapshots::FnSnapshots;
 use sbpf_analysis::{
-    interpret::range::analyze_range,
+    heap::analyse::analyze_range,
     observe::snapshots::{RangeSnapshots, Snapshots},
     program::elf::{Evidence, Program},
     sbpf::{Call, classify_calls},
@@ -75,6 +76,9 @@ pub struct ElfReport {
     pub chain_steps: Vec<hashchain::ChainStep>,
     /// Where invoked programs' IDs are read (see `cpi`).
     pub invokes: Vec<cpi::Invoke>,
+    /// The allocator each executable range was analysed with, or why none (sbpf-analysis
+    /// `heap::analyse::Heap`).
+    pub allocators: Vec<String>,
 }
 
 /// What pqready reports of the ELF `bytes`, the runtime's syscalls being `semantics`, with the
@@ -108,7 +112,8 @@ pub fn scan_elf(bytes: &[u8], semantics: &Semantics, rbs: &[RefBytes]) -> Result
         report.roots_found |= roots_found;
 
         let snapshots = || Snapshots::new(code, &calls);
-        let analysis = analyze_range(code, &calls, &roots, semantics, &snapshots);
+        let (analysis, heap) = analyze_range(code, &calls, &roots, semantics, &snapshots);
+        report.allocators.push(heap.to_string());
         let range = RangeSnapshots::of(code, &calls, semantics, &analysis);
         for (id, f) in report.located_ids.iter().zip(facts.iter_mut()) {
             f.merge(&precompile::region_facts(id, &range, regions));

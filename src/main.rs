@@ -306,6 +306,7 @@ fn scan_one(path: &Path, addressing: Addressing) -> Result<()> {
     if !r.parse_note.is_empty() {
         println!("note: {}", r.parse_note);
     }
+    println!("allocator={}", r.allocators.join(";"));
 
     for v in vulnerable_rows(&program_id, &r, &semantics) {
         print!(
@@ -801,6 +802,7 @@ fn scan_program(
         roots_found: false,
         unknown_imports: String::new(),
         addressing: Some(recorded(semantics.addressing)),
+        allocator: None,
     };
 
     let bytes = match fs::read(elf_path(raw, p)) {
@@ -846,6 +848,7 @@ fn scan_program(
     s.unresolved_static_hashes = r.unresolved_static_hashes.len();
     s.indirect_calls = r.indirect_calls;
     s.roots_found = r.roots_found;
+    s.allocator = Some(r.allocators.join(";"));
     s.unknown_imports = vrows
         .iter()
         .filter(|v| v.class == Class::Unknown)

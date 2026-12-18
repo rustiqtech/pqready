@@ -29,6 +29,20 @@ pub trait Observer: Send {
     fn finish(self) -> Self::Facts;
 }
 
+/// Two observers of one function, each shown every state, each recording its own.
+impl<A: Observer, B: Observer> Observer for (A, B) {
+    type Facts = (A::Facts, B::Facts);
+
+    fn before(&mut self, idx: usize, state: &StateView<'_>) {
+        self.0.before(idx, state);
+        self.1.before(idx, state);
+    }
+
+    fn finish(self) -> Self::Facts {
+        (self.0.finish(), self.1.finish())
+    }
+}
+
 /// One state of a function before an instruction, in closed terms (`Value::closed`).
 pub struct StateView<'a> {
     state: &'a State,
@@ -37,6 +51,11 @@ pub struct StateView<'a> {
 impl<'a> StateView<'a> {
     pub(crate) fn of(state: &'a State) -> StateView<'a> {
         StateView { state }
+    }
+
+    /// The state itself, for observers within the crate that ask it for facts (`heap::proof`).
+    pub(crate) fn state(&self) -> &'a State {
+        self.state
     }
 
     /// The value register `r` holds.

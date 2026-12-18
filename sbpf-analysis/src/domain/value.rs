@@ -179,8 +179,8 @@ impl Value {
     }
 
     /// What the rules see of this value (`Val`), its offsets bounded by `zone`: its constants; an
-    /// address in the frame, or in memory reached from a register on entry; or a value loaded from
-    /// a place; failing those, the numbers it may be, where bounded.
+    /// address in the frame, in memory reached from a register on entry, or in a block handed out;
+    /// or a value loaded from a place; failing those, the numbers it may be, where bounded.
     pub(crate) fn closed(&self, zone: &Zone) -> Val {
         if let Some(c) = &self.consts {
             return Val::Consts(c.clone());
@@ -193,6 +193,7 @@ impl Value {
             Some(Ident::Affine(a)) => match a.base {
                 Base::Frame => Val::Stack(offset_in(a, zone)),
                 Base::Arg { reg, pointers } => Val::Entry(reg, pointers, offset_in(a, zone)),
+                Base::Fresh(_) => Val::Fresh(offset_in(a, zone)),
                 Base::Zero if a.term == Term::None => consts(a.k),
                 _ => unknown(),
             },
@@ -260,7 +261,8 @@ pub(crate) fn offset_in(a: Affine, zone: &Zone) -> Offset {
     }
 }
 
-/// The place address `a` is, as far as `zone` bounds it: none for a constant address.
+/// The place address `a` is, as far as `zone` bounds it: none for a constant address or one in a
+/// block handed out.
 pub(crate) fn place_in(a: Affine, zone: &Zone) -> Option<Place> {
     let offset = offset_in(a, zone);
     match a.base {
@@ -270,7 +272,7 @@ pub(crate) fn place_in(a: Affine, zone: &Zone) -> Option<Place> {
             pointers,
             offset,
         }),
-        Base::Zero => None,
+        Base::Zero | Base::Fresh(_) => None,
     }
 }
 
