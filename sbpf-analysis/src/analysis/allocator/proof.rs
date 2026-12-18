@@ -3,9 +3,11 @@
 //! zero-fills the heap, so the invariant holds before the first step; the only steps that can
 //! break it are writes reaching the cursor, and calls given an address from which their callee
 //! could write it. An observer (`Obligations`) checks each such step on every state the analysis
-//! reaches with the model assumed; `prove` gathers what every function showed, and asks each call
-//! given such an address what its callee writes. Where every obligation holds, the invariant holds
-//! in every execution, and the analysis made under it stands.
+//! reaches with the model assumed; `Proof` takes what the functions of each level of the call
+//! graph showed as soon as the level is analysed, callees first, and asks each call given such an
+//! address what its callee writes. Where every obligation holds, the invariant holds in every
+//! execution, and the analysis made under it stands; at the first level where one does not, that
+//! analysis stops (see `analysis::analyze_range`).
 //!
 //! Under the block model (`model::addressing`) and the provenance rule `model::allocator` states,
 //! only an address counted from a constant in the heap's region reaches the cursor: one counted
@@ -19,7 +21,7 @@ use crate::{
     flow::liveness::{self, RegSet},
     interpret::{
         observer::{Observer, StateView},
-        range::Analysis,
+        range::Summaries,
         state::State,
     },
     model::allocator::{Allocator, CursorAccess},
@@ -67,7 +69,7 @@ pub struct Violation {
 
 /// What `Obligations` found in one function: the first obligation that does not hold, if any; and
 /// each call given an address counted from a constant in the heap's region, and in which register,
-/// for `prove` to ask the callee's effects of.
+/// for `Proof` to ask the callee's effects of.
 #[derive(Debug, Default)]
 pub struct Checked {
     pub violation: Option<Violation>,
@@ -186,54 +188,77 @@ pub(super) fn from_heap_constant(v: &Value) -> bool {
     constant || counted
 }
 
-/// The first obligation, by instruction, that does not hold in `analysis`, made with the model
-/// assumed, of `code`, whose calls are `calls`: as each function's observer found it (`checked`),
-/// and, for each call given an address counted from a heap constant, where the callee may write
-/// through it and returns. An internal callee may where it reads the register
-/// (`liveness::read_on_entry`) and
-/// writes memory reached from it, or not told apart; a syscall, by `semantics`, where it writes
-/// memory reached from it: the program a syscall invokes has a heap of its own; anything else may.
-pub fn prove<F>(
-    analysis: &Analysis<F>,
-    checked: &BTreeMap<usize, Checked>,
-    code: &Code,
-    calls: &Calls,
-    semantics: &Semantics,
-) -> Result<(), Violation> {
-    static NONE: Effects = Effects::new();
-    let mut first = checked.values().filter_map(|c| c.violation).min();
-    let mut reads: BTreeMap<usize, RegSet> = BTreeMap::new();
-    for &(at, r) in checked.values().flat_map(|c| &c.passed) {
-        let through = |effects: &Effects, unknown_too: bool| {
-            effects
-                .may()
-                .filter_map(MayEffect::written)
-                .any(|m| match m {
-                    Memory::Unknown => unknown_too,
-                    Memory::Arg(m) => m.reg == r,
-                    Memory::OffStack => false,
-                })
-        };
-        let (returns, writes) = match calls.get(&at) {
-            Some(Call::Syscall { name, .. }) => {
-                let effects = semantics.syscall_effects(name);
-                (effects.must().returns().is_some(), through(effects, false))
-            }
-            Some(Call::Internal(t)) => {
-                let effects = analysis.effects.get(t).unwrap_or(&NONE);
-                let read = liveness::read_on_entry(code, calls, *t, &mut reads);
-                let returns = effects.must().returns().is_some();
-                (returns, read.contains(r) && through(effects, true))
-            }
-            _ => (true, through(unknown(), true)),
-        };
-        if returns && writes {
-            let found = Violation {
-                obligation: Obligation::HeapConstantPassed,
-                at,
-            };
-            first = Some(first.map_or(found, |v| v.min(found)));
+/// The proof's checks of what the analysis made with the model assumed found in `code`, whose
+/// calls are `calls` and whose syscalls do what `semantics` says, a level of the call graph at a
+/// time (`level`).
+pub struct Proof<'a> {
+    code: &'a Code,
+    calls: &'a Calls,
+    semantics: &'a Semantics,
+    /// The registers each internal callee asked about reads on entry, kept from level to level
+    /// (`liveness::read_on_entry`).
+    reads: BTreeMap<usize, RegSet>,
+}
+
+impl<'a> Proof<'a> {
+    pub fn new(code: &'a Code, calls: &'a Calls, semantics: &'a Semantics) -> Proof<'a> {
+        Proof {
+            code,
+            calls,
+            semantics,
+            reads: BTreeMap::new(),
         }
     }
-    first.map_or(Ok(()), Err)
+
+    /// The first obligation, by instruction, that does not hold in the functions of one level of
+    /// the call graph, just analysed: as each function's observer found it (`checked`), and, for
+    /// each call given an address counted from a heap constant, where the callee, whose effects
+    /// are among `summaries`, may write through it and returns. An internal callee may where it
+    /// reads the register (`liveness::read_on_entry`) and writes memory reached from it, or not
+    /// told apart; a syscall, by the semantics, where it writes memory reached from it: the
+    /// program a syscall invokes has a heap of its own; anything else may.
+    pub fn level<'c>(
+        &mut self,
+        checked: impl IntoIterator<Item = &'c Checked>,
+        summaries: &Summaries,
+    ) -> Result<(), Violation> {
+        static NONE: Effects = Effects::new();
+        let mut found: Vec<Violation> = Vec::new();
+        for c in checked {
+            found.extend(c.violation);
+            for &(at, r) in &c.passed {
+                let through = |effects: &Effects, unknown_too: bool| {
+                    effects
+                        .may()
+                        .filter_map(MayEffect::written)
+                        .any(|m| match m {
+                            Memory::Unknown => unknown_too,
+                            Memory::Arg(m) => m.reg == r,
+                            Memory::OffStack => false,
+                        })
+                };
+                let (returns, writes) = match self.calls.get(&at) {
+                    Some(Call::Syscall { name, .. }) => {
+                        let effects = self.semantics.syscall_effects(name);
+                        (effects.must().returns().is_some(), through(effects, false))
+                    }
+                    Some(Call::Internal(t)) => {
+                        let effects = summaries.get(t).unwrap_or(&NONE);
+                        let read =
+                            liveness::read_on_entry(self.code, self.calls, *t, &mut self.reads);
+                        let returns = effects.must().returns().is_some();
+                        (returns, read.contains(r) && through(effects, true))
+                    }
+                    _ => (true, through(unknown(), true)),
+                };
+                if returns && writes {
+                    found.push(Violation {
+                        obligation: Obligation::HeapConstantPassed,
+                        at,
+                    });
+                }
+            }
+        }
+        found.into_iter().min().map_or(Ok(()), Err)
+    }
 }

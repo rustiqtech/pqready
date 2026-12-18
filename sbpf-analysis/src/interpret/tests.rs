@@ -18,7 +18,7 @@ use crate::{
     interpret::{
         function::{FnInfo, analyze_function, block_states, effects_at, entry_state},
         joined::{derived, joined_runs},
-        range::{Summaries, analyze_range},
+        range::{Level, Summaries, analyze_range, analyze_range_while},
         state::{MAX_STATES, PerState, State, States, one},
         transfer::{refined, transfer},
     },
@@ -35,6 +35,7 @@ use crate::{
 };
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::ops::ControlFlow;
 use std::sync::{Arc, LazyLock};
 
 const CURVE: &str = "observe";
@@ -321,6 +322,33 @@ fn a_syscall_the_semantics_are_given_is_named_and_does_what_they_say() {
     let analysis = analyze_range(&code, &calls, &[0].into(), &semantics, &observer);
     assert!(analysis.reaches_call(0));
     assert!(!analysis.reaches_call(1));
+}
+
+#[test]
+fn the_analysis_stops_after_the_level_it_is_told_to() {
+    // The root (0 to 1) calls a function (2 to 3) calling another (4): three levels. Told to stop
+    // after the second, it is shown two, the callees first, and stops with what it was told.
+    let prog = [
+        call_to(0, 2),
+        exit(),
+        call_to(2, 4),
+        exit(),
+        exit(), // 4
+    ];
+    let code = Code::decode(&prog.concat(), 0, 0);
+    let calls = classify_calls(&code, &RelocCalls::default(), &RUNTIME);
+    let observer = || Snapshots::new(&code, &calls);
+    let mut shown = Vec::new();
+    let mut go_on = |level: &Level<'_, _>| {
+        shown.push(level.analysed.len());
+        match shown.len() {
+            2 => ControlFlow::Break("second"),
+            _ => ControlFlow::Continue(()),
+        }
+    };
+    let stopped = analyze_range_while(&code, &calls, &[0].into(), &RUNTIME, &observer, &mut go_on);
+    assert_eq!(stopped.break_value(), Some("second"));
+    assert_eq!(shown, [1, 1]);
 }
 
 /// r1 at a curve call appended after `prog`, with add/sub modelled or not.

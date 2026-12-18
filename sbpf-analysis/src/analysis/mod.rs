@@ -9,11 +9,11 @@ pub mod allocator;
 use crate::{
     analysis::allocator::{
         infer::{self, NotModelled},
-        proof::{self, Obligations},
+        proof::{Checked, Obligations, Proof},
     },
     interpret::{
         observer::Observer,
-        range::{self, Analysis},
+        range::{self, Analysis, Level},
     },
     model::{addressing::Addressing, allocator::Allocator},
     program::code::{Calls, Code},
@@ -21,6 +21,7 @@ use crate::{
 };
 use std::collections::BTreeSet;
 use std::fmt;
+use std::ops::ControlFlow;
 
 /// What the analysis took of a range's allocator.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,8 +45,10 @@ impl fmt::Display for Heap {
 /// The functions of `code` analysed as `interpret::range::analyze_range` does, with the program's
 /// allocator where the code has one (`infer::allocator`) and `semantics` take addresses within
 /// blocks, which the proof needs: with the model assumed, and the proof's obligations checked on
-/// the states reached (`proof::prove`). Where they hold, that analysis stands; where they do not,
-/// or the model is not tried, the range is analysed without it.
+/// the states reached, a level of the call graph at a time, callees first (`Proof`). Where they
+/// hold, that analysis stands. Where one does not, that analysis stops at the end of the level,
+/// with the first obligation there that does not hold, by instruction; then, as where the model is
+/// not tried, the range is analysed without it.
 pub fn analyze_range<O: Observer>(
     code: &Code,
     calls: &Calls,
@@ -67,10 +70,17 @@ pub fn analyze_range<O: Observer>(
     };
     let modelled = semantics.clone().with_allocator(Some(allocator));
     let paired = || (observer(), Obligations::new(code, calls, allocator));
-    let (analysis, checked) = range::analyze_range(code, calls, roots, &modelled, &paired).split();
-    match proof::prove(&analysis, &checked, code, calls, &modelled) {
-        Ok(()) => (analysis, Heap::Proved(allocator)),
-        Err(violation) => {
+    let mut proof = Proof::new(code, calls, &modelled);
+    let holds = &mut |level: &Level<'_, (O::Facts, Checked)>| {
+        let checked = level.analysed.iter().map(|info| &info.facts.1);
+        match proof.level(checked, level.summaries) {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(violation) => ControlFlow::Break(violation),
+        }
+    };
+    match range::analyze_range_while(code, calls, roots, &modelled, &paired, holds) {
+        ControlFlow::Continue(analysis) => (analysis.split().0, Heap::Proved(allocator)),
+        ControlFlow::Break(violation) => {
             let at = code.vaddr_base + 8 * code.instrs[violation.at].slot as u64;
             without(NotModelled::Unproved(violation.obligation, at))
         }

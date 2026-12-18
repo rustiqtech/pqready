@@ -112,11 +112,12 @@ fn the_sdks_allocator_inlined_is_proved_and_returns_a_block_of_its_own() {
     assert!(yields_a_block(&analysis.summaries[&0]));
 }
 
-#[test]
-fn a_cursor_moved_up_is_not_the_model() {
+/// The cursor read and, where past its word, stored 8 higher (at slot 9), then `then` (slot 10 on,
+/// where slot 5 jumps past the store, to `then`'s second slot).
+fn cursor_moved_up(then: [[u8; 8]; 2]) -> Vec<[u8; 8]> {
     let [c0, c1] = lddw(4, CURSOR);
     let [m0, m1] = lddw(2, CURSOR + 8);
-    let prog = [
+    vec![
         c0,
         c1,                       // 0
         instr(LDXDW, 1, 4, 0, 0), // 2: r1 = *cursor
@@ -127,13 +128,30 @@ fn a_cursor_moved_up_is_not_the_model() {
         c0,
         c1,                       // 7
         instr(STXDW, 4, 1, 0, 0), // 9: *cursor = r1
-        exit(),
-        exit(), // 11
-    ];
-    let (_, heap, _) = analysed(&prog);
+        then[0],
+        then[1], // 11
+    ]
+}
+
+#[test]
+fn a_cursor_moved_up_is_not_the_model() {
+    let (_, heap, _) = analysed(&cursor_moved_up([exit(), exit()]));
     assert_eq!(
         heap,
         Heap::NotModelled(NotModelled::Unproved(Obligation::CursorMonotone, 9 * 8))
+    );
+}
+
+#[test]
+fn what_does_not_hold_in_a_callee_is_found_before_its_callers_are_analysed() {
+    // The root (0 to 11) moves the cursor up at 9, then calls a function (12 on) that does at 21:
+    // the callee, analysed first, is where the analysis with the model stops.
+    let mut prog = cursor_moved_up([call_to(10, 12), exit()]);
+    prog.extend(cursor_moved_up([exit(), exit()]));
+    let (_, heap, _) = analysed(&prog);
+    assert_eq!(
+        heap,
+        Heap::NotModelled(NotModelled::Unproved(Obligation::CursorMonotone, 21 * 8))
     );
 }
 

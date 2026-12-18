@@ -23,6 +23,8 @@ use crate::{
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
+use std::ops::ControlFlow;
 
 /// An executable range analysed, with what an observer recorded in each function (`F`).
 #[derive(Debug)]
@@ -107,13 +109,37 @@ pub fn analyze_range<O: Observer>(
     semantics: &Semantics,
     observer: &(dyn Fn() -> O + Sync),
 ) -> Analysis<O::Facts> {
+    let go_on = &mut |_: &Level<'_, O::Facts>| ControlFlow::<Infallible>::Continue(());
+    let ControlFlow::Continue(analysis) =
+        analyze_range_while(code, calls, roots, semantics, observer, go_on);
+    analysis
+}
+
+/// The functions of one level of the call graph, just analysed (see `analyze_callees_first`), and
+/// what every function analysed so far shows its callers.
+pub struct Level<'a, F> {
+    pub analysed: Vec<&'a FnInfo<F>>,
+    pub summaries: &'a Summaries,
+}
+
+/// Analyse the range as `analyze_range` does, while `go_on`, shown each level of the call graph
+/// once analysed, says to go on: where it breaks, with what it breaks with.
+pub fn analyze_range_while<O: Observer, B>(
+    code: &Code,
+    calls: &Calls,
+    roots: &BTreeSet<usize>,
+    semantics: &Semantics,
+    observer: &(dyn Fn() -> O + Sync),
+    go_on: &mut dyn FnMut(&Level<'_, O::Facts>) -> ControlFlow<B>,
+) -> ControlFlow<B, Analysis<O::Facts>> {
     let mut entries = roots.clone();
     entries.extend(calls.values().filter_map(|c| match c {
         Call::Internal(t) => Some(*t),
         _ => None,
     }));
     let graph = callgraph::of_code(code, calls, &entries, &|c| semantics.returns(c));
-    let (functions, summaries) = analyze_callees_first(code, calls, &graph, semantics, observer);
+    let (functions, summaries) =
+        analyze_callees_first(code, calls, &graph, semantics, observer, go_on)?;
 
     // Functions reachable from the roots through direct calls.
     let mut reachable = BTreeSet::new();
@@ -139,14 +165,14 @@ pub fn analyze_range<O: Observer>(
         .filter(|(f, s)| reachable.contains(*f) && !s.is_empty())
         .map(|(&f, s)| (f, s.clone()))
         .collect();
-    Analysis {
+    ControlFlow::Continue(Analysis {
         functions,
         reachable,
         entry_values,
         effects,
         #[cfg(test)]
         summaries,
-    }
+    })
 }
 
 /// What each function's callers see of it, its effects, keyed by its entry instruction.
@@ -155,17 +181,22 @@ pub type Summaries = FxHashMap<usize, Effects>;
 /// A function analysed: its entry instruction, what was recorded in it, and its summary.
 type Analysed<F> = (usize, FnInfo<F>, Effects);
 
+/// Every function analysed, by its entry instruction, with what was recorded in it.
+type Functions<F> = BTreeMap<usize, FnInfo<F>>;
+
 /// Analyse every function callee first, along `graph`, so that each call forgets only what its
 /// callee writes and takes up its other effects (see `effects`), and execution goes on after it only
 /// where the callee returns. Components of the call graph at the same level (one above the highest
-/// component they call) do not depend on each other, and are analysed in parallel.
-fn analyze_callees_first<O: Observer>(
+/// component they call) do not depend on each other, and are analysed in parallel; each level,
+/// once analysed, is shown to `go_on`, and analysis goes on only where it says to.
+fn analyze_callees_first<O: Observer, B>(
     code: &Code,
     calls: &Calls,
     graph: &CallGraph,
     semantics: &Semantics,
     observer: &(dyn Fn() -> O + Sync),
-) -> (BTreeMap<usize, FnInfo<O::Facts>>, Summaries) {
+    go_on: &mut dyn FnMut(&Level<'_, O::Facts>) -> ControlFlow<B>,
+) -> ControlFlow<B, (Functions<O::Facts>, Summaries)> {
     let stops = graph.stops(calls, &|c| semantics.returns(c));
     let (components, callees) = (&graph.components, &graph.callees);
     let mut component_of: FxHashMap<usize, usize> = FxHashMap::default();
@@ -204,12 +235,18 @@ fn analyze_callees_first<O: Observer>(
                 )
             })
             .collect();
+        let mut entries = Vec::new();
         for (e, info, summary) in done.into_iter().flatten() {
+            entries.push(e);
             fns.insert(e, info);
             summaries.insert(e, summary);
         }
+        go_on(&Level {
+            analysed: entries.iter().map(|e| &fns[e]).collect(),
+            summaries: &summaries,
+        })?;
     }
-    (fns, summaries)
+    ControlFlow::Continue((fns, summaries))
 }
 
 /// One component of the call graph: its functions, whether it is a cycle, and the functions of the
