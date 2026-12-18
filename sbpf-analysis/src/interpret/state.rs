@@ -5,7 +5,7 @@
 use crate::{
     domain::{
         const_set::ConstSet,
-        facts::{Fact, entails},
+        facts::{Fact, entails, signed_alike, unsigned_ranges},
         join::Merge,
         offset::Offset,
         runs::{
@@ -217,7 +217,10 @@ impl State {
 
     /// This state where `fact` holds, as on an edge out of a comparison (`facts::of_comparison`);
     /// None where it cannot: the zone bounds a difference (`Zone::add`), equal values each take the
-    /// other's constants (`equal`), and numbers within a range narrow to it (`bounded`).
+    /// other's constants (`equal`), numbers within a range narrow to it (`bounded`), and of two
+    /// values one below the other read unsigned, each's range narrows by the other's, and, where
+    /// neither is then past `i64::MAX`, the zone bounds their difference as for a signed
+    /// comparison.
     pub(super) fn assume(&mut self, fact: &Fact) -> Option<()> {
         match fact {
             &Fact::LessEq { a, b, k } => {
@@ -240,6 +243,27 @@ impl State {
                 lo,
                 hi,
             } => self.bounded(value, holding, *lo, *hi),
+            Fact::UnsignedLess {
+                low,
+                high,
+                strict,
+                holding,
+            } => {
+                // Each side's range narrowed by the other's; where neither is then past
+                // `i64::MAX`, the comparison is the signed one, which the zone takes in.
+                let ranges = unsigned_ranges(low, high, *strict)?;
+                for ((v, reg), (lo, hi)) in [low, high].into_iter().zip(holding).zip(ranges) {
+                    let held: Vec<Reg> = reg.iter().copied().collect();
+                    self.bounded(v, &held, lo, hi)?;
+                }
+                let affine = low.affine().zip(high.affine());
+                match affine {
+                    Some((a, b)) if ranges.iter().all(|&r| signed_alike(r)) => {
+                        self.assume(&Fact::less_eq(a, b, -i64::from(*strict)))
+                    }
+                    _ => Some(()),
+                }
+            }
         }
     }
 

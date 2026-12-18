@@ -21,19 +21,19 @@ pub enum Addressing {
     /// gives. Nothing assumed.
     #[default]
     Exact,
-    /// An address from the heap's region up, moved by any number, stays in the regions it points
-    /// into, as an allocated object lies in one region: the rule above, which the program's
-    /// language sets and the VM does not check.
+    /// An address in the heap's or the input's region, moved by any number, stays in the regions it
+    /// points into, as an allocated object lies in one region: the rule above, which the program's
+    /// language sets and the VM does not check. A number past the input's region, as a negative one
+    /// is, is no address (`memory_map::regions_of_address`).
     WithinBlock,
 }
 
 impl Addressing {
     /// The numbers an address with numbers `from` may be once moved, where exact arithmetic gives
-    /// `exact`: those; or, `WithinBlock`, where `from` are those of an address from the heap's
-    /// region up (`memory_map::regions_of_address`) and `exact` goes outside its regions, those
-    /// regions.
-    /// Of a number moved by an address, as of an index into memory, the same: which of two
-    /// operands is the address, numbers alone cannot tell.
+    /// `exact`: those; or, `WithinBlock`, where `from` are those of an address in the heap's or the
+    /// input's region (`memory_map::regions_of_address`) and `exact` goes outside its regions,
+    /// those regions.  Of a number moved by an address, as of an index into memory, the same: which
+    /// of two operands is the address, numbers alone cannot tell.
     pub fn moved(self, from: Wrapped, exact: Wrapped) -> Wrapped {
         match self {
             Addressing::Exact => exact,
@@ -60,22 +60,29 @@ mod tests {
 
     #[test]
     fn a_heap_address_moved_by_anything_stays_off_the_stack_only_within_blocks() {
-        let either = Wrapped::from_to(MM_HEAP_START + 8, 0);
+        let heap = Wrapped::from_to(MM_HEAP_START + 8, MM_HEAP_START + 0x8000);
         // Moved by a number not known.
-        assert!(!Addressing::Exact.off_stack(either, None, None));
-        assert!(Addressing::WithinBlock.off_stack(either, None, None));
+        assert!(!Addressing::Exact.off_stack(heap, None, None));
+        assert!(Addressing::WithinBlock.off_stack(heap, None, None));
         // Moved back past the heap's start.
-        assert!(!Addressing::Exact.off_stack(either, Some(-16), Some(-16)));
-        assert!(Addressing::WithinBlock.off_stack(either, Some(-16), Some(-16)));
+        assert!(!Addressing::Exact.off_stack(heap, Some(-16), Some(-16)));
+        assert!(Addressing::WithinBlock.off_stack(heap, Some(-16), Some(-16)));
         // Forward by a little, exactly.
-        assert!(Addressing::Exact.off_stack(either, Some(0x22), Some(0x22)));
+        assert!(Addressing::Exact.off_stack(heap, Some(0x22), Some(0x22)));
+        // A negative number is no address: moved, it is what arithmetic gives.
+        let minus_eight = Wrapped::of(-8);
+        let exact = minus_eight.plus(16);
+        assert_eq!(Addressing::WithinBlock.moved(minus_eight, exact), exact);
+        // Nor is zero or an address taken as one arc: it holds every negative number.
+        let either = Wrapped::from_to(MM_HEAP_START + 8, 0);
+        assert!(!Addressing::WithinBlock.off_stack(either, None, None));
         // Numbers in the stack's region are not moved within a block: frames are told apart by
         // their own bases.
         let stack = Wrapped::of(MM_STACK_START as i64);
         assert!(!Addressing::WithinBlock.off_stack(stack, None, None));
         assert_eq!(
-            Addressing::WithinBlock.moved(either, Wrapped::ALL),
-            Wrapped::from_to(MM_HEAP_START, REGION_SIZE - 1)
+            Addressing::WithinBlock.moved(heap, Wrapped::ALL),
+            Wrapped::from_to(MM_HEAP_START, MM_HEAP_START + REGION_SIZE - 1)
         );
     }
 }

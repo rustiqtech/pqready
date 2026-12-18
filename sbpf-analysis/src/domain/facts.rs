@@ -35,6 +35,42 @@ pub(crate) enum Fact {
         lo: u64,
         hi: u64,
     },
+    /// `low` is below `high` (`strict`), or at most it, read unsigned; `holding`, the registers
+    /// each is in.
+    UnsignedLess {
+        low: Value,
+        high: Value,
+        strict: bool,
+        holding: [Option<Reg>; 2],
+    },
+}
+
+/// Where the numbers `v` may be lie, read unsigned, without going past the largest to zero: the
+/// least and the greatest; every number where they go past it.
+pub(crate) fn unsigned_range(v: &Value) -> (u64, u64) {
+    let (lo, hi) = v.bounds().bounds();
+    match lo <= hi {
+        true => (lo, hi),
+        false => (0, u64::MAX),
+    }
+}
+
+/// For `low` below `high` (`strict`), or at most it, read unsigned: the ranges each may then be in
+/// (`unsigned_range`), the lower no higher than the higher's greatest, the higher no lower than the
+/// lower's least; None where none may be.
+pub(crate) fn unsigned_ranges(low: &Value, high: &Value, strict: bool) -> Option<[(u64, u64); 2]> {
+    let (lo_low, hi_low) = unsigned_range(low);
+    let (lo_high, hi_high) = unsigned_range(high);
+    let step = u64::from(strict);
+    let hi_low = hi_low.min(hi_high.checked_sub(step)?);
+    let lo_high = lo_high.max(lo_low.checked_add(step)?);
+    (lo_low <= hi_low && lo_high <= hi_high).then_some([(lo_low, hi_low), (lo_high, hi_high)])
+}
+
+/// Whether numbers from `lo` up to `hi` read unsigned are the same read signed: none past
+/// `i64::MAX`.
+pub(crate) const fn signed_alike((_, hi): (u64, u64)) -> bool {
+    hi <= i64::MAX as u64
 }
 
 impl Fact {
@@ -74,6 +110,23 @@ pub(crate) fn entails(zone: &Zone, fact: &Fact) -> bool {
         Fact::Within { value, lo, hi, .. } => {
             value.bounds().meet_range(*lo, *hi) == Some(value.bounds())
         }
+        Fact::UnsignedLess {
+            low, high, strict, ..
+        } => {
+            let ((_, hi_low), (lo_high, _)) = (unsigned_range(low), unsigned_range(high));
+            let by_bounds = match strict {
+                true => hi_low < lo_high,
+                false => hi_low <= lo_high,
+            };
+            // Numbers none of which is past `i64::MAX` compare alike signed, as the zone bounds them.
+            let alike = signed_alike(unsigned_range(low)) && signed_alike(unsigned_range(high));
+            let by_zone = alike
+                && low
+                    .affine()
+                    .zip(high.affine())
+                    .is_some_and(|(a, b)| entails(zone, &Fact::less_eq(a, b, -i64::from(*strict))));
+            by_bounds || by_zone
+        }
     }
 }
 
@@ -93,7 +146,8 @@ pub(crate) enum Comparison {
 ///
 /// - Equal: the operands are, and where one is zero, so are the values the other is zero where
 ///   (`Value::equal_when_zero`).
-/// - Unsigned, with a constant: the other operand's numbers, read unsigned, are on that side of it.
+/// - Unsigned, with a constant: the other operand's numbers, read unsigned, are on that side of it;
+///   between two values neither of which is a constant, the one is below the other, read unsigned.
 /// - Of affine operands, a bound on their difference: signed, as the comparison has it; unsigned,
 ///   only under a constant no less than zero, which bounds the other operand from both sides.
 pub(crate) fn of_comparison(
@@ -128,6 +182,20 @@ pub(crate) fn of_comparison(
     }
     if !signed && comparison != Equal {
         let single = |v: &Value| v.consts.as_ref().filter(|c| c.len() == 1)?.first().copied();
+        if single(left).is_none() && single(right).is_none() {
+            let (low, high, strict, holding) = match comparison {
+                Below => (left, right, true, holding),
+                AtMost => (left, right, false, holding),
+                Above => (right, left, true, [holding[1], holding[0]]),
+                _ => (right, left, false, [holding[1], holding[0]]),
+            };
+            facts.push(Fact::UnsignedLess {
+                low: low.clone(),
+                high: high.clone(),
+                strict,
+                holding,
+            });
+        }
         let operands = [
             (holding[0], left, single(right), false),
             (holding[1], right, single(left), true),
@@ -258,5 +326,57 @@ mod tests {
             [None; 2],
         );
         assert_eq!(signed, Some(Vec::new()));
+    }
+
+    #[test]
+    fn of_two_values_one_below_the_other_unsigned_each_narrows_by_the_other() {
+        let within = |lo: u64, hi: u64| Value {
+            within: crate::domain::wrapped::Wrapped::from_to(lo, hi),
+            ..Value::default()
+        };
+        // low < high, high at most 100: low at most 99; low at least 10: high at least 11.
+        assert_eq!(
+            unsigned_ranges(&within(10, u64::MAX), &within(0, 100), true),
+            Some([(10, 99), (11, 100)])
+        );
+        // low at least 200, high at most 100: nothing.
+        assert_eq!(
+            unsigned_ranges(&within(200, 300), &within(0, 100), false),
+            None
+        );
+        // An arc past the largest number to zero bounds nothing either way.
+        let heap_or_null = Value {
+            within: crate::domain::wrapped::Wrapped::from_to(0x3_0000_0008, 0),
+            ..Value::default()
+        };
+        assert_eq!(
+            unsigned_ranges(&heap_or_null, &within(0, 100), false),
+            Some([(0, 100), (0, 100)])
+        );
+        // Entailed by bounds apart.
+        let zone = Zone::default();
+        let below = |low, high| Fact::UnsignedLess {
+            low,
+            high,
+            strict: true,
+            holding: [None; 2],
+        };
+        assert!(entails(&zone, &below(within(0, 9), within(10, 20))));
+        assert!(!entails(&zone, &below(within(0, 10), within(10, 20))));
+    }
+
+    #[test]
+    fn an_unsigned_comparison_of_two_values_says_one_is_below_the_other() {
+        let (a, b) = (Value::default(), Value::default());
+        let facts = of_comparison(&a, &b, Comparison::Above, false, [Some(R1), Some(R2)]).unwrap();
+        assert_eq!(
+            facts,
+            [Fact::UnsignedLess {
+                low: b,
+                high: a,
+                strict: true,
+                holding: [Some(R2), Some(R1)],
+            }]
+        );
     }
 }

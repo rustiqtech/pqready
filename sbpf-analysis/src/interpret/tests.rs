@@ -422,6 +422,21 @@ fn jumps_32_bit_are_followed_where_the_version_has_them() {
     assert_eq!(r1_behind_jmp32(true), Some(consts(7)));
     assert_eq!(r1_behind_jmp32(false), None);
 }
+#[test]
+fn an_unsigned_comparison_of_two_bounded_values_is_signed_in_the_zone() {
+    // r2 <= 100 and r1 < r2, unsigned: r1 is at most 99, and the zone has r1 - r2 <= -1, as for a
+    // signed comparison, both being no higher than i64::MAX.
+    let prog = [
+        instr(0x25, 2, 0, 3, 100), // 0: if r2 > 100 goto 4
+        instr(0xad, 1, 2, 1, 0),   // 1: if r1 < r2 goto 3
+        exit(),
+        exit(), // 3
+        exit(), // 4
+    ];
+    let st = one_state(&prog, 3);
+    assert_eq!(st.regs[R1].within, Wrapped::from_to(0, 99));
+    assert!(st.zone.proves(Var::Entry(R1), Var::Entry(R2), -1));
+}
 
 const MEMCMP: &str = "sol_memcmp_";
 
@@ -1550,10 +1565,15 @@ fn consts_of(values: &[i64]) -> Val {
 /// The states before instruction `idx` of the function entered at 0 in `prog`, its calls
 /// classified as the scan does, no callee's effects known.
 fn states_before(prog: &[[u8; 8]], idx: usize) -> Vec<State> {
+    states_before_with(prog, idx, &AGAVE)
+}
+
+/// `states_before`, with `semantics`.
+fn states_before_with(prog: &[[u8; 8]], idx: usize, semantics: &Semantics) -> Vec<State> {
     let text: Vec<u8> = prog.concat();
     let mut code = Code::decode(&text, 0, 0);
     code.model_alu = true;
-    let calls = classify_calls(&code, &RelocCalls::default(), &AGAVE);
+    let calls = classify_calls(&code, &RelocCalls::default(), semantics);
     let none = |_: usize| None;
     let step = |i: usize, st: &State| {
         let call = calls.get(&i);
@@ -1563,8 +1583,8 @@ fn states_before(prog: &[[u8; 8]], idx: usize) -> Vec<State> {
             st,
             &code,
             call,
-            effects_at(call, &AGAVE, &none),
-            AGAVE.addressing,
+            effects_at(call, semantics, &none),
+            semantics.addressing,
         )
     };
     let (cfg, state) = block_states(&code, &Stops::default(), &|_| false, 0, &step);
@@ -1635,7 +1655,12 @@ fn affine_of(st: &State, r: Reg) -> Affine {
 
 /// The one state before `idx`, as at a loop's head.
 fn one_state(prog: &[[u8; 8]], idx: usize) -> State {
-    let mut states = states_before(prog, idx);
+    one_state_with(prog, idx, &AGAVE)
+}
+
+/// `one_state`, with `semantics`.
+fn one_state_with(prog: &[[u8; 8]], idx: usize, semantics: &Semantics) -> State {
+    let mut states = states_before_with(prog, idx, semantics);
     assert_eq!(states.len(), 1, "one state before {idx}");
     states.remove(0)
 }
@@ -2825,11 +2850,30 @@ fn a_callee_s_copy_of_read_only_data_holds_the_data() {
     assert_eq!(curve.raw[R2], consts(2));
 }
 
-/// The root (slots 0 to 6) gives a builder (7 to 17) its frame at r10 - 8, then reads the word
-/// there for the curve call. The builder gets memory from the allocator (18 to 23) and, where
-/// the address is not zero, writes 7 at it plus three times r2, a number not known; then stores the
-/// address at r1.
+/// An allocator handing out r1 where it is an address in the heap, up to its end, at least
+/// 0x3_0000_0008: in r0, else zero.
+fn heap_allocator() -> Vec<[u8; 8]> {
+    let [a, b] = lddw(2, 0x3_0000_0008);
+    let [c, d] = lddw(2, 0x3_0000_8000);
+    vec![
+        a,
+        b,
+        mov(0, 0),
+        instr(0x2d, 2, 1, 4, 0), // if r2 > r1 goto exit (unsigned)
+        c,
+        d,
+        instr(0x2d, 1, 2, 1, 0), // if r1 > r2 goto exit (unsigned)
+        instr(sbpf::OP_MOV64_REG, 0, 1, 0, 0),
+        exit(),
+    ]
+}
+
+/// The root (slots 0 to 6) gives a builder (7 to 19) its frame at r10 - 8, then reads the word
+/// there for the curve call. The builder gets memory from the allocator (20 to 28) and, where
+/// the address is one in the heap, writes 7 at it plus three times r2, a number not known; then
+/// stores the address at r1.
 fn indexing(addressing: Addressing) -> (Code, RangeResult) {
+    let [heap0, heap1] = lddw(2, 0x3_0000_0008);
     let mut prog = vec![
         instr(sbpf::OP_MOV64_REG, 1, 10, 0, 0), // 0
         instr(sbpf::OP_ADD64_IMM, 1, 0, 0, -8),
@@ -2842,15 +2886,17 @@ fn indexing(addressing: Addressing) -> (Code, RangeResult) {
         instr(sbpf::OP_MOV64_REG, 7, 2, 0, 0), // r7 = r2
         instr(0x27, 7, 0, 0, 3),               // r7 *= 3
         mov(1, 64),
-        call_to(11, 18),
-        instr(0x15, 0, 0, 3, 0),               // 12: if r0 == 0 goto 16
+        call_to(11, 20),
+        heap0,
+        heap1,                                 // 12: r2 = 0x3_0000_0008
+        instr(0x2d, 2, 0, 3, 0),               // 14: if r2 > r0 goto 18
         instr(sbpf::OP_MOV64_REG, 1, 0, 0, 0), // r1 = r0
         instr(sbpf::OP_ADD64_REG, 1, 7, 0, 0), // r1 += r7
         instr(0x7a, 1, 0, 0, 7),               // *r1 = 7
-        instr(STXDW, 6, 0, 0, 0),              // 16: *r6 = r0
+        instr(STXDW, 6, 0, 0, 0),              // 18: *r6 = r0
         exit(),
     ];
-    prog.extend(allocator());
+    prog.extend(heap_allocator());
     let text: Vec<u8> = prog.concat();
     let mut code = Code::decode(&text, 0, 0);
     code.model_alu = true;
@@ -2876,12 +2922,43 @@ fn an_address_from_the_heap_moved_by_an_index_stays_off_the_stack_only_within_bl
 }
 
 #[test]
+fn a_negative_number_added_is_how_far_a_number_moves_not_an_address() {
+    // 8 <= r1 <= 100; r2 = -8; r1 += r2: from 0 to 92, whether addresses stay within blocks or
+    // not. Taken as an address near 2^64, -8 once kept r1 there, and r1 < 93 ruled out the path.
+    let prog = [
+        instr(0x25, 1, 0, 6, 100),             // 0: if r1 > 100 goto 7
+        instr(0xa5, 1, 0, 5, 8),               // 1: if r1 < 8 goto 7
+        mov(2, -8),                            // 2
+        instr(sbpf::OP_ADD64_REG, 1, 2, 0, 0), // 3: r1 += r2
+        instr(0xa5, 1, 0, 1, 93),              // 4: if r1 < 93 goto 6
+        exit(),                                // 5
+        mov(0, 1),                             // 6: reached
+        exit(),                                // 7
+    ];
+    for addressing in [Addressing::Exact, Addressing::WithinBlock] {
+        let semantics = Semantics::agave_default().with_addressing(addressing);
+        let st = one_state_with(&prog, 4, &semantics);
+        assert_eq!(
+            st.regs[R1].within,
+            Wrapped::from_to(0, 92),
+            "{addressing:?}"
+        );
+        assert_eq!(
+            states_before_with(&prog, 6, &semantics).len(),
+            1,
+            "{addressing:?}"
+        );
+    }
+}
+
+#[test]
 fn an_address_a_callee_stores_keeps_its_bounds_at_the_caller() {
-    // The builder returns with the allocator's address at its r1, which the root reads back.
+    // The builder returns with the allocator's address, or zero, at its r1, which the root reads
+    // back.
     let (code, r) = indexing(Addressing::WithinBlock);
     let builder = at_slot(&code, 7);
     let word = ArgMemory::word(R1, Pointers::NONE, 0);
-    let heap = Wrapped::from_to(0x3_0000_0008, 0);
+    let heap = Wrapped::from_to(0, 0x3_0000_8000);
     let Some(Returns::Always(returned)) = r.summaries[&builder].must().returns() else {
         panic!("one store at every return");
     };
