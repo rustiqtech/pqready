@@ -12,7 +12,7 @@ use crate::{
         zone::Zone,
     },
     effects::{
-        Effect, Effects, MayEffect, MustEffect,
+        Effect, Effects, MayEffect, MustEffect, WRITES_UNKNOWN,
         returns::{Outcome, ResultAt, Returns},
     },
     interpret::{
@@ -2897,6 +2897,54 @@ fn a_callee_s_copy_of_read_only_data_holds_the_data() {
     let curve = one(&r.snapshots[&0].calls[&at_slot(&code, 7)]);
     assert_eq!(curve.raw[R1], consts(1));
     assert_eq!(curve.raw[R2], consts(2));
+}
+
+/// The root (slots 0 to 8), once `source` (slots 0 to 2) points r2 at a word, gives a copy (9 on)
+/// its frame at r10 - 8, then reads the word there for the curve call. The copy writes at an
+/// address it computes from r3, memory not told apart, and then copies the word r2 points to. What
+/// r1 holds at the curve call, and the copy's effects.
+fn copied_after_a_write_anywhere(source: [[u8; 8]; 3]) -> (Val, Effects) {
+    let mut prog = source.to_vec();
+    prog.extend([
+        instr(sbpf::OP_MOV64_REG, 1, 10, 0, 0), // 3
+        instr(sbpf::OP_ADD64_IMM, 1, 0, 0, -8),
+        call_to(5, 9),
+        instr(LDXDW, 1, 10, -8, 0), // 6
+        syscall(CURVE),
+        exit(),
+        instr(sbpf::OP_MOV64_REG, 5, 3, 0, 0), // 9: r5 = r3 * r3
+        instr(0x2f, 5, 5, 0, 0),
+        instr(0x7a, 5, 0, 0, 1), // 11: *(r5 + 0) = 1
+        instr(LDXDW, 3, 2, 0, 0),
+        instr(STXDW, 1, 3, 0, 0),
+        exit(),
+    ]);
+    let (code, r) = reading(&prog, &DATA);
+    let curve = one(&r.snapshots[&0].calls[&at_slot(&code, 7)]);
+    (
+        curve.raw[R1].clone(),
+        r.summaries[&at_slot(&code, 9)].clone(),
+    )
+}
+
+#[test]
+fn a_callee_s_copy_of_read_only_data_holds_the_data_whatever_else_it_writes() {
+    // No write reaches read-only data: the copy is of the data's first word.
+    let [a, b] = lddw(2, 0x2000);
+    let (copied, effects) = copied_after_a_write_anywhere([a, b, mov(0, 0)]);
+    assert!(effects.may().any(|e| *e == WRITES_UNKNOWN));
+    assert_eq!(copied, consts(1));
+}
+
+#[test]
+fn a_callee_s_copy_of_the_frame_after_a_write_anywhere_is_not_known() {
+    // The write before the copy may be into the word r2 points to, which held 7.
+    let (copied, _) = copied_after_a_write_anywhere([
+        instr(0x7a, 10, 0, -16, 7), // *(r10 - 16) = 7
+        instr(sbpf::OP_MOV64_REG, 2, 10, 0, 0),
+        instr(sbpf::OP_ADD64_IMM, 2, 0, 0, -16),
+    ]);
+    assert_ne!(copied, consts(7));
 }
 
 /// An allocator handing out the word at the heap's start, read into r1, where it is an address in

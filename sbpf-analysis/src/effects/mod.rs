@@ -187,6 +187,23 @@ impl Effects {
         self.may.iter()
     }
 
+    /// Whether it may write any of memory `m`: memory not told apart, or bytes of `m` through the
+    /// same register and pointers. Memory outside the stack is not counted: whether `m` is there is
+    /// told only where the memory it starts at is known, at a call (see `interpret`).
+    pub fn may_write(&self, m: ArgMemory) -> bool {
+        let (base, (lo, end)) = covered(m);
+        self.may().filter_map(|e| e.written()).any(|w| match w {
+            Memory::Unknown => true,
+            Memory::OffStack => false,
+            Memory::Arg(w) => {
+                let (written_base, (written_lo, written_end)) = covered(w);
+                let before =
+                    |lo: Option<i64>, end: Option<i64>| lo.zip(end).is_none_or(|(l, e)| l < e);
+                written_base == base && before(lo, written_end) && before(written_lo, end)
+            }
+        })
+    }
+
     /// What holds at every return.
     pub fn must(&self) -> &MustEffects {
         &self.must
@@ -281,22 +298,6 @@ static UNKNOWN: LazyLock<Effects> = LazyLock::new(|| {
     effects.insert(MustEffect::Returns(Returns::Always(Outcome::default())));
     effects
 });
-
-/// Whether `effects` may write any of memory `m`: memory not told apart, or bytes of `m` through
-/// the same register and pointers. Memory outside the stack is not counted: whether `m` is there
-/// is told only where the memory it starts at is known, at a call (see `interpret`).
-fn writes_over(effects: &BTreeSet<MayEffect>, m: ArgMemory) -> bool {
-    let (base, (lo, end)) = covered(m);
-    effects.iter().filter_map(|e| e.written()).any(|w| match w {
-        Memory::Unknown => true,
-        Memory::OffStack => false,
-        Memory::Arg(w) => {
-            let (written_base, (written_lo, written_end)) = covered(w);
-            let before = |lo: Option<i64>, end: Option<i64>| lo.zip(end).is_none_or(|(l, e)| l < e);
-            written_base == base && before(lo, written_end) && before(written_lo, end)
-        }
-    })
-}
 
 /// The memory compared among `effects`, where it is told apart.
 pub fn compared(effects: &Effects) -> impl Iterator<Item = ArgMemory> + '_ {

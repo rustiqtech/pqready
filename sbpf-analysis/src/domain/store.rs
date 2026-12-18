@@ -30,7 +30,8 @@ pub enum Contents {
     Constant { width: u8, values: ConstSet },
     /// 8 bytes, a word as its callers can read it (`Word`).
     Word(Word),
-    /// What the same number of bytes from here held on entry.
+    /// What the same number of bytes from here held when the function read them: what they held on
+    /// entry, where nothing the function may write reaches them (see `effects::summaries::settle`).
     CopyOf(ArgStart),
 }
 

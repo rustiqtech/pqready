@@ -35,8 +35,8 @@ pub(crate) enum Held {
     /// 8 bytes, a word as the function's callers can read it: one of some numbers, or what a
     /// register held on entry plus an offset (`store::Word`).
     Word(Word),
-    /// What the bytes from this address held when loaded: on entry, where the function does not
-    /// write them (`settle`).
+    /// What the bytes from this address held when loaded: on entry, where nothing the function
+    /// may write reaches them (see `effects::summaries::settle`).
     Copy(Affine),
     /// Compared with the bytes from this address, byte for byte (see `State::compared`).
     Against(Affine),

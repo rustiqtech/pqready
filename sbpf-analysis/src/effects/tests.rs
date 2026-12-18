@@ -511,29 +511,26 @@ fn what_a_function_yields_still_moving_past_the_first_passes_is_not_known() {
 }
 
 #[test]
-fn a_copy_of_memory_the_function_writes_is_not_returned_with() {
-    // r1[16] holds what r1[0] held, and r2[0] what r1 did, where it writes r1[0..24) and r2[0].
-    let mut effects = r1_writes(&[(0, Len::Fixed(24))]);
-    effects.insert(MayEffect::Writes(Memory::Arg(ArgMemory::word(
-        R2,
-        Pointers::NONE,
-        0,
-    ))));
-    let copies = [
-        run(R1, 16, Len::Fixed(8), copy_of(R1, 0)),
-        run(R2, 0, Len::Fixed(8), copy_of(R1, 0)),
-    ];
-    let returned = returning(effects, copies);
-    assert_eq!(
-        returned.must().returns().map(Returns::always_store),
-        Some(&PartialStore::new())
+fn what_holds_at_a_return_is_kept_however_the_function_writes() {
+    // r1[16] holds what r1[0] held when read, and r1[24] holds 5, where the function writes
+    // r1[0..32) and memory not told apart: each write is forgotten where it is made, and whether
+    // the copy is of what r1[0] held on entry is each call's to tell.
+    let mut effects = r1_writes(&[(0, Len::Fixed(32))]);
+    effects.insert(WRITES_UNKNOWN);
+    let copy = run(R1, 16, Len::Fixed(8), copy_of(R1, 0));
+    let five = run(
+        R1,
+        24,
+        Len::Fixed(8),
+        Contents::Constant {
+            width: 8,
+            values: [5].into(),
+        },
     );
-    // Of r2's memory, which it does not write, the copy is kept.
-    let copy = run(R1, 0, Len::Fixed(8), copy_of(R2, 0));
-    let returned = returning(r1_writes(&[(0, Len::Fixed(8))]), [copy.clone()]);
+    let returned = returning(effects, [copy.clone(), five.clone()]);
     assert_eq!(
         returned.must().returns().map(Returns::always_store),
-        Some(&PartialStore::unit(copy.0, copy.1.clone()))
+        Some(&PartialStore::from_iter([copy, five]))
     );
 }
 

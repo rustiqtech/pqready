@@ -7,9 +7,8 @@ use crate::{
         closed::Val,
         memory::{ArgMemory, Len, Memory, located},
         pointers::Pointers,
-        store::Contents,
     },
-    effects::{Effects, MayEffect, WRITES_UNKNOWN, writes_over},
+    effects::{Effects, MayEffect, WRITES_UNKNOWN},
     lattice::offset::Offset,
     model::addressing::Addressing,
     sbpf::registers::Reg,
@@ -21,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// move a pointer or write further every time, so each function keeps one effect per kind, memory
 /// and length, widening offsets (`widen_into`), and the hull of what it writes through each base,
 /// widened (`widen_writes`). That ends the passes: the registers, `MAX_POINTERS` and the lengths
-/// seen are finite. The partial store returned with, what both imply (`settle`), only weakens, to
+/// seen are finite. The partial store returned with, what both imply, only weakens, to
 /// no more than `MAX_SET` constants a word; what is yielded, still moving, goes (`widen_yields`).
 pub fn grown(last: &Effects, found: Effects, widen: bool) -> Effects {
     let mut next = last.clone();
@@ -90,45 +89,15 @@ pub(super) fn covering((reg, pointers): (Reg, Pointers), bytes: Covered) -> ArgM
     }
 }
 
-/// `effects` settled: the memory they may write (`settle_writes`), and what memory holds and what
-/// is yielded at every return, less what they may change: no memory where they may write memory
-/// not told apart, and no copy of memory they may write (`writes_over`), in memory or yielded, as
-/// what was loaded there may be what was written. Memory reached through different registers is taken to be apart, as loads take it
-/// (see `interpret`). Memory written outside the stack leaves what holds, as a write is forgotten
-/// where the function makes it: a copy of memory that may be there is kept, for each call to
-/// tell from where the memory copied starts (`transfer::returned_with`).
+/// `effects` settled: the memory they may write (`settle_writes`). What memory holds and what is
+/// yielded at each return stay as the function found them: a write the function makes is
+/// forgotten where it makes it, as far as it may reach, memory reached through different registers
+/// taken to be apart as loads take it (see `interpret`), so what holds at a return holds whatever
+/// it wrote before. A copy is of what the memory held when the function read it,
+/// which is what it held on entry only where nothing the function may write reaches it: each call
+/// tells that from where the memory copied is (`interpret::transfer::copy_source`).
 pub fn settle(effects: &mut Effects) {
     settle_writes(&mut effects.may);
-    let Some(returns) = effects.must.returns.as_mut() else {
-        return;
-    };
-    let unknown = effects.may.contains(&WRITES_UNKNOWN);
-    // A copy of memory the function may write.
-    let stale = |c: &Contents, len: Len| match *c {
-        Contents::Constant { .. } | Contents::Word(_) => false,
-        Contents::CopyOf(from) => unknown || writes_over(&effects.may, from.memory(len)),
-    };
-    for (_, outcome) in returns.outcomes_mut() {
-        if unknown {
-            outcome.store.clear();
-        }
-        let changed: Vec<ArgMemory> = outcome
-            .store
-            .iter()
-            .filter(|(m, c)| stale(c, m.len))
-            .map(|(m, _)| *m)
-            .collect();
-        for m in changed {
-            outcome.store.remove(&m);
-        }
-        if outcome
-            .yields
-            .as_ref()
-            .is_some_and(|c| stale(c, Len::Fixed(8)))
-        {
-            outcome.yields = None;
-        }
-    }
 }
 
 /// `effects` with the memory they write settled: only memory not told apart where they write

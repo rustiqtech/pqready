@@ -133,21 +133,21 @@ pub(super) struct Returned {
 /// What a callee returning with partial store `returned` leaves its caller, whose state just before
 /// the call is `st`, naming the blocks the callee hands out as `named` does. Each run opens in the
 /// caller's terms: where it is, through the caller's registers (`caller_address`); its length,
-/// fixed, or what the register it is taken from holds at the call; a copy's source likewise
-/// (`copy_source`), the value on entry to the callee being the caller's at the call. In the
-/// caller's frame, unit by unit and of a known length, each unit a slot (`unit_at_call`); slots
-/// past the VM's stack (`STACK_SIZE`) cannot be. In memory the caller is given, a run of its own:
-/// constants, a word, a copy of its frame word by word, or of memory it is given where its own
-/// runs say nothing of that memory (a copy of what they say is read word by word). A copy of data
-/// the VM maps read-only (`read_only`) is what the data holds there, unit by unit, in the frame and
-/// in memory the caller is given alike (`loaded`). Elsewhere, nothing: what the callee may write
-/// is forgotten.
+/// fixed, or what the register it is taken from holds at the call; a copy's source likewise, where
+/// it is what the callee copied (`copy_source`), the value on entry to the callee being the
+/// caller's at the call. In the caller's frame, unit by unit and of a known length, each unit a
+/// slot (`unit_at_call`); slots past the VM's stack (`STACK_SIZE`) cannot be. In memory the caller
+/// is given, a run of its own: constants, a word, a copy of its frame word by word, or of memory it
+/// is given where its own runs say nothing of that memory (a copy of what they say is read word by
+/// word). A copy of data the VM maps read-only (`read_only`) is what the data holds there, unit by
+/// unit, in the frame and in memory the caller is given alike (`loaded`). Elsewhere, nothing: what
+/// the callee may write is forgotten.
 pub(super) fn returned_with(
     returned: &PartialStore,
     st: &State,
     named: &BTreeMap<Block, Block>,
     read_only: &ReadOnly,
-    off_stack: bool,
+    callee: &Effects,
 ) -> Returned {
     let mut out = Returned::default();
     for (m, contents) in returned {
@@ -166,7 +166,7 @@ pub(super) fn returned_with(
         let Some(len) = len.filter(|len| len.constant().is_none_or(|n| n >= 0)) else {
             continue;
         };
-        let source = copy_source(contents, len, st, read_only, off_stack);
+        let source = copy_source(contents, m.len, len, st, read_only, callee);
         let width = match *contents {
             Contents::Constant { width, .. } => width,
             Contents::Word(_) | Contents::CopyOf(_) => 8,
@@ -235,23 +235,30 @@ pub(super) fn returned_with(
     out
 }
 
-/// Where contents `c`, a callee's, of `len` bytes, copy from in its caller, whose state just before
-/// the call is `st`, where it is a copy: through the caller's registers (`caller_address`). Where
-/// the callee may write outside the stack (`off_stack`), only in the caller's frame or in data the
-/// VM maps read-only (`read_only`), all of it, which no such write reaches: memory elsewhere may
-/// have been written before the callee copied it (see `summaries::settle`).
+/// Where contents `c`, a callee's, `copied` bytes in its terms and `len` in its caller's, copy from
+/// in its caller, whose state just before the call is `st`, where it is a copy of what that memory
+/// held on entry to the callee: through the caller's registers (`caller_address`). The callee
+/// copied what the memory held when it read it (`summaries::settle`): what it held on entry where
+/// nothing the callee may do (`callee`) writes it. Data the VM maps read-only (`read_only`), all of
+/// it, nothing writes. Elsewhere, the callee writes none of the memory through the register and
+/// pointers it copies from, nor memory not told apart (`Effects::may_write`); and where it writes
+/// outside the stack, the memory is in the caller's frame, which no such write reaches.
 fn copy_source(
     c: &Contents,
+    copied: Len,
     len: Affine,
     st: &State,
     read_only: &ReadOnly,
-    off_stack: bool,
+    callee: &Effects,
 ) -> Option<Affine> {
     let Contents::CopyOf(from) = *c else {
         return None;
     };
+    let off_stack = callee.may().any(|e| e.written() == Some(Memory::OffStack));
+    let unwritten =
+        |a: Affine| !callee.may_write(from.memory(copied)) && (!off_stack || a.base == Base::Frame);
     caller_address(st, from.reg, from.pointers, from.offset)
-        .filter(|&a| !off_stack || a.base == Base::Frame || all_read_only(a, len, read_only))
+        .filter(|&a| all_read_only(a, len, read_only) || unwritten(a))
 }
 
 /// Whether the `len` bytes at address `a` are all data the VM maps read-only (`read_only`).
@@ -343,7 +350,6 @@ pub(super) fn called(
                 (Some(*result), each.chain(rest).collect())
             }
         };
-    let off_stack = callee.may().any(|e| e.written() == Some(Memory::OffStack));
     let mut forgotten = st.clone();
     call_forgets(&mut forgotten, callee, st);
     let site = at as u32;
@@ -372,7 +378,8 @@ pub(super) fn called(
         .map(|(constant, outcome)| {
             let mut out = forgotten.clone();
             let yielded = outcome.yields.as_ref().and_then(|c| {
-                let source = copy_source(c, Affine::number(8), st, read_only, off_stack);
+                let source =
+                    copy_source(c, Len::Fixed(8), Affine::number(8), st, read_only, callee);
                 unit_at_call(c, 0, source, st, &named, read_only)
             });
             let yielded = yielded.unwrap_or_default();
@@ -386,7 +393,7 @@ pub(super) fn called(
             let store = &outcome.store;
             let returned = match store.is_empty() {
                 true => Returned::default(),
-                false => returned_with(store, st, &named, read_only, off_stack),
+                false => returned_with(store, st, &named, read_only, callee),
             };
             for (slot, v) in returned.slots {
                 let a = Affine::of(Base::Frame)
