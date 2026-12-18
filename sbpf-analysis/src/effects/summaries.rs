@@ -90,10 +90,10 @@ pub(super) fn covering((reg, pointers): (Reg, Pointers), bytes: Covered) -> ArgM
     }
 }
 
-/// `effects` settled: the memory they may write (`settle_writes`), and what memory holds at every
-/// return, less what they may change: nothing where they may write memory not told apart, and no
-/// copy of memory they may write (`writes_over`), as what was loaded there may be what was
-/// written. Memory reached through different registers is taken to be apart, as loads take it
+/// `effects` settled: the memory they may write (`settle_writes`), and what memory holds and what
+/// is yielded at every return, less what they may change: no memory where they may write memory
+/// not told apart, and no copy of memory they may write (`writes_over`), in memory or yielded, as
+/// what was loaded there may be what was written. Memory reached through different registers is taken to be apart, as loads take it
 /// (see `interpret`). Memory written outside the stack leaves what holds, as a write is forgotten
 /// where the function makes it: a copy of memory that may be there is kept, for each call to
 /// tell from where the memory copied starts (`transfer::returned_with`).
@@ -102,20 +102,31 @@ pub fn settle(effects: &mut Effects) {
     let Some(returns) = effects.must.returns.as_mut() else {
         return;
     };
-    for memory in returns.stores_mut() {
-        if effects.may.contains(&WRITES_UNKNOWN) {
-            memory.clear();
+    let unknown = effects.may.contains(&WRITES_UNKNOWN);
+    // A copy of memory the function may write.
+    let stale = |c: &Contents, len: Len| match *c {
+        Contents::Constant { .. } | Contents::Word(_) => false,
+        Contents::CopyOf(from) => unknown || writes_over(&effects.may, from.memory(len)),
+    };
+    for (_, outcome) in returns.outcomes_mut() {
+        if unknown {
+            outcome.store.clear();
         }
-        let changed: Vec<ArgMemory> = memory
+        let changed: Vec<ArgMemory> = outcome
+            .store
             .iter()
-            .filter(|(m, c)| match **c {
-                Contents::Constant { .. } | Contents::Word(_) => false,
-                Contents::CopyOf(from) => writes_over(&effects.may, from.memory(m.len)),
-            })
+            .filter(|(m, c)| stale(c, m.len))
             .map(|(m, _)| *m)
             .collect();
         for m in changed {
-            memory.remove(&m);
+            outcome.store.remove(&m);
+        }
+        if outcome
+            .yields
+            .as_ref()
+            .is_some_and(|c| stale(c, Len::Fixed(8)))
+        {
+            outcome.yields = None;
         }
     }
 }

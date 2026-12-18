@@ -491,7 +491,7 @@ fn rounds_joined_add_effects_and_keep_what_both_imply() {
 fn what_a_function_yields_still_moving_past_the_first_passes_is_not_known() {
     let yielding = |n| -> Effects {
         let outcome = Outcome {
-            yields: Some(Word::numbers(Wrapped::from_to(0, n))),
+            yields: Some(Contents::Word(Word::numbers(Wrapped::from_to(0, n)))),
             store: PartialStore::new(),
         };
         [MustEffect::Returns(Returns::Always(outcome))].into()
@@ -878,12 +878,11 @@ fn holding(offset: i64, value: i64) -> PartialStore {
     PartialStore::unit(word, constant([value]))
 }
 
-/// What a return with r0 not known shows, memory holding `store`.
+/// What a return yielding nothing known shows, memory holding `store`.
 fn exit_with(store: PartialStore) -> Exit {
     Exit {
         store,
         yields: None,
-        r0: None,
         no_bytes: BTreeSet::new(),
     }
 }
@@ -897,12 +896,12 @@ fn a_return_whose_result_is_not_known_is_in_every_case() {
         PartialStore::unit(ArgMemory::word(R1, Pointers::NONE, 0), constant([5, 7]));
     let exits = [
         Exit {
-            r0: Some([0].into()),
+            yields: Some(constant([0])),
             ..exit_with(holding(0, 5))
         },
         exit_with(unknown.clone()),
         Exit {
-            r0: Some([1].into()),
+            yields: Some(constant([1])),
             ..exit_with(holding(0, 7))
         },
     ];
@@ -922,12 +921,11 @@ fn a_return_whose_result_is_not_known_is_in_every_case() {
 fn returns_alike_whatever_the_result_are_not_told_apart() {
     // r0 is 0 or 1, but memory holds the same either way: one outcome, yielding 0 or 1.
     let exit = |r0: i64| Exit {
-        yields: Some(Word::numbers(Wrapped::of(r0))),
-        r0: Some([r0].into()),
+        yields: Some(constant([r0])),
         ..exit_with(holding(0, 5))
     };
     let returns = Returns::Always(Outcome {
-        yields: Some(Word::numbers(Wrapped::from_to(0, 1))),
+        yields: Some(constant([0, 1])),
         store: holding(0, 5),
     });
     assert_eq!(Returns::of_exits(&[exit(0), exit(1)]), Some(returns));

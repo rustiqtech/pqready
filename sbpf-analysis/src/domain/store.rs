@@ -34,6 +34,33 @@ pub enum Contents {
     CopyOf(ArgStart),
 }
 
+impl Contents {
+    /// What 8 bytes holding this on one path and `other` on another hold: the same; one of either's
+    /// constants of one width, up to `MAX_SET`; or else a word either holds (`Word::either`). None
+    /// where nothing is known.
+    pub fn either(&self, other: &Contents) -> Option<Contents> {
+        match (self, other) {
+            (a, b) if a == b => Some(a.clone()),
+            (
+                Contents::Constant { width, values },
+                Contents::Constant {
+                    width: theirs,
+                    values: others,
+                },
+            ) if width == theirs && (values | others).len() <= MAX_SET => {
+                Some(Contents::Constant {
+                    width: *width,
+                    values: values | others,
+                })
+            }
+            _ => {
+                let word = Word::of_contents(self)?.either(&Word::of_contents(other)?)?;
+                Some(Contents::Word(word))
+            }
+        }
+    }
+}
+
 /// An 8-byte word as callers of the function holding it can read it, in memory it leaves or as what
 /// it yields: one of `numbers`, read unsigned, what one of `given`'s registers holds on entry plus
 /// an offset, or the start of a block an allocator handed out during the function (`fresh`, as the
@@ -317,8 +344,7 @@ pub(super) fn overlap(
             };
             let whole = word(start_a, len_a) && word(start_b, len_b);
             (whole && aligned(ca, start_a) && aligned(cb, start_b)).then_some(())?;
-            let either = Word::of_contents(ca)?.either(&Word::of_contents(cb)?)?;
-            (Contents::Word(either), lo + 8)
+            (ca.either(cb)?, lo + 8)
         }
         (Contents::CopyOf(fa), Contents::CopyOf(fb))
             if (fa.reg, fa.pointers) == (fb.reg, fb.pointers)

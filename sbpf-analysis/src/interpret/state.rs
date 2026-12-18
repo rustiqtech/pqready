@@ -8,10 +8,10 @@ use crate::{
         frame::{Frame, Slot},
         memory::ArgMemory,
         runs::{
-            Held, Run, Runs, arg_start, closed_runs, forget_write, held_at, held_by, insert_run,
-            trimmed,
+            Held, Run, Runs, arg_start, closed_runs, contents, forget_write, held_at, held_by,
+            insert_run, trimmed,
         },
-        store::{Contents, Word, merged_runs},
+        store::{Word, merged_runs},
         symbolic::{Affine, Base, Block, Def, Ident, Loc, Sym, Term, Var},
         value::{
             Equalities, MAX_SET, Value, joined_excluded, joined_within, names_one, offset_in,
@@ -946,18 +946,13 @@ impl State {
 
 impl State {
     /// What the function returns with from this state (`effects::Exit`): what memory it is given
-    /// holds, closed (`closed_runs`), what it yields, `r0`, as its callers read it (`Word::of`),
-    /// the constants `r0` may be, and the registers whose value on entry the zone proves at most
-    /// zero.
+    /// holds, closed (`closed_runs`); what it yields, `r0`, as 8 bytes holding it would leave its
+    /// callers (`held_by`, `runs::contents`); and the registers whose value on entry the zone
+    /// proves at most zero.
     pub(super) fn exit(&self) -> Exit {
         let runs = closed_runs(&self.store, &self.zone)
             .into_iter()
-            .filter_map(|(m, held)| match held {
-                Held::Constant { width, values } => Some((m, Contents::Constant { width, values })),
-                Held::Word(word) => Some((m, Contents::Word(word))),
-                Held::Copy(from) => Some((m, Contents::CopyOf(arg_start(from)?))),
-                Held::Against(_) => None,
-            });
+            .filter_map(|(m, held)| Some((m, contents(held)?)));
         let zero = Affine::number(0);
         let no_bytes = Reg::inputs().filter(|&r| {
             entails(
@@ -967,8 +962,7 @@ impl State {
         });
         Exit {
             store: merged_runs(runs.collect::<Vec<_>>()),
-            yields: Word::of(&self.regs[R0]),
-            r0: self.regs[R0].consts.clone(),
+            yields: held_by(&self.regs[R0], 8).and_then(contents),
             no_bytes: no_bytes.collect(),
         }
     }

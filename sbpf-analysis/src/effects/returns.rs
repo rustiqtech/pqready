@@ -4,7 +4,7 @@
 use crate::{
     domain::{
         memory::{ArgMemory, Len},
-        store::{Contents, PartialStore, Word, met},
+        store::{Contents, PartialStore, met},
         symbolic::Block,
         value::MAX_SET,
     },
@@ -21,11 +21,12 @@ pub enum ResultAt {
     Memory(ArgMemory),
 }
 
-/// What holds at a function's returns: the value it yields, as its callers read it, where
-/// anything is known of it; and what memory it is given holds.
+/// What holds at a function's returns: the value it yields, as 8 bytes holding it would leave its
+/// callers (`Contents`: constants, a word, or a copy of memory it is given), where anything is
+/// known of it; and what memory it is given holds.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Outcome {
-    pub yields: Option<Word>,
+    pub yields: Option<Contents>,
     pub store: PartialStore,
 }
 
@@ -38,7 +39,7 @@ impl Outcome {
         }
     }
 
-    /// What both imply: a word either may yield (`Word::either`), and what memory both hold
+    /// What both imply: what either may yield (`Contents::either`), and what memory both hold
     /// (`store::met`).
     pub fn met(&self, other: &Outcome) -> Outcome {
         let yields = match (&self.yields, &other.yields) {
@@ -53,11 +54,14 @@ impl Outcome {
 
     /// The blocks it says were handed out during the call: one it yields, and those memory holds.
     pub fn blocks(&self) -> impl Iterator<Item = Block> + '_ {
-        let held = self.store.values().filter_map(|c| match c {
+        let block = |c: &Contents| match c {
             Contents::Word(w) => w.fresh,
             _ => None,
-        });
-        self.yields.iter().filter_map(|w| w.fresh).chain(held)
+        };
+        self.yields
+            .iter()
+            .chain(self.store.values())
+            .filter_map(block)
     }
 }
 
@@ -78,12 +82,11 @@ pub enum Returns {
 }
 
 /// What one return shows of what a function returns with: what memory it is given holds, what it
-/// yields (`yields`), the constants `r0` may be, where known, and the registers whose value on
-/// entry it proves at most zero (`no_bytes`), so that a run of their length holds no bytes there.
+/// yields (`yields`), and the registers whose value on entry it proves at most zero (`no_bytes`),
+/// so that a run of their length holds no bytes there.
 pub struct Exit {
     pub store: PartialStore,
-    pub yields: Option<Word>,
-    pub r0: Option<ConstSet>,
+    pub yields: Option<Contents>,
     pub no_bytes: BTreeSet<Reg>,
 }
 
@@ -148,7 +151,7 @@ impl Returns {
 
     /// Each outcome, with the constant its case is for (none: every return, or `otherwise`), to be
     /// changed.
-    fn outcomes_mut(&mut self) -> Vec<(Option<i64>, &mut Outcome)> {
+    pub(super) fn outcomes_mut(&mut self) -> Vec<(Option<i64>, &mut Outcome)> {
         match self {
             Returns::Always(outcome) => vec![(None, outcome)],
             Returns::By {
@@ -159,12 +162,6 @@ impl Returns {
                 .chain(otherwise.as_mut().map(|o| (None, o)))
                 .collect(),
         }
-    }
-
-    /// Each store, to be changed alike.
-    pub(super) fn stores_mut(&mut self) -> Vec<&mut PartialStore> {
-        let outcomes = self.outcomes_mut().into_iter();
-        outcomes.map(|(_, o)| &mut o.store).collect()
     }
 
     /// What it yields in each case as `last` had it, or nothing known where that has moved since,
@@ -250,7 +247,10 @@ impl Returns {
         candidates.extend(memory.into_iter().map(ResultAt::Memory));
         let result_of = |e: &Exit, at: ResultAt| -> Option<ConstSet> {
             match at {
-                ResultAt::R0 => e.r0.clone(),
+                ResultAt::R0 => match &e.yields {
+                    Some(Contents::Constant { width: 8, values }) => Some(values.clone()),
+                    _ => None,
+                },
                 ResultAt::Memory(m) => constants_at(&e.store, m),
             }
         };

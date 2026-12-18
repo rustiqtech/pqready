@@ -133,19 +133,15 @@ pub(super) struct Returned {
 /// What a callee returning with partial store `returned` leaves its caller, whose state just before
 /// the call is `st`, naming the blocks the callee hands out as `named` does. Each run opens in the
 /// caller's terms: where it is, through the caller's registers (`caller_address`); its length,
-/// fixed, or what the register it is taken from holds at the call; a copy's source likewise, the value on entry to the callee being the caller's at
-/// the call. In the caller's frame, unit by unit and of a known length: constants, each unit a
-/// slot, a word as the caller reads it (`word_at_call`), or what a load of the memory copied reads
-/// (`State::load`), word by word; slots past the VM's stack (`STACK_SIZE`) cannot be.
-/// In memory the caller is given, a run of its own: constants, a word, a copy of its frame word by
-/// word, or of memory
-/// it is given where its own runs say nothing of that memory (a copy of what they say is read
-/// word by word). A copy of data the VM maps read-only (`read_only`) is what the data holds there,
-/// unit by unit, in the frame and in memory the caller is given alike (`loaded`). Elsewhere,
-/// nothing: what the callee may write is forgotten. Where the callee may write outside the stack
-/// (`off_stack`), a copy only of the caller's frame or of read-only data, which no such write
-/// reaches: memory elsewhere may have been written before the callee copied it (see
-/// `summaries::settle`).
+/// fixed, or what the register it is taken from holds at the call; a copy's source likewise
+/// (`copy_source`), the value on entry to the callee being the caller's at the call. In the
+/// caller's frame, unit by unit and of a known length, each unit a slot (`unit_at_call`); slots
+/// past the VM's stack (`STACK_SIZE`) cannot be. In memory the caller is given, a run of its own:
+/// constants, a word, a copy of its frame word by word, or of memory it is given where its own
+/// runs say nothing of that memory (a copy of what they say is read word by word). A copy of data
+/// the VM maps read-only (`read_only`) is what the data holds there, unit by unit, in the frame and
+/// in memory the caller is given alike (`loaded`). Elsewhere, nothing: what the callee may write
+/// is forgotten.
 pub(super) fn returned_with(
     returned: &PartialStore,
     st: &State,
@@ -170,33 +166,17 @@ pub(super) fn returned_with(
         let Some(len) = len.filter(|len| len.constant().is_none_or(|n| n >= 0)) else {
             continue;
         };
-        // A copy's source in read-only data, all of it.
-        let fixed = |a: Affine| {
-            a.constant()
-                .zip(len.constant())
-                .is_some_and(|(k, n)| read_only.holds(k as u64, n as u64))
-        };
-        let (source, width) = match *contents {
-            Contents::CopyOf(from) => {
-                let source = caller_address(st, from.reg, from.pointers, from.offset)
-                    .filter(|&a| !off_stack || a.base == Base::Frame || fixed(a));
-                (source, 8)
-            }
-            Contents::Constant { width, .. } => (None, width),
-            Contents::Word(_) => (None, 8),
+        let source = copy_source(contents, len, st, read_only, off_stack);
+        let width = match *contents {
+            Contents::Constant { width, .. } => width,
+            Contents::Word(_) | Contents::CopyOf(_) => 8,
         };
         let w = i64::from(width);
         let units = len
             .constant()
             .filter(|n| (0..=STACK_SIZE).contains(n))
             .map(|n| (0..n / w).map(move |j| w * j));
-        let unit = |j: i64| -> Option<Value> {
-            match contents {
-                Contents::Constant { values, .. } => Some(Value::one_of(values.clone())),
-                Contents::Word(word) => Some(word_at_call(word, st, named)),
-                Contents::CopyOf(_) => Some(loaded(st, read_only, source?.plus(j)?, 8)),
-            }
-        };
+        let unit = |j: i64| unit_at_call(contents, j, source, st, named, read_only);
         match to.base {
             Base::Frame if to.term == Term::None => {
                 for j in units.into_iter().flatten() {
@@ -226,7 +206,7 @@ pub(super) fn returned_with(
                 }
                 (Contents::CopyOf(_), Some(from))
                     if from.base == Base::Frame
-                        || fixed(from)
+                        || all_read_only(from, len, read_only)
                         || st.store.iter().any(|run| run.start.base == from.base) =>
                 {
                     for j in units.into_iter().flatten() {
@@ -253,6 +233,50 @@ pub(super) fn returned_with(
         }
     }
     out
+}
+
+/// Where contents `c`, a callee's, of `len` bytes, copy from in its caller, whose state just before
+/// the call is `st`, where it is a copy: through the caller's registers (`caller_address`). Where
+/// the callee may write outside the stack (`off_stack`), only in the caller's frame or in data the
+/// VM maps read-only (`read_only`), all of it, which no such write reaches: memory elsewhere may
+/// have been written before the callee copied it (see `summaries::settle`).
+fn copy_source(
+    c: &Contents,
+    len: Affine,
+    st: &State,
+    read_only: &ReadOnly,
+    off_stack: bool,
+) -> Option<Affine> {
+    let Contents::CopyOf(from) = *c else {
+        return None;
+    };
+    caller_address(st, from.reg, from.pointers, from.offset)
+        .filter(|&a| !off_stack || a.base == Base::Frame || all_read_only(a, len, read_only))
+}
+
+/// Whether the `len` bytes at address `a` are all data the VM maps read-only (`read_only`).
+fn all_read_only(a: Affine, len: Affine, read_only: &ReadOnly) -> bool {
+    a.constant()
+        .zip(len.constant())
+        .is_some_and(|(k, n)| read_only.holds(k as u64, n as u64))
+}
+
+/// The value unit `j` bytes into contents `c`, a callee's, is in its caller, whose state just
+/// before the call is `st`: one of the constants; a word as the caller reads it (`word_at_call`);
+/// or what a load of the memory copied reads, `j` bytes on from where it starts (`source`).
+fn unit_at_call(
+    c: &Contents,
+    j: i64,
+    source: Option<Affine>,
+    st: &State,
+    named: &BTreeMap<Block, Block>,
+    read_only: &ReadOnly,
+) -> Option<Value> {
+    match c {
+        Contents::Constant { values, .. } => Some(Value::one_of(values.clone())),
+        Contents::Word(word) => Some(word_at_call(word, st, named)),
+        Contents::CopyOf(_) => Some(loaded(st, read_only, source?.plus(j)?, 8)),
+    }
 }
 
 /// The value word `word`, a callee's, is in its caller, whose state just before the call is `st`
@@ -347,10 +371,11 @@ pub(super) fn called(
         .into_iter()
         .map(|(constant, outcome)| {
             let mut out = forgotten.clone();
-            let yielded = outcome
-                .yields
-                .as_ref()
-                .map_or_else(Value::default, |word| word_at_call(word, st, &named));
+            let yielded = outcome.yields.as_ref().and_then(|c| {
+                let source = copy_source(c, Affine::number(8), st, read_only, off_stack);
+                unit_at_call(c, 0, source, st, &named, read_only)
+            });
+            let yielded = yielded.unwrap_or_default();
             out.regs_mut()[R0] = match yielded.ident {
                 Some(_) => yielded,
                 None => Value {

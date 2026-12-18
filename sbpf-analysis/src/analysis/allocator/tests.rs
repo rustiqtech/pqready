@@ -92,7 +92,7 @@ fn analysed(
 fn yields_a_block(effects: &Effects) -> bool {
     let returns = effects.must().returns();
     let yields = returns.and_then(|r| r.always().yields);
-    yields.is_some_and(|w| w.fresh_or_below_stack().is_some())
+    matches!(yields, Some(Contents::Word(w)) if w.fresh_or_below_stack().is_some())
 }
 
 /// An allocation of r1 bytes returning the block, or null at slot 23 on.

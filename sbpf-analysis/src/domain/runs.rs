@@ -6,7 +6,7 @@ use crate::{
     domain::{
         facts::{Fact, entails},
         memory::{ArgMemory, ArgStart, Len},
-        store::Word,
+        store::{Contents, Word},
         symbolic::{Affine, Base, Ident, Sym, Term},
         value::{MAX_SET, Value, part_of},
         zone::{Zone, hull},
@@ -310,6 +310,17 @@ pub(crate) fn held_by(v: &Value, size: u8) -> Option<Held> {
         }
         _ if size == 8 => Word::of(v).map(Held::Word),
         _ => None,
+    }
+}
+
+/// What a run holding `held` leaves the function's callers (`Contents`): constants, a word, or a
+/// copy of memory a register reaches; nothing of memory it was compared with.
+pub(crate) fn contents(held: Held) -> Option<Contents> {
+    match held {
+        Held::Constant { width, values } => Some(Contents::Constant { width, values }),
+        Held::Word(word) => Some(Contents::Word(word)),
+        Held::Copy(from) => Some(Contents::CopyOf(arg_start(from)?)),
+        Held::Against(_) => None,
     }
 }
 

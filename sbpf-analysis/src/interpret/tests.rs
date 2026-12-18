@@ -966,7 +966,7 @@ fn memcpy_wrapper() -> [[u8; 8]; 2] {
 /// holding `store`.
 fn leaving_r0(store: PartialStore) -> Outcome {
     Outcome {
-        yields: Some(Word::given(R0, 0)),
+        yields: Some(Contents::Word(Word::given(R0, 0))),
         store,
     }
 }
@@ -1001,7 +1001,7 @@ fn constant(reg: Reg, offset: i64, v: i64) -> (ArgMemory, Contents) {
 }
 
 /// What a function with `effects` yields at every return, whatever the result.
-fn yielded(effects: &Effects) -> Option<Word> {
+fn yielded(effects: &Effects) -> Option<Contents> {
     effects.must().returns()?.always().yields
 }
 
@@ -2150,7 +2150,7 @@ fn a_comparison_wrapped_as_slice_inequality_is_recognised() {
     let mut returning = compared([R1, R3], Len::Reg(R2));
     // It yields 0 or 1 at its exits: an and with 1.
     returning.insert(MustEffect::Returns(Returns::Always(Outcome {
-        yields: Some(Word::numbers(Wrapped::from_to(0, 1))),
+        yields: Some(Contents::Word(Word::numbers(Wrapped::from_to(0, 1)))),
         store: PartialStore::new(),
     })));
     assert_eq!(r.effects[&0], returning);
@@ -2593,14 +2593,20 @@ fn a_callee_returning_0_where_it_writes_a_key_has_a_case_for_it() {
             (
                 0,
                 Outcome {
-                    yields: Some(Word::numbers(Wrapped::of(0))),
+                    yields: Some(Contents::Constant {
+                        width: 8,
+                        values: [0].into(),
+                    }),
                     store: key,
                 },
             ),
             (
                 1,
                 Outcome {
-                    yields: Some(Word::numbers(Wrapped::of(1))),
+                    yields: Some(Contents::Constant {
+                        width: 8,
+                        values: [1].into(),
+                    }),
                     store: PartialStore::new(),
                 },
             ),
@@ -2735,7 +2741,10 @@ fn an_unsigned_comparison_with_a_constant_bounds_the_other_operand() {
     let (_, r) = snaps(&allocator(), &[0], true);
     assert_eq!(
         yielded(&r.summaries[&0]),
-        Some(Word::numbers(Wrapped::from_to(0x3_0000_0008, 0)))
+        Some(Contents::Word(Word::numbers(Wrapped::from_to(
+            0x3_0000_0008,
+            0
+        ))))
     );
 }
 
@@ -3109,7 +3118,7 @@ fn an_and_or_a_shift_right_by_a_constant_bounds_the_result() {
         let (_, r) = snaps(&prog, &[0], true);
         yielded(&r.summaries[&0])
     };
-    let up_to = |n| Some(Word::numbers(Wrapped::from_to(0, n)));
+    let up_to = |n| Some(Contents::Word(Word::numbers(Wrapped::from_to(0, n))));
     assert_eq!(returned(instr(0x57, 0, 0, 0, 0xff)), up_to(0xff));
     assert_eq!(returned(instr(0x77, 0, 0, 0, 60)), up_to(15));
 }
@@ -3155,4 +3164,47 @@ fn a_word_naming_a_block_handed_out_again_is_still_an_address_within_its_bounds(
     }]);
     st.reallocated(6);
     assert_eq!(st.load(at, 8).bounds(), heap);
+}
+
+/// The root (0 to 6): 7 at r10 - 8, the callee (7 on) given r1 = r10 - 8, then r1 = r0 for the
+/// curve call at 5: what r1 holds there.
+fn yielded_at_the_caller(callee: &[[u8; 8]]) -> Val {
+    let mut prog = vec![
+        instr(sbpf::OP_MOV64_REG, 1, 10, 0, 0), // 0
+        instr(sbpf::OP_ADD64_IMM, 1, 0, 0, -8),
+        instr(0x7a, 10, 0, -8, 7), // 2: *(r10 - 8) = 7
+        call_to(3, 7),
+        instr(sbpf::OP_MOV64_REG, 1, 0, 0, 0), // 4: r1 = r0
+        syscall(CURVE),
+        exit(),
+    ];
+    prog.extend_from_slice(callee);
+    let (code, r) = snaps(&prog, &[0], true);
+    one(&r.snapshots[&0].calls[&at_slot(&code, 5)]).raw[R1].clone()
+}
+
+#[test]
+fn constants_a_callee_yields_are_the_callers_exactly() {
+    // r0 = 5, or 0 where r2 is 0: 0 or 5, not every number between.
+    let callee = [
+        mov(0, 5),               // 7
+        instr(0x55, 2, 0, 1, 0), // if r2 != 0 goto 10
+        mov(0, 0),
+        exit(), // 10
+    ];
+    assert_eq!(yielded_at_the_caller(&callee), Val::Consts([0, 5].into()));
+}
+
+#[test]
+fn a_word_a_callee_loads_and_yields_is_what_the_caller_holds_there() {
+    // r0 = *r1: the caller's 7.
+    let callee = [instr(LDXDW, 0, 1, 0, 0), exit()];
+    assert_eq!(yielded_at_the_caller(&callee), consts(7));
+}
+
+#[test]
+fn a_word_a_callee_yields_and_then_writes_over_is_not_what_the_caller_held() {
+    // r0 = *r1; *r1 = 9: not the caller's 7 from before the call.
+    let callee = [instr(LDXDW, 0, 1, 0, 0), instr(0x7a, 1, 0, 0, 9), exit()];
+    assert_ne!(yielded_at_the_caller(&callee), consts(7));
 }
