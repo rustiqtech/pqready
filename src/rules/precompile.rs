@@ -526,7 +526,6 @@ mod tests {
     use super::*;
     use solana_sbpf_analysis::observed::registers::*;
     use solana_sbpf_analysis::{
-        Semantics,
         observed::{
             ArgMemory, AtCall, ConstSet, Effects, FnSnapshots, Len, MayEffect, Memory, Offset,
             Pointers, Val, keys_at,
@@ -601,7 +600,10 @@ mod tests {
         compares_at_100: Effects,
     ) -> IdFacts {
         let ids = locate_ids(&[], &[], &decoded_refs());
-        let (code, semantics) = (Code::decode(&[], 0, 0), Semantics::agave_default());
+        let (code, semantics) = (
+            Code::decode(&[], 0, 0),
+            solana_sbpf_analysis::runtime::agave(),
+        );
         let range = RangeSnapshots {
             code: &code,
             calls: &region.1,

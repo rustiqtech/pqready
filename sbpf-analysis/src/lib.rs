@@ -12,8 +12,8 @@
 //!   program's allocator;
 //! - `domain`: the abstract domains of a function's state: what is known of values and memory;
 //! - `effects`: what a function does, as its callers see it;
-//! - `semantics`: the runtime's syscalls and what they do, and the hypotheses taken, given to the
-//!   analysis;
+//! - `semantics`: the runtime's syscalls and what they do, its heap, and the hypotheses taken,
+//!   given to the analysis: the crate knows no runtime's values, only the shapes they take;
 //! - `interpret`: the abstract interpreter, function by function, callees first, and the hook
 //!   through which rules see each state;
 //! - `observe`: ready-made observers, recording what rules read;
@@ -145,5 +145,26 @@ mod tests {
         backward.sort();
         backward.dedup();
         assert!(backward.is_empty(), "{}", backward.join("\n"));
+    }
+
+    #[test]
+    fn no_runtime_is_built_into_the_crate() {
+        // A runtime's syscalls are given (`semantics::Semantics`), so no code but tests names one
+        // of Solana's: those start `sol_`.
+        let mut files = Vec::new();
+        sources(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut files,
+        );
+        let named: Vec<String> = files
+            .iter()
+            .filter(|file| {
+                let text = std::fs::read_to_string(file).expect("a source file");
+                let code = text.split("#[cfg(test)]\nmod tests").next().unwrap_or("");
+                code.contains("\"sol_")
+            })
+            .map(|file| file.display().to_string())
+            .collect();
+        assert!(named.is_empty(), "{}", named.join("\n"));
     }
 }

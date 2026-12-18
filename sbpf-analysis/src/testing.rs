@@ -1,17 +1,62 @@
 //! Programs built instruction by instruction, for tests of this crate and of the rules built on
-//! it.
+//! it; a runtime for the crate's own tests (`runtime`); and the effects of hand-made functions,
+//! worked out callee first (`summaries`).
 
 use crate::{
-    effects::Effects,
+    domain::{
+        memory::{ArgMemory, Len},
+        pointers::Pointers,
+    },
+    effects::{
+        Effects,
+        syscalls::{comparing, copying, filling, hashing, invoking, returning, stopping},
+    },
     flow::callgraph,
     interpret::summaries::{Function, of_component},
+    lattice::offset::Offset,
+    model::allocator::RuntimeHeap,
     observe::snapshots::FnSnapshots,
     program::code::{Call, Calls, Stops},
-    sbpf::{self, syscalls::syscall_hash},
+    sbpf::{
+        self,
+        registers::{R1, R2, R3, R4},
+        syscalls::syscall_hash,
+    },
     semantics::Semantics,
 };
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// A runtime for the crate's own tests: a syscall of each shape a runtime binds its syscalls to
+/// (`effects::syscalls`), by names no runtime has, so that nothing here stands in for a real
+/// runtime's table: `copy`, `fill` and `compare` over r1, r2 and r3 (`compare`'s result at r4),
+/// `hash` of r2 slices described at r1 into 32 bytes at r3, `invoke` of the program whose ID r1's
+/// first field points to, `log`, which only returns, and `panic`, which never does. And `observe`,
+/// known by its name only, which may write memory not told apart, for tests to see the registers
+/// at; `alloc_free`, handing out heap memory itself; and a 256 KiB heap, zero-filled.
+pub fn runtime() -> Semantics {
+    let id = ArgMemory {
+        reg: R1,
+        pointers: Pointers::at(0),
+        offset: Offset::ZERO,
+        len: Len::Fixed(32),
+    };
+    Semantics::new()
+        .with_syscall("copy", copying(R1, R2, R3))
+        .with_syscall("fill", filling(R1, R3))
+        .with_syscall("compare", comparing(R1, R2, R3, R4))
+        .with_syscall("hash", hashing("hash", R1, R2, R3, 32))
+        .with_syscall("invoke", invoking(id))
+        .with_syscall("log", returning())
+        .with_syscall("panic", stopping())
+        .with_named("observe")
+        .with_named("alloc_free")
+        .with_heap_allocator("alloc_free")
+        .with_heap(RuntimeHeap {
+            bytes: 256 * 1024,
+            zero_filled: true,
+        })
+}
 
 /// One instruction: its opcode, registers, offset and immediate, as SBPF encodes them.
 pub fn instr(opc: u8, dst: u8, src: u8, off: i16, imm: i32) -> [u8; 8] {
@@ -107,11 +152,12 @@ pub fn memcmp_in_a_loop() -> Vec<[u8; 8]> {
     ]
 }
 
-/// Every function's effects, worked out callee first as `interpret` does, from snapshots, with
-/// Agave's syscalls, every call returning: for tests that make up their functions.
+/// Every function's effects, worked out callee first as `interpret` does, from snapshots, under
+/// `semantics`, every call returning: for tests that make up their functions.
 pub fn summaries(
     snapshots: &BTreeMap<usize, FnSnapshots>,
     calls: &Calls,
+    semantics: &Semantics,
 ) -> BTreeMap<usize, Effects> {
     let entries: BTreeSet<usize> = snapshots.keys().copied().collect();
     let callees: FxHashMap<usize, Vec<usize>> = snapshots
@@ -145,9 +191,8 @@ pub fn summaries(
                 }
             })
             .collect();
-        let semantics = Semantics::agave_default();
         let stops = Stops::default();
-        let component = of_component(&functions, cyclic, calls, &stops, &semantics, &|t| {
+        let component = of_component(&functions, cyclic, calls, &stops, semantics, &|t| {
             found.get(&t)
         });
         found.extend(component);

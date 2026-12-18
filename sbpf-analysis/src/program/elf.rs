@@ -5,7 +5,7 @@
 //! Syscall call sites come in two encodings, both handled whatever SBPF version the ELF declares:
 //!
 //! - legacy: the call's immediate is a placeholder and a relocation (R_BPF_64_32) names an
-//!   undefined symbol such as `sol_secp256k1_recover`;
+//!   undefined symbol, the syscall's name;
 //!
 //! - static syscalls: `call` with src = 0 and imm = murmur3_32(name).
 //!

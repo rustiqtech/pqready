@@ -46,7 +46,7 @@ pub fn chain_steps(range: &RangeSnapshots) -> Vec<ChainStep> {
             };
             let Some(function) = observed::hashed(range.effects_at(site))
                 .find(|&d| states.iter().any(|c| feeds_back_alone(fs, c, body, d)))
-                .map(|d| d.function)
+                .and_then(|d| HashFunction::of(&d))
             else {
                 continue;
             };
@@ -168,7 +168,6 @@ mod tests {
     use Val::{Loaded, Stack, Unknown};
     use solana_sbpf_analysis::observed::registers::*;
     use solana_sbpf_analysis::{
-        Semantics,
         observed::{
             AtCall, ConstSet, Effects, FnSnapshots, HashFunction, Offset, Place, Pointers, Store,
             Val::{self, Entry},
@@ -219,7 +218,7 @@ mod tests {
         calls: &Calls,
         effects: BTreeMap<usize, Effects>,
     ) -> Vec<ChainStep> {
-        let semantics = Semantics::agave_default();
+        let semantics = solana_sbpf_analysis::runtime::agave();
         chain_steps(&RangeSnapshots {
             code,
             calls,
@@ -339,7 +338,7 @@ mod tests {
     #[test]
     fn a_function_hashing_its_arguments_counts_as_the_hash() {
         // 20 hashes as sol_sha256 does, with its own r1..r3; 30 does nothing.
-        let sha256 = Semantics::agave_default()
+        let sha256 = solana_sbpf_analysis::runtime::agave()
             .syscall_effects("sol_sha256")
             .clone();
         let summaries = [(20, sha256)].into();

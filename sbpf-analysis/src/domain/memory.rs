@@ -56,7 +56,8 @@ impl fmt::Display for ArgMemory {
 pub enum Len {
     /// Fixed in the body: 8 bytes per unrolled pair.
     Fixed(i64),
-    /// Taken from a register on entry, as r3 for sol_memcmp_.
+    /// Taken from a register on entry, as a comparison syscall takes its length
+    /// (`effects::syscalls::comparing`).
     Reg(Reg),
     /// Everything from the start up: written memory only.
     Unbounded,

@@ -156,7 +156,7 @@ mod tests {
             regions::DataRegion,
         },
         sbpf::{self, syscalls::syscall_hash},
-        semantics::{Semantics, classify_calls},
+        semantics::classify_calls,
         testing::summaries,
     };
     use std::collections::BTreeMap;
@@ -222,9 +222,9 @@ mod tests {
             bytes: &data,
             address: 0x2000,
         }];
-        let effects = summaries(&s, &c);
+        let effects = summaries(&s, &c, &crate::runtime::agave());
         let roots = roots.iter().copied().collect();
-        let (code, semantics) = (code(), Semantics::agave_default());
+        let (code, semantics) = (code(), crate::runtime::agave());
         let range = RangeSnapshots {
             code: &code,
             calls: &c,
@@ -237,7 +237,7 @@ mod tests {
 
     /// The invocations found in `code`, entered at 0, the program's entry.
     fn analysed(code: &Code) -> Vec<Invoke> {
-        let (roots, semantics) = ([0].into(), Semantics::agave_default());
+        let (roots, semantics) = ([0].into(), crate::runtime::agave());
         let calls = classify_calls(code, &RelocCalls::default(), &semantics);
         let analysis = analyze_range(code, &calls, &roots, &semantics, &|| {
             Snapshots::new(code, &calls)

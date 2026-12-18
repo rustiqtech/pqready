@@ -19,6 +19,7 @@
 
 pub mod returns;
 pub mod summaries;
+pub mod syscalls;
 #[cfg(test)]
 mod tests;
 
@@ -36,41 +37,13 @@ use crate::{
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
-/// A hash function a syscall computes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum HashFunction {
-    Sha256,
-    Keccak256,
-    Blake3,
-}
-
-impl HashFunction {
-    /// Bytes of every hash function's output.
-    pub const DIGEST_LEN: i64 = 32;
-
-    /// Every hash function a syscall computes.
-    pub const ALL: [HashFunction; 3] = [
-        HashFunction::Sha256,
-        HashFunction::Keccak256,
-        HashFunction::Blake3,
-    ];
-
-    /// The syscall computing this hash function.
-    pub const fn syscall(self) -> &'static str {
-        match self {
-            HashFunction::Sha256 => "sol_sha256",
-            HashFunction::Keccak256 => "sol_keccak256",
-            HashFunction::Blake3 => "sol_blake3",
-        }
-    }
-}
-
-/// A hash of slices into a digest, as the hash syscalls take them: `slices` holds 16-byte
-/// descriptors, each a slice's address and length, and its `len` counts the descriptors, not
-/// bytes; the digest is written to `output`.
+/// A hash of slices into a digest, as a runtime's hash syscalls take them (`syscalls::hashing`):
+/// `slices` holds 16-byte descriptors, each a slice's address and length, and its `len` counts the
+/// descriptors, not bytes; the digest is written to `output`. Which hash function computes it
+/// (`function`) is the runtime's name for it, which the analysis does not read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Digest {
-    pub function: HashFunction,
+    pub function: &'static str,
     pub slices: Memory,
     pub output: Memory,
 }

@@ -37,10 +37,10 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::{Arc, LazyLock};
 
-const CURVE: &str = "sol_curve_group_op";
+const CURVE: &str = "observe";
 
 /// Agave's syscalls, as the scan takes them.
-static AGAVE: LazyLock<Semantics> = LazyLock::new(Semantics::agave_default);
+static RUNTIME: LazyLock<Semantics> = LazyLock::new(crate::testing::runtime);
 
 /// A syscall call site, as the analysis finds it.
 #[derive(Debug)]
@@ -63,7 +63,7 @@ struct RangeResult {
 
 /// `code`, whose calls are `calls`, analysed from `roots` with `Snapshots`.
 fn analyzed(code: &Code, calls: &Calls, roots: &BTreeSet<usize>) -> RangeResult {
-    analyzed_with(code, calls, roots, &AGAVE)
+    analyzed_with(code, calls, roots, &RUNTIME)
 }
 
 /// As `analyzed`, with `semantics`.
@@ -108,7 +108,7 @@ fn function(code: &Code, calls: &Calls) -> FnInfo<RawSnapshots> {
         calls,
         &Stops::default(),
         0,
-        &AGAVE,
+        &RUNTIME,
         &|_| None,
         observer,
     )
@@ -118,7 +118,7 @@ fn run(prog: &[[u8; 8]], root_slots: &[usize]) -> RangeResult {
     let text: Vec<u8> = prog.concat();
     let mut code = Code::decode(&text, 0, 0);
     code.model_alu = true;
-    let calls = classify_calls(&code, &RelocCalls::default(), &AGAVE);
+    let calls = classify_calls(&code, &RelocCalls::default(), &RUNTIME);
     let roots = root_slots
         .iter()
         .map(|s| code.idx_at_slot(*s as i64).unwrap())
@@ -202,8 +202,8 @@ fn wrapper_that_is_also_a_root_is_unknown() {
 
 #[test]
 fn a_syscall_changes_only_r0() {
-    // r1 = 1; call sol_log_; call curve: the VM hands sol_log_ r1 by value, so r1 is still 1.
-    let prog = [mov(1, 1), syscall("sol_log_"), syscall(CURVE), exit()];
+    // r1 = 1; call log; call curve: the VM hands log r1 by value, so r1 is still 1.
+    let prog = [mov(1, 1), syscall("log"), syscall(CURVE), exit()];
     let r = run(&prog, &[0]);
     assert_eq!(selectors_of(&r), vec![Some(vec![1])]);
 }
@@ -274,7 +274,7 @@ fn lddw_is_two_slots_and_jump_targets_count_them() {
     }
     let code = Code::decode(&text, 0, 0);
     assert_eq!(code.instrs.len(), 6);
-    let calls = classify_calls(&code, &RelocCalls::default(), &AGAVE);
+    let calls = classify_calls(&code, &RelocCalls::default(), &RUNTIME);
     let r = analyzed(&code, &calls, &BTreeSet::from([0]));
     // jump from slot 2 skips slot 3 and lands on slot 4 (r1 = 2): both paths give 2
     assert_eq!(selectors_of(&r), vec![Some(vec![2])]);
@@ -288,29 +288,29 @@ fn unknown_hash_and_indirect_calls_are_told_apart() {
             0,
             0,
             0,
-            syscall_hash("sol_future_syscall") as i32,
+            syscall_hash("future_syscall") as i32,
         ),
         instr(sbpf::OP_CALLX, 0, 2, 0, 0),
         exit(),
     ];
     let code = Code::decode(&prog.concat(), 0, 0);
-    let calls = classify_calls(&code, &RelocCalls::default(), &AGAVE);
-    let hash = syscall_hash("sol_future_syscall");
+    let calls = classify_calls(&code, &RelocCalls::default(), &RUNTIME);
+    let hash = syscall_hash("future_syscall");
     assert_eq!(calls[&0], Call::Unresolved(hash));
     assert_eq!(calls[&1], Call::Indirect);
 }
 
 #[test]
 fn a_syscall_the_semantics_are_given_is_named_and_does_what_they_say() {
-    // call sol_future_syscall, which never returns; then a curve call, not reached.
-    let name = "sol_future_syscall";
+    // call future_syscall, which never returns; then a curve call, not reached.
+    let name = "future_syscall";
     let prog = [
         instr(sbpf::OP_CALL, 0, 0, 0, syscall_hash(name) as i32),
         syscall(CURVE),
         exit(),
     ];
     let code = Code::decode(&prog.concat(), 0, 0);
-    let semantics = Semantics::agave_default().with_syscall(name, Effects::new());
+    let semantics = crate::testing::runtime().with_syscall(name, Effects::new());
     let calls = classify_calls(&code, &RelocCalls::default(), &semantics);
     let named = Call::Syscall {
         name: name.into(),
@@ -330,7 +330,7 @@ fn r1_with(prog: &[[u8; 8]], model_alu: bool) -> Option<Vec<i64>> {
     text.extend_from_slice(&exit());
     let mut code = Code::decode(&text, 0, 0);
     code.model_alu = model_alu;
-    let calls = classify_calls(&code, &RelocCalls::default(), &AGAVE);
+    let calls = classify_calls(&code, &RelocCalls::default(), &RUNTIME);
     let r = analyzed(&code, &calls, &BTreeSet::from([0]));
     r.sites[0].r1.as_ref().map(|s| s.iter().copied().collect())
 }
@@ -411,7 +411,7 @@ fn r1_behind_jmp32(jmp32: bool) -> Option<Val> {
     let mut code = Code::decode(&prog.concat(), 0, 0);
     code.model_alu = true;
     code.jmp32 = jmp32;
-    let calls = classify_calls(&code, &RelocCalls::default(), &AGAVE);
+    let calls = classify_calls(&code, &RelocCalls::default(), &RUNTIME);
     let info = function(&code, &calls);
     info.calls.get(&3).map(|c| one(c).regs[R1].clone())
 }
@@ -437,14 +437,14 @@ fn an_unsigned_comparison_of_two_bounded_values_is_signed_in_the_zone() {
     assert!(st.zone.proves(Var::Entry(R1), Var::Entry(R2), -1));
 }
 
-const MEMCMP: &str = "sol_memcmp_";
+const MEMCMP: &str = "compare";
 
 /// Analyse `prog` with roots at `root_slots`.
 fn snaps(prog: &[[u8; 8]], root_slots: &[usize], model_alu: bool) -> (Code, RangeResult) {
     let text: Vec<u8> = prog.concat();
     let mut code = Code::decode(&text, 0, 0);
     code.model_alu = model_alu;
-    let calls = classify_calls(&code, &RelocCalls::default(), &AGAVE);
+    let calls = classify_calls(&code, &RelocCalls::default(), &RUNTIME);
     let roots = root_slots
         .iter()
         .map(|s| code.idx_at_slot(*s as i64).unwrap())
@@ -464,7 +464,7 @@ fn at_slot(code: &Code, slot: usize) -> usize {
 #[test]
 fn call_records_r1_to_r3() {
     let [a, b] = lddw(2, X);
-    // slots 0-1: lddw r2, X; 2: r3 = 32; 3: call sol_memcmp_; 4: exit
+    // slots 0-1: lddw r2, X; 2: r3 = 32; 3: call compare; 4: exit
     let prog = [a, b, mov(3, 32), syscall(MEMCMP), exit()];
     let (code, r) = snaps(&prog, &[0], true);
     let calls = &r.snapshots[&0].calls;
@@ -477,7 +477,7 @@ fn call_records_r1_to_r3() {
 
 #[test]
 fn parameter_resolved_through_caller() {
-    // root: lddw r1, X; call W; exit.  W (slot 4): r3 = 32; call sol_memcmp_; exit
+    // root: lddw r1, X; call W; exit.  W (slot 4): r3 = 32; call compare; exit
     let [a, b] = lddw(1, X);
     let prog = [
         a,
@@ -603,7 +603,7 @@ fn lddw_values_and_load_addresses() {
 
 #[test]
 fn raw_call_arguments_keep_entry_values() {
-    // W (slot 4) forwards its own r1..r3 to sol_memcmp_ after saving r2 in r8
+    // W (slot 4) forwards its own r1..r3 to compare after saving r2 in r8
     // and putting it back, as the toolchain's memcmp does.
     // root: lddw r2, X; r3 = 32; call W; exit
     let [a, b] = lddw(2, X);
@@ -666,7 +666,7 @@ fn raw_states_before_last(prog: &[[u8; 8]], reg: Reg) -> Vec<Val> {
     let text: Vec<u8> = prog.concat();
     let mut code = Code::decode(&text, 0, 0);
     code.model_alu = true;
-    let calls = classify_calls(&code, &RelocCalls::default(), &AGAVE);
+    let calls = classify_calls(&code, &RelocCalls::default(), &RUNTIME);
     let info = function(&code, &calls);
     let last = code.instrs.len() - 1;
     info.calls[&last]
@@ -717,7 +717,7 @@ fn unmodelled_frame_pointer_move_loses_stack_addresses() {
     let text: Vec<u8> = prog.concat();
     let mut code = Code::decode(&text, 0, 0);
     code.model_alu = false;
-    let calls = classify_calls(&code, &RelocCalls::default(), &AGAVE);
+    let calls = classify_calls(&code, &RelocCalls::default(), &RUNTIME);
     let info = function(&code, &calls);
     assert_eq!(one(&info.calls[&2]).regs[R1], Val::Unknown);
 }
@@ -746,7 +746,7 @@ fn stores_to_the_stack_record_stack_addresses() {
     let text: Vec<u8> = prog.concat();
     let mut code = Code::decode(&text, 0, 0);
     code.model_alu = true;
-    let calls = classify_calls(&code, &RelocCalls::default(), &AGAVE);
+    let calls = classify_calls(&code, &RelocCalls::default(), &RUNTIME);
     let info = function(&code, &calls);
     assert_eq!(
         *one(&info.facts.stores[&2]),
@@ -778,7 +778,7 @@ fn values_loaded_from_places_are_stored_as_loaded() {
     ];
     let mut code = Code::decode(&prog.concat(), 0, 0);
     code.model_alu = true;
-    let calls = classify_calls(&code, &RelocCalls::default(), &AGAVE);
+    let calls = classify_calls(&code, &RelocCalls::default(), &RUNTIME);
     let stores = function(&code, &calls).facts.stores;
     assert_eq!(
         *one(&stores[&1]),
@@ -814,7 +814,7 @@ fn stores_take_register_or_immediate_by_class() {
     ];
     let mut code = Code::decode(&prog.concat(), 0, 0);
     code.model_alu = true;
-    let calls = classify_calls(&code, &RelocCalls::default(), &AGAVE);
+    let calls = classify_calls(&code, &RelocCalls::default(), &RUNTIME);
     let stores = function(&code, &calls).facts.stores;
     let values: Vec<Val> = (1..=4).map(|i| one(&stores[&i]).1.clone()).collect();
     assert_eq!(values, [consts(7), consts(7), consts(5), consts(6)]);
@@ -824,7 +824,7 @@ fn stores_take_register_or_immediate_by_class() {
 fn at_last_call(prog: &[[u8; 8]]) -> (Regs<Val>, Slots) {
     let mut code = Code::decode(&prog.concat(), 0, 0);
     code.model_alu = true;
-    let calls = classify_calls(&code, &RelocCalls::default(), &AGAVE);
+    let calls = classify_calls(&code, &RelocCalls::default(), &RUNTIME);
     let info = function(&code, &calls);
     let last = code.instrs.len() - 1;
     let call = one(&info.calls[&last]).clone();
@@ -891,7 +891,7 @@ fn a_slot_known_on_one_path_only_is_not_known_after_they_meet() {
 
 #[test]
 fn a_hash_forgets_only_its_output() {
-    // Slots at -64 and -24, then sol_sha256 writing 32 bytes at r10 - 40: the slot at -24 is
+    // Slots at -64 and -24, then hash writing 32 bytes at r10 - 40: the slot at -24 is
     // inside the output, the one at -64 is not.
     let prog = [
         mov(1, 7),
@@ -899,7 +899,7 @@ fn a_hash_forgets_only_its_output() {
         instr(STXDW, 10, 1, -24, 0),
         instr(sbpf::OP_MOV64_REG, 3, 10, 0, 0),
         instr(sbpf::OP_ADD64_IMM, 3, 0, 0, -40),
-        syscall("sol_sha256"),
+        syscall("hash"),
         instr(LDXDW, 1, 10, -64, 0),
         instr(LDXDW, 2, 10, -24, 0),
         syscall(CURVE),
@@ -927,7 +927,7 @@ fn a_call_with_unknown_writes_forgets_the_stack_it_is_passed() {
     ];
     let mut code = Code::decode(&prog.concat(), 0, 0);
     code.model_alu = true;
-    let calls = classify_calls(&code, &RelocCalls::default(), &AGAVE);
+    let calls = classify_calls(&code, &RelocCalls::default(), &RUNTIME);
     let info = function(&code, &calls);
     let site = &one(&info.calls[&8]).regs;
     assert_eq!(
@@ -959,7 +959,7 @@ fn spill_across(len: i32, callee: &[[u8; 8]]) -> (Val, RangeResult) {
 }
 
 fn memcpy_wrapper() -> [[u8; 8]; 2] {
-    [syscall("sol_memcpy_"), exit()]
+    [syscall("copy"), exit()]
 }
 
 /// What a function that never sets r0 returns with: r0 as it was given (`Word::given`), and memory
@@ -1086,10 +1086,7 @@ fn a_load_reads_what_the_function_wrote_to_memory_it_is_given() {
 #[test]
 fn a_wrapper_given_the_length_returns_with_its_callees_copy() {
     // The callee at 12 calls the memcpy wrapper at 14 with its own r1, r2 and r3.
-    let (_, r) = spill_across(
-        0,
-        &[call_to(12, 14), exit(), syscall("sol_memcpy_"), exit()],
-    );
+    let (_, r) = spill_across(0, &[call_to(12, 14), exit(), syscall("copy"), exit()]);
     let copied = PartialStore::unit(r1_over_r3(), Contents::CopyOf(start(R2, 0)));
     assert_eq!(returned_store(&r.summaries[&12]), &copied);
 }
@@ -1105,7 +1102,7 @@ fn a_copy_from_the_frame_returns_with_what_the_frame_held() {
             instr(sbpf::OP_MOV64_REG, 2, 10, 0, 0),
             instr(sbpf::OP_ADD64_IMM, 2, 0, 0, -8),
             mov(3, 8),
-            syscall("sol_memcpy_"),
+            syscall("copy"),
             exit(),
         ],
     );
@@ -1118,12 +1115,7 @@ fn a_copy_of_memory_written_first_takes_what_was_written() {
     // The callee at 12: *r2 = 5, then 8 bytes copied from r2 to r1.
     let (_, r) = spill_across(
         0,
-        &[
-            instr(0x7a, 2, 0, 0, 5),
-            mov(3, 8),
-            syscall("sol_memcpy_"),
-            exit(),
-        ],
+        &[instr(0x7a, 2, 0, 0, 5), mov(3, 8), syscall("copy"), exit()],
     );
     let held = PartialStore::from_iter([constant(R1, 0, 5)]);
     assert_eq!(returned_store(&r.summaries[&12]), &held);
@@ -1190,7 +1182,7 @@ fn a_callee_writes_through_its_callees() {
             mov(3, 8),
             call_to(15, 17),
             exit(),
-            syscall("sol_memcpy_"),
+            syscall("copy"),
             exit(),
         ],
     );
@@ -1214,7 +1206,7 @@ fn a_function_ending_in_a_call_that_never_returns_stops_there() {
         syscall(CURVE),
         exit(),
         exit(),
-        syscall("sol_panic_"),
+        syscall("panic"),
     ];
     let (_, r) = snaps(&prog, &[0, 2], true);
     // The curve call is h's alone: f does not run on into it.
@@ -1396,7 +1388,7 @@ fn a_copy_from_argument_memory_leaves_what_it_held_in_the_frame() {
     // memcpy(r10 - 32, r2, 32): the slots hold r2's first 32 bytes, as a key copied from an
     // account would.
     let [a, b] = r1_at(-32);
-    let (_, _, slots) = slots_after(&[a, b, mov(3, 32), syscall("sol_memcpy_")], &[]);
+    let (_, _, slots) = slots_after(&[a, b, mov(3, 32), syscall("copy")], &[]);
     let copied: Vec<(i64, Val)> = (0..4)
         .map(|j| (-32 + 8 * j, loaded_arg(R2, 8 * j)))
         .collect();
@@ -1418,7 +1410,7 @@ fn a_copy_in_the_frame_reads_what_was_there_before_the_call() {
             instr(sbpf::OP_MOV64_REG, 2, 10, 0, 0),
             instr(sbpf::OP_ADD64_IMM, 2, 0, 0, -32),
             mov(3, 16),
-            syscall("sol_memmove_"),
+            syscall("copy"),
         ],
         &[],
     );
@@ -1433,7 +1425,7 @@ fn a_function_copying_its_argument_returns_with_the_copy() {
     let [a, b] = r1_at(-32);
     let (code, r, slots) = slots_after(
         &[a, b, call_to(2, 7)],
-        &[mov(3, 16), syscall("sol_memcpy_"), exit()],
+        &[mov(3, 16), syscall("copy"), exit()],
     );
     // One run of 16 bytes: the copy syscall's, with r3 = 16, kept word by word and merged.
     let r2 = ArgStart {
@@ -1528,7 +1520,7 @@ fn a_call_records_every_known_slot_of_the_frame() {
         instr(0x7a, 10, 0, -72, 5),  // below r1, recorded too
         instr(sbpf::OP_MOV64_REG, 1, 10, 0, 0),
         instr(sbpf::OP_ADD64_IMM, 1, 0, 0, -32),
-        syscall("sol_sha256"),
+        syscall("hash"),
     ]);
     let known = [
         (-72, consts(5)),
@@ -1577,7 +1569,7 @@ fn consts_of(values: &[i64]) -> Val {
 /// The states before instruction `idx` of the function entered at 0 in `prog`, its calls
 /// classified as the scan does, no callee's effects known.
 fn states_before(prog: &[[u8; 8]], idx: usize) -> Vec<State> {
-    states_before_with(prog, idx, &AGAVE)
+    states_before_with(prog, idx, &RUNTIME)
 }
 
 /// `states_before`, with `semantics`.
@@ -1617,7 +1609,7 @@ fn states_before_with(prog: &[[u8; 8]], idx: usize, semantics: &Semantics) -> Ve
 }
 
 /// compiler-builtins' `memcpy(r1, r2, r3)`, as A3Rq has it: past 15 operations (words and
-/// tail bytes), `sol_memcpy_`; else 8 bytes at a time while whole words remain (`word`, 11),
+/// tail bytes), `copy`; else 8 bytes at a time while whole words remain (`word`, 11),
 /// then a byte at a time to `r3` (`byte`, 21). It returns at 30.
 fn memcpy_loops() -> Vec<[u8; 8]> {
     vec![
@@ -1653,7 +1645,7 @@ fn memcpy_loops() -> Vec<[u8; 8]> {
         instr(sbpf::OP_MOV64_REG, 0, 6, 0, 0), // 29: r0 = r6
         exit(),                                // 30
         instr(sbpf::OP_MOV64_REG, 1, 6, 0, 0), // 31: r1 = r6
-        syscall("sol_memcpy_"),                // 32
+        syscall("copy"),                       // 32
         instr(sbpf::OP_JA, 0, 0, -5, 0),       // 33: goto 29
     ]
 }
@@ -1667,7 +1659,7 @@ fn affine_of(st: &State, r: Reg) -> Affine {
 
 /// The one state before `idx`, as at a loop's head.
 fn one_state(prog: &[[u8; 8]], idx: usize) -> State {
-    one_state_with(prog, idx, &AGAVE)
+    one_state_with(prog, idx, &RUNTIME)
 }
 
 /// `one_state`, with `semantics`.
@@ -2144,7 +2136,7 @@ fn a_comparison_wrapped_as_slice_inequality_is_recognised() {
     let text: Vec<u8> = prog.concat();
     let mut code = Code::decode(&text, 0, 0);
     code.model_alu = true;
-    let calls = classify_calls(&code, &RelocCalls::default(), &AGAVE);
+    let calls = classify_calls(&code, &RelocCalls::default(), &RUNTIME);
     let r = analyzed(&code, &calls, &[0].into());
     // memcmp's comparisons in the caller's terms: r2 bytes.
     let mut returning = compared([R1, R3], Len::Reg(R2));
@@ -2688,8 +2680,8 @@ fn a_wrapper_returns_by_the_cases_of_its_callee() {
 }
 
 #[test]
-fn memory_found_equal_by_sol_memcmp_holds_what_it_was_compared_with() {
-    // *(r10 - 64) = KEY_FIRST; sol_memcmp_(r1, r10 - 64, 8, r10 - 8); where the 4 bytes at
+fn memory_found_equal_by_a_comparison_holds_what_it_was_compared_with() {
+    // *(r10 - 64) = KEY_FIRST; compare(r1, r10 - 64, 8, r10 - 8); where the 4 bytes at
     // r10 - 8 are 0, r1's first 8 bytes are the key; where they are not, nothing is read.
     let [a, b] = lddw(2, KEY_FIRST);
     let prog = [
@@ -2818,7 +2810,7 @@ fn a_copy_of_memory_off_the_caller_s_frame_is_not_kept_past_writes_off_the_stack
 #[test]
 fn a_callee_that_never_returns_passes_up_no_writes() {
     // 0: if r1 == 0 goto 2; 1: exit; 2: call 4. 4: a write through a pointer read from a constant
-    // address, not told apart, then abort.
+    // address, not told apart, then panic.
     let [a, b] = lddw(2, 0x1000);
     let prog = [
         instr(0x15, 1, 0, 1, 0),
@@ -2829,7 +2821,7 @@ fn a_callee_that_never_returns_passes_up_no_writes() {
         b,
         instr(LDXDW, 2, 2, 0, 0),
         instr(0x7a, 2, 0, 0, 1),
-        syscall("abort"),
+        syscall("panic"),
         exit(),
     ];
     let (code, r) = snaps(&prog, &[0], true);
@@ -2847,7 +2839,7 @@ fn reading(prog: &[[u8; 8]], data: &[u8]) -> (Code, RangeResult) {
         bytes: data,
         address: 0x2000,
     }]);
-    let calls = classify_calls(&code, &RelocCalls::default(), &AGAVE);
+    let calls = classify_calls(&code, &RelocCalls::default(), &RUNTIME);
     let r = analyzed(&code, &calls, &[0].into());
     (code, r)
 }
@@ -2961,7 +2953,7 @@ fn indexing(addressing: Addressing) -> (Code, RangeResult) {
     let text: Vec<u8> = prog.concat();
     let mut code = Code::decode(&text, 0, 0);
     code.model_alu = true;
-    let semantics = Semantics::agave_default().with_addressing(addressing);
+    let semantics = crate::testing::runtime().with_addressing(addressing);
     let calls = classify_calls(&code, &RelocCalls::default(), &semantics);
     let r = analyzed_with(&code, &calls, &[0].into(), &semantics);
     (code, r)
@@ -2997,7 +2989,7 @@ fn a_negative_number_added_is_how_far_a_number_moves_not_an_address() {
         exit(),                                // 7
     ];
     for addressing in [Addressing::Exact, Addressing::WithinBlock] {
-        let semantics = Semantics::agave_default().with_addressing(addressing);
+        let semantics = crate::testing::runtime().with_addressing(addressing);
         let st = one_state_with(&prog, 4, &semantics);
         assert_eq!(
             st.regs[R1].within,

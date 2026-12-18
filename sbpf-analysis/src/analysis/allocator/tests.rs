@@ -16,16 +16,12 @@ use crate::{
     lattice::const_set::ConstSet,
     model::{
         addressing::Addressing,
-        allocator::{Allocator, CursorAccess},
+        allocator::{Allocator, CursorAccess, RuntimeHeap},
     },
     observe::snapshots::Snapshots,
     program::code::{Code, RelocCalls},
-    sbpf::{
-        self,
-        memory_map::{HEAP_END, MM_HEAP_START},
-        registers::R1,
-    },
-    semantics::{Semantics, classify_calls},
+    sbpf::{self, memory_map::MM_HEAP_START, registers::R1},
+    semantics::classify_calls,
     testing::{LDXDW, STXDW, call_to, exit, instr, lddw, mov, syscall},
 };
 use std::collections::BTreeSet;
@@ -78,7 +74,7 @@ fn analysed(
     let text: Vec<u8> = prog.concat();
     let mut code = Code::decode(&text, 0, 0);
     code.model_alu = true;
-    let semantics = Semantics::agave_default().with_addressing(Addressing::WithinBlock);
+    let semantics = crate::testing::runtime().with_addressing(Addressing::WithinBlock);
     let calls = classify_calls(&code, &RelocCalls::default(), &semantics);
     let roots = BTreeSet::from([0]);
     let (analysis, heap) = analyze_range(&code, &calls, &roots, &semantics, &|| {
@@ -86,6 +82,9 @@ fn analysed(
     });
     (code, heap, analysis)
 }
+
+/// Where the test runtime's heap ends (`testing::runtime`): 256 KiB into the heap's region.
+const HEAP_END: u64 = MM_HEAP_START + 256 * 1024;
 
 /// Whether a function with `effects` yields a block handed out during the call, or null, at every
 /// return.
@@ -106,7 +105,8 @@ fn alloc_function() -> Vec<[u8; 8]> {
 fn the_sdks_allocator_inlined_is_proved_and_returns_a_block_of_its_own() {
     let (_, heap, analysis) = analysed(&alloc_function());
     let cursor = MM_HEAP_START;
-    assert_eq!(heap, Heap::Proved(Allocator { cursor }));
+    let heap_end = HEAP_END;
+    assert_eq!(heap, Heap::Proved(Allocator { cursor, heap_end }));
     assert_eq!(heap.to_string(), "bump_down at 0x300000000");
     // It yields the block it handed out, or null.
     assert!(yields_a_block(&analysis.summaries[&0]));
@@ -192,25 +192,35 @@ fn the_allocator_is_not_tried_where_the_code_shows_no_cursor_or_another_allocato
         code.model_alu = true;
         code
     };
-    let semantics = Semantics::agave_default();
+    let semantics = crate::testing::runtime();
     let none = code_of(&[mov(1, 1), exit()]);
     let calls = classify_calls(&none, &RelocCalls::default(), &semantics);
-    assert_eq!(allocator(&none, &calls), Err(NotModelled::NoCursor));
+    assert_eq!(
+        allocator(&none, &calls, &semantics),
+        Err(NotModelled::NoCursor)
+    );
     let mut runtime = alloc_function();
-    runtime.push(syscall("sol_alloc_free_"));
+    runtime.push(syscall("alloc_free"));
     let code = code_of(&runtime);
     let calls = classify_calls(&code, &RelocCalls::default(), &semantics);
     assert_eq!(
-        allocator(&code, &calls),
-        Err(NotModelled::RuntimeAllocator(26 * 8))
+        allocator(&code, &calls, &semantics),
+        Err(NotModelled::RuntimeAllocator("alloc_free".into(), 26 * 8))
     );
     let code = code_of(&alloc_function());
     let calls = classify_calls(&code, &RelocCalls::default(), &semantics);
     assert_eq!(
-        allocator(&code, &calls),
+        allocator(&code, &calls, &semantics),
         Ok(Allocator {
-            cursor: MM_HEAP_START
+            cursor: MM_HEAP_START,
+            heap_end: HEAP_END,
         })
+    );
+    // A heap the runtime does not say starts zeroed: no base for the proof.
+    let unknown = semantics.clone().with_heap(RuntimeHeap::UNKNOWN);
+    assert_eq!(
+        allocator(&code, &calls, &unknown),
+        Err(NotModelled::HeapNotZeroFilled)
     );
     // Addresses taken exactly: no block model, so no proof.
     let calls = classify_calls(&code, &RelocCalls::default(), &semantics);
@@ -224,6 +234,7 @@ fn the_allocator_is_not_tried_where_the_code_shows_no_cursor_or_another_allocato
 fn the_cursor_holds_zero_or_up_to_the_largest_heaps_end_and_stores_past_its_word() {
     let allocator = Allocator {
         cursor: MM_HEAP_START,
+        heap_end: HEAP_END,
     };
     assert_eq!(
         allocator.held(),

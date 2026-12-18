@@ -23,7 +23,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 /// What the analysis took of a range's allocator.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Heap {
     /// The model's, proved: a bump allocator handing out memory downward from its cursor.
     Proved(Allocator),
@@ -58,7 +58,7 @@ pub fn analyze_range<O: Observer>(
         let analysis = range::analyze_range(code, calls, roots, &plain, observer);
         (analysis, Heap::NotModelled(why))
     };
-    let allocator = match infer::allocator(code, calls) {
+    let allocator = match infer::allocator(code, calls, semantics) {
         Ok(_) if semantics.addressing == Addressing::Exact => {
             return without(NotModelled::ExactAddressing);
         }

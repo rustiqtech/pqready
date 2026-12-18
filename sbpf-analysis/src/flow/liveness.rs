@@ -225,7 +225,7 @@ mod tests {
     use crate::{
         program::code::RelocCalls,
         sbpf::registers::*,
-        semantics::{Semantics, classify_calls},
+        semantics::classify_calls,
         testing::{call_to, exit, instr, mov},
     };
 
@@ -243,7 +243,7 @@ mod tests {
         ];
         let mut code = Code::decode(&prog.concat(), 0, 0);
         code.model_alu = true;
-        let calls = classify_calls(&code, &RelocCalls::default(), &Semantics::agave_default());
+        let calls = classify_calls(&code, &RelocCalls::default(), &crate::testing::runtime());
         let mut known = BTreeMap::new();
         let read = read_on_entry(&code, &calls, 0, &mut known);
         let regs: Vec<Reg> = Reg::all().filter(|&r| read.contains(r)).collect();

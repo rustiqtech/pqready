@@ -22,12 +22,12 @@ pub struct Built {
 
 impl Built {
     /// `prog` decoded as one range, its arithmetic and stores modelled, analysed from instruction 0
-    /// with Agave's syscalls.
+    /// in Agave's runtime (`runtime::agave`).
     pub fn of(prog: &[[u8; 8]]) -> Built {
         let text: Vec<u8> = prog.concat();
         let mut code = Code::decode(&text, 0, 0);
         code.model_alu = true;
-        let semantics = Semantics::agave_default();
+        let semantics = crate::runtime::agave();
         let calls = classify_calls(&code, &RelocCalls::default(), &semantics);
         let snapshots = || Snapshots::new(&code, &calls);
         let analysis = analyze_range(&code, &calls, &[0].into(), &semantics, &snapshots);

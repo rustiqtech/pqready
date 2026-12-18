@@ -7,6 +7,7 @@ use crate::{
         pointers::Pointers,
         store::{Contents, PartialStore, Word, merged_runs, met},
     },
+    effects::syscalls,
     effects::{
         returns::{Exit, Outcome, ResultAt},
         summaries::{grown, settle, settle_writes},
@@ -22,8 +23,8 @@ use std::sync::LazyLock;
 
 /// A syscall's effects, by Agave's semantics.
 fn syscall_effects(name: &str) -> &'static Effects {
-    static AGAVE: LazyLock<Semantics> = LazyLock::new(Semantics::agave_default);
-    AGAVE.syscall_effects(name)
+    static RUNTIME: LazyLock<Semantics> = LazyLock::new(crate::testing::runtime);
+    RUNTIME.syscall_effects(name)
 }
 
 impl Returns {
@@ -38,9 +39,9 @@ impl Returns {
 
 /// r1 to r5 as on entry: a call forwarding all of them.
 /// Every function's effects other than writes, which these tests are not about, where it has
-/// any (see `super::summaries`).
+/// any, in the test runtime (`testing::summaries`, `testing::runtime`).
 fn summaries(s: &BTreeMap<usize, FnSnapshots>, c: &Calls) -> BTreeMap<usize, Effects> {
-    crate::testing::summaries(s, c)
+    crate::testing::summaries(s, c, &crate::testing::runtime())
         .into_iter()
         .map(|(f, mut effects)| {
             effects.may.retain(|e| !matches!(e, MayEffect::Writes(_)));
@@ -56,7 +57,7 @@ fn forwards() -> Regs<Val> {
 
 fn memcmp() -> Call {
     Call::Syscall {
-        name: "sol_memcmp_".into(),
+        name: "compare".into(),
         via_reloc: true,
     }
 }
@@ -222,18 +223,18 @@ fn memcmp_wrapper_compares_r1_and_r2_over_r3() {
 
 fn sha256() -> Call {
     Call::Syscall {
-        name: "sol_sha256".into(),
+        name: "hash".into(),
         via_reloc: true,
     }
 }
 
 #[test]
 fn a_hash_passes_up_through_a_function_moving_its_registers() {
-    // sol_sha256(r2, r3, r1): the output first, as a Rust function returning a digest takes it.
+    // hash(r2, r3, r1): the output first, as a Rust function returning a digest takes it.
     let regs = regs![R1 => Entry(R2, Pointers::NONE, Offset::at(0)), R2 => Entry(R3, Pointers::NONE, Offset::at(0)), R3 => Entry(R1, Pointers::NONE, Offset::at(0))];
     let (s, c) = region(&[(10, &[(14, sha256(), regs)])]);
     let digest = Digest {
-        function: HashFunction::Sha256,
+        function: "hash",
         slices: Memory::Arg(fact(R2, false, Len::Reg(R3))),
         output: Memory::Arg(fact(R1, false, Len::Fixed(32))),
     };
@@ -247,7 +248,10 @@ fn a_hash_of_slices_described_in_the_callers_frame_stays_at_the_call() {
     let regs = forwards().with(R1, Val::Stack(Offset::at(-48)));
     let (s, c) = region(&[(10, &[(14, sha256(), regs)])]);
     let output = MayEffect::Writes(Memory::Arg(fact(R3, false, Len::Fixed(32))));
-    assert_eq!(crate::testing::summaries(&s, &c)[&10], [output].into());
+    assert_eq!(
+        crate::testing::summaries(&s, &c, &crate::testing::runtime())[&10],
+        [output].into()
+    );
 }
 
 /// The effects of function 10, calling `callee` at 14 with `regs` and `slots`.
@@ -256,14 +260,14 @@ fn written_by_a_call(callee: Call, regs: Regs<Val>, slots: &[(i64, Val)]) -> Eff
     let fs = s.get_mut(&10).unwrap();
     let call = &mut fs.calls.get_mut(&14).unwrap()[0];
     call.raw = RawCall::with_slots(call.raw.regs.clone(), slots.iter().cloned());
-    crate::testing::summaries(&s, &c)
+    crate::testing::summaries(&s, &c, &crate::testing::runtime())
         .remove(&10)
         .unwrap_or_default()
 }
 
 fn memcpy() -> Call {
     Call::Syscall {
-        name: "sol_memcpy_".into(),
+        name: "copy".into(),
         via_reloc: true,
     }
 }
@@ -366,7 +370,7 @@ fn a_write_behind_a_pointer_in_the_callers_frame_reads_the_pointer_there() {
         let mut s = s.clone();
         let call = &mut s.get_mut(&10).unwrap().calls.get_mut(&14).unwrap()[0];
         call.raw = RawCall::with_slots(call.raw.regs.clone(), [(-16, slot)]);
-        crate::testing::summaries(&s, &c)
+        crate::testing::summaries(&s, &c, &crate::testing::runtime())
             .remove(&10)
             .unwrap_or_default()
     };
@@ -610,23 +614,11 @@ fn may_effects_add_up_and_must_effects_meet() {
 }
 
 #[test]
-fn the_copying_syscalls_return_with_what_r2_held_at_r1() {
+fn a_copy_returns_with_what_its_source_held_at_its_destination_and_a_fill_with_nothing() {
     let copied = PartialStore::from_iter([run(R1, 0, Len::Reg(R3), copy_of(R2, 0))]);
-    for name in ["sol_memcpy_", "sol_memmove_"] {
-        assert_eq!(
-            syscall_effects(name)
-                .must()
-                .returns()
-                .map(Returns::always_store),
-            Some(&copied),
-            "{name}"
-        );
-    }
-    let memset = syscall_effects("sol_memset_")
-        .must()
-        .returns()
-        .map(Returns::always_store);
-    assert_eq!(memset, Some(&PartialStore::new()));
+    let store = |e: Effects| e.must().returns().map(|r| r.always_store().clone());
+    assert_eq!(store(syscalls::copying(R1, R2, R3)), Some(copied));
+    assert_eq!(store(syscalls::filling(R1, R3)), Some(PartialStore::new()));
 }
 
 #[test]
@@ -704,29 +696,31 @@ fn writing_memory_not_told_apart_takes_in_every_other_write() {
 }
 
 #[test]
-fn every_syscall_returns_but_those_that_stop() {
-    for stops in ["abort", "sol_panic_"] {
-        assert!(syscall_effects(stops).is_empty(), "{stops}");
-    }
+fn every_shape_of_syscall_returns_but_stopping() {
+    assert!(syscalls::stopping().is_empty());
+    let id = fact(R1, false, Len::Fixed(32));
     for returns in [
-        "sol_log_",
-        "sol_memcpy_",
-        "sol_sha256",
-        "sol_invoke_signed_c",
+        syscalls::returning(),
+        syscalls::copying(R1, R2, R3),
+        syscalls::filling(R1, R3),
+        syscalls::comparing(R1, R2, R3, R4),
+        syscalls::hashing("hash", R1, R2, R3, 32),
+        syscalls::invoking(id),
     ] {
-        assert!(
-            syscall_effects(returns).must().returns().is_some(),
-            "{returns}"
-        );
+        assert!(returns.must().returns().is_some(), "{returns:?}");
     }
     assert!(unknown().must().returns().is_some());
 }
 
 #[test]
-fn memcmp_writes_its_result_through_r4() {
+fn a_comparison_writes_its_result_where_it_is_told_and_an_unknown_syscall_may_write_anything() {
     let result = MayEffect::Writes(Memory::Arg(fact(R4, false, Len::Fixed(4))));
-    assert!(syscall_effects("sol_memcmp_").may().any(|e| *e == result));
-    assert_eq!(syscall_effects("sol_unknown_"), unknown());
+    assert!(
+        syscalls::comparing(R1, R2, R3, R4)
+            .may()
+            .any(|e| *e == result)
+    );
+    assert_eq!(syscall_effects("unknown_syscall"), unknown());
 }
 
 #[test]

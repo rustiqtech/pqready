@@ -212,7 +212,7 @@ mod tests {
 
     #[test]
     fn dynamic_tables_in_loaded_segment() {
-        let r = scan_elf(MAPPED, &Semantics::agave_default(), &[]).unwrap();
+        let r = scan_elf(MAPPED, &solana_sbpf_analysis::runtime::agave(), &[]).unwrap();
         assert!(r.parse_note.is_empty());
         assert_eq!(curve_hit(&r).count, 1);
         assert_eq!(curve_hit(&r).selectors, BTreeSet::from([1]));
@@ -222,7 +222,7 @@ mod tests {
     fn dynamic_tables_outside_loaded_segments_fall_back_to_sections() {
         // goblin alone fails on this file (it reads the string table from offset 0).
         assert!(Elf::parse(UNMAPPED).is_err());
-        let r = scan_elf(UNMAPPED, &Semantics::agave_default(), &[]).unwrap();
+        let r = scan_elf(UNMAPPED, &solana_sbpf_analysis::runtime::agave(), &[]).unwrap();
         assert!(r.parse_note.contains("section headers"));
         let hit = curve_hit(&r);
         assert!(hit.evidence.contains(&Evidence::Relocation));
@@ -239,7 +239,7 @@ mod tests {
         // loop is unrolled inside the loop over proofs. Depths per function, in code order.
         let mut bytes = include_bytes!("../tests/fixtures/chain.o").to_vec();
         bytes[0x30..0x34].copy_from_slice(&3u32.to_le_bytes()); // e_flags
-        let r = scan_elf(&bytes, &Semantics::agave_default(), &[]).unwrap();
+        let r = scan_elf(&bytes, &solana_sbpf_analysis::runtime::agave(), &[]).unwrap();
         let depths: Vec<BTreeSet<usize>> = r
             .snapshots
             .iter()
@@ -255,7 +255,7 @@ mod tests {
         // eight hash calls of merkle_batch's unrolled proofs each take a sibling.
         let mut bytes = include_bytes!("../tests/fixtures/chain.o").to_vec();
         bytes[0x30..0x34].copy_from_slice(&3u32.to_le_bytes()); // e_flags
-        let r = scan_elf(&bytes, &Semantics::agave_default(), &[]).unwrap();
+        let r = scan_elf(&bytes, &solana_sbpf_analysis::runtime::agave(), &[]).unwrap();
         let found: Vec<(&str, usize)> = r
             .chain_steps
             .iter()
@@ -276,7 +276,7 @@ mod tests {
         // so the slice arrays are only known flow-sensitively.
         let r = scan_elf(
             include_bytes!("../tests/fixtures/winterwallet.so"),
-            &Semantics::agave_default(),
+            &solana_sbpf_analysis::runtime::agave(),
             &[],
         )
         .unwrap();
@@ -295,7 +295,7 @@ mod tests {
     }
 
     fn curve_site(bytes: &[u8]) -> (usize, usize, BTreeSet<i64>) {
-        let r = scan_elf(bytes, &Semantics::agave_default(), &[]).unwrap();
+        let r = scan_elf(bytes, &solana_sbpf_analysis::runtime::agave(), &[]).unwrap();
         let h = &r.syscalls["sol_curve_group_op"];
         (
             h.unreachable_sites,
@@ -335,7 +335,7 @@ mod tests {
         // tests/fixtures/memcmp_call.c with -fno-builtin: memcmp(key, ED25519_ID, 32).
         // ED25519_ID is at offset 0 of .rodata, section 4: address 4 << 32.
         let bytes = include_bytes!("../tests/fixtures/memcmp_call.o");
-        let r = scan_elf(bytes, &Semantics::agave_default(), &[]).unwrap();
+        let r = scan_elf(bytes, &solana_sbpf_analysis::runtime::agave(), &[]).unwrap();
         let found = r
             .snapshots
             .iter()
@@ -353,7 +353,7 @@ mod tests {
         // Same source without -fno-builtin: clang inlines memcmp into four
         // 64-bit comparisons against lddw constants.
         let bytes = include_bytes!("../tests/fixtures/memcmp_inline.o");
-        let r = scan_elf(bytes, &Semantics::agave_default(), &[]).unwrap();
+        let r = scan_elf(bytes, &solana_sbpf_analysis::runtime::agave(), &[]).unwrap();
         let id = ed25519();
         let chunks: Vec<i64> = (0..4)
             .map(|k| i64::from_le_bytes(id[8 * k..8 * k + 8].try_into().unwrap()))
@@ -380,7 +380,7 @@ mod tests {
 
     /// (scheme, form, windows matched, code refs) for each table found.
     fn tables(bytes: &[u8]) -> Vec<(&'static str, String, usize, usize)> {
-        let r = scan_elf(bytes, &Semantics::agave_default(), &[]).unwrap();
+        let r = scan_elf(bytes, &solana_sbpf_analysis::runtime::agave(), &[]).unwrap();
         r.pq_tables
             .iter()
             .map(|t| (t.scheme, t.form.clone(), t.windows_matched, t.code_refs))
@@ -476,7 +476,7 @@ mod rule_fixture_tests {
         memmem::find(bytes, &id).unwrap() as i64
     }
     fn fns(bytes: &[u8]) -> Vec<FnSnapshots> {
-        let r = scan_elf(bytes, &Semantics::agave_default(), &[]).unwrap();
+        let r = scan_elf(bytes, &solana_sbpf_analysis::runtime::agave(), &[]).unwrap();
         r.snapshots
             .into_iter()
             .flat_map(|m| m.into_values())

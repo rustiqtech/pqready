@@ -15,21 +15,25 @@ use crate::{
         registers::{Reg, Regs},
         store_size,
     },
+    semantics::Semantics,
 };
 use std::fmt;
 
 /// Why the model is not tried, or does not stand.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NotModelled {
     /// No store of 8 bytes at a constant address in the heap's region: no cursor.
     NoCursor,
+    /// The runtime does not say it zero-fills the heap (`RuntimeHeap::zero_filled`), which the
+    /// proof takes as its base.
+    HeapNotZeroFilled,
     /// Addresses taken exactly (`Addressing::Exact`), without the block model the proof needs.
     ExactAddressing,
     /// The code's instruction set is one the interpreter does not model stores of.
     InstructionsNotModelled,
-    /// The runtime's own allocator, `sol_alloc_free_`, is called here (address): it hands out heap
-    /// memory the cursor does not.
-    RuntimeAllocator(u64),
+    /// A syscall of the runtime handing out heap memory itself (`Semantics::hands_out_heap`) is
+    /// called here (address): it hands out heap memory the cursor does not.
+    RuntimeAllocator(String, u64),
     /// Read-only data holds the cursor's address at this address, from which code could load a
     /// pointer to the cursor through which the proof sees no store: an allocator not inlined, its
     /// cursor's address a field of a static, as the SDK's `BumpAllocator` has it. A constant the
@@ -43,12 +47,13 @@ impl fmt::Display for NotModelled {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             NotModelled::NoCursor => write!(f, "no_cursor"),
+            NotModelled::HeapNotZeroFilled => write!(f, "not_modelled: heap not zero-filled"),
             NotModelled::ExactAddressing => write!(f, "not_modelled: addressing exact"),
             NotModelled::InstructionsNotModelled => {
                 write!(f, "not_modelled: instructions not modelled")
             }
-            NotModelled::RuntimeAllocator(at) => {
-                write!(f, "not_modelled: sol_alloc_free_ called at {at:#x}")
+            NotModelled::RuntimeAllocator(name, at) => {
+                write!(f, "not_modelled: {name} called at {at:#x}")
             }
             NotModelled::CursorAddressInData(at) => {
                 write!(
@@ -63,12 +68,18 @@ impl fmt::Display for NotModelled {
     }
 }
 
-/// The allocator `code`, whose calls are `calls`, may have, the model to be tried with: the
-/// cursor, the lowest word of the heap's region an 8-byte store in the code is at, the address a
-/// constant loaded into its register on the straight line before it, plus its offset; or why the
-/// model is not tried: no such store, stores not modelled, the runtime's allocator called, or the
-/// cursor's address held in read-only data (`word_in`).
-pub fn allocator(code: &Code, calls: &Calls) -> Result<Allocator, NotModelled> {
+/// The allocator `code`, whose calls are `calls`, may have under `semantics`, the model to be
+/// tried with: the cursor, the lowest word of the heap's region an 8-byte store in the code is at,
+/// the address a constant loaded into its register on the straight line before it, plus its
+/// offset, handing out the heap the runtime gives (`Semantics::heap`); or why the model is not
+/// tried: no such store, stores not modelled, a heap the runtime does not zero-fill, a syscall
+/// handing out heap memory itself called, or the cursor's address held in read-only data
+/// (`word_in`).
+pub fn allocator(
+    code: &Code,
+    calls: &Calls,
+    semantics: &Semantics,
+) -> Result<Allocator, NotModelled> {
     let vaddr = |idx: usize| code.vaddr_base + 8 * code.instrs[idx].slot as u64;
     let mut cursor: Option<u64> = None;
     let mut loaded: Regs<Option<i64>> = Regs::default();
@@ -103,17 +114,25 @@ pub fn allocator(code: &Code, calls: &Calls) -> Result<Allocator, NotModelled> {
     if !code.model_alu {
         return Err(NotModelled::InstructionsNotModelled);
     }
+    if !semantics.heap.zero_filled {
+        return Err(NotModelled::HeapNotZeroFilled);
+    }
     let runtime = calls.iter().find_map(|(&idx, call)| match call {
-        Call::Syscall { name, .. } if name == "sol_alloc_free_" => Some(vaddr(idx)),
+        Call::Syscall { name, .. } if semantics.hands_out_heap(name) => {
+            Some(NotModelled::RuntimeAllocator(name.clone(), vaddr(idx)))
+        }
         _ => None,
     });
-    if let Some(at) = runtime {
-        return Err(NotModelled::RuntimeAllocator(at));
+    if let Some(why) = runtime {
+        return Err(why);
     }
     if let Some(at) = word_in(&code.read_only, cursor) {
         return Err(NotModelled::CursorAddressInData(at));
     }
-    Ok(Allocator { cursor })
+    Ok(Allocator {
+        cursor,
+        heap_end: semantics.heap.end(),
+    })
 }
 
 /// The address of the first 8-byte-aligned word of `read_only` holding `value`.

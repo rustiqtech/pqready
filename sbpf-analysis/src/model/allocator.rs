@@ -8,13 +8,14 @@
 //! it up to the old one, or up to the heap's end the first time.
 //!
 //! What the analysis takes of it (`Allocator`): the cursor holds zero or an address past its own
-//! word, up to the end of the largest heap (`Allocator::held`); a store to it stores no more than
-//! it held, unless it held zero; and the block handed out starts at the value stored, which no
-//! memory reached before then is part of (`domain::symbolic::Base::Fresh`). That is an inductive
-//! invariant, proved for each program on the states the analysis reaches with it assumed
-//! (`analysis::allocator::proof`): the runtime zero-fills the heap, so it holds before the program
-//! runs, and each store to the cursor keeps it, which the proof checks of every one. Where a check
-//! fails, the program is analysed again without the model (`analysis`).
+//! word, up to the end of the largest heap the runtime maps (`RuntimeHeap`, `Allocator::held`); a
+//! store to it stores no more than it held, unless it held zero; and the block handed out starts at
+//! the value stored, which no memory reached before then is part of
+//! (`domain::symbolic::Base::Fresh`). That is an inductive invariant, proved for each program on
+//! the states the analysis reaches with it assumed (`analysis::allocator::proof`): where the
+//! runtime zero-fills the heap (`RuntimeHeap::zero_filled`), it holds before the program runs, and
+//! each store to the cursor keeps it, which the proof checks of every one. Where the runtime does
+//! not say so, or a check fails, the program is analysed again without the model (`analysis`).
 //!
 //! Assumed, not checked, as the block model of addresses is (`addressing`), and only with it:
 //! - the allocator keeps `GlobalAlloc`'s contract (core `alloc::GlobalAlloc`): it does not touch a
@@ -32,34 +33,59 @@
 //! An allocator handing out memory upward, from its cursor to a higher address, is not the model's:
 //! its stores to the cursor break `CursorMonotone`, and the program is analysed without it.
 //!
-//! References: the heap's region and its largest size (`memory_map::HEAP_END`); that it starts
-//! zeroed, agave
-//! `program-runtime` (VERIFY: `create_vm!` takes the heap from its memory pool, `mem_pool.rs`,
-//! zero-filled; the SDK allocator's branch for its first allocation relies on it).
+//! References: the heap's region (`memory_map::HEAP_ADDRESSES`); its largest size and whether it
+//! starts zeroed are the runtime's to say (`RuntimeHeap`, given with `semantics::Semantics`).
 
 use crate::{
     lattice::wrapped::Wrapped,
-    sbpf::{Instr, load_size, memory_map::HEAP_END, store_size},
+    sbpf::{
+        Instr, load_size,
+        memory_map::{MM_HEAP_START, REGION_SIZE},
+        store_size,
+    },
 };
 
-/// A bump allocator handing out memory downward from the heap's end, its cursor the 8-byte word at
-/// address `cursor` (see the module's documentation).
+/// What the runtime gives a program as its heap, at the start of the heap's region: the most bytes
+/// it maps (`bytes`), and whether they hold zero when the program starts (`zero_filled`), which the
+/// proof of the model takes as its base (`analysis::allocator::proof`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RuntimeHeap {
+    pub bytes: u64,
+    pub zero_filled: bool,
+}
+
+impl RuntimeHeap {
+    /// A heap of which nothing is known: the whole region, holding what it may.
+    pub const UNKNOWN: RuntimeHeap = RuntimeHeap {
+        bytes: REGION_SIZE,
+        zero_filled: false,
+    };
+
+    /// Where the largest heap ends.
+    pub const fn end(self) -> u64 {
+        MM_HEAP_START + self.bytes
+    }
+}
+
+/// A bump allocator handing out memory downward from the heap's end (`heap_end`), its cursor the
+/// 8-byte word at address `cursor` (see the module's documentation).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Allocator {
     pub cursor: u64,
+    pub heap_end: u64,
 }
 
 impl Allocator {
     /// The numbers the cursor may hold, read unsigned: zero, or an address past its own word up to
     /// the heap's end, which the smallest arc holding both covers.
     pub fn held(self) -> Wrapped {
-        Wrapped::from_to(0, HEAP_END)
+        Wrapped::from_to(0, self.heap_end)
     }
 
     /// The numbers a store to the cursor may store, read unsigned: an address past its own word up
     /// to the heap's end, from where a block is handed out.
     pub fn stored(self) -> (u64, u64) {
-        (self.cursor + 8, HEAP_END)
+        (self.cursor + 8, self.heap_end)
     }
 
     /// The access instruction `i` makes of the cursor, where `address` gives the constant address

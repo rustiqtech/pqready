@@ -25,7 +25,7 @@ use pqready_schema::{
     VulnerableKind, VulnerableRow,
 };
 use precompile::RefName;
-use solana_sbpf_analysis::{Addressing, Semantics, cpi, keys, observed::Val, program};
+use solana_sbpf_analysis::{Addressing, Semantics, cpi, keys, observed::Val, program, runtime};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 use std::{
@@ -283,7 +283,7 @@ fn print_invokes(invokes: &[cpi::Invoke]) {
 
 fn scan_one(path: &Path, addressing: Addressing) -> Result<()> {
     let bytes = fs::read(path).with_context(|| path.display().to_string())?;
-    let semantics = Semantics::agave_default().with_addressing(addressing);
+    let semantics = runtime::agave().with_addressing(addressing);
     let refs = precompile::decoded_refs();
     let r = scan_elf(&bytes, &semantics, &refs)?;
     // The row builders take a program; outside a scan, the file stem stands in for its ID.
@@ -454,7 +454,7 @@ fn with_identity((s, vs, ps, cs): &Scan, p: &fetch::ProgramRow) -> Scan {
 
 fn scan_all(raw: &Path, out: &Path, memory_mib: Option<u64>, addressing: Addressing) -> Result<()> {
     fs::create_dir_all(out)?;
-    let semantics = Semantics::agave_default().with_addressing(addressing);
+    let semantics = runtime::agave().with_addressing(addressing);
     let refs = precompile::decoded_refs();
 
     // Programs with a downloaded ELF (closed, retracted or skipped ones have none).

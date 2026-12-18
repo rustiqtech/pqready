@@ -1,7 +1,8 @@
 //! Analysis of Solana programs: the sBPF analysis (`sbpf_analysis`) run as a program is, and what
 //! any analysis of a Solana binary reads of it in Solana's terms.
 //!
-//! A tool analyses a program (`analyse`), under the runtime's semantics (`Semantics`), and reads
+//! A tool analyses a program (`analyse`), under the runtime's semantics (`Semantics`), Agave's for
+//! Solana (`runtime::agave`), and reads
 //! each executable range (`Range`): what the analysis observed (`observed`) of the program as
 //! loaded (`program`). In Solana's terms: the programs a program invokes (`cpi`), the addresses of
 //! built-in programs and sysvars (`keys`), how addresses are derived (`address`), and who a
@@ -15,6 +16,7 @@ pub mod identity;
 pub mod keys;
 pub mod observed;
 pub mod program;
+pub mod runtime;
 #[cfg(feature = "testing")]
 pub mod testing;
 

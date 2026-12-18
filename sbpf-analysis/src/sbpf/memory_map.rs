@@ -27,13 +27,6 @@ pub const STACK_ADDRESSES: (u64, u64) = (MM_STACK_START, MM_HEAP_START - 1);
 /// The addresses of the heap's region.
 pub const HEAP_ADDRESSES: (u64, u64) = (MM_HEAP_START, MM_INPUT_START - 1);
 
-/// Bytes of the largest heap a transaction may request (agave compute budget
-/// `MAX_HEAP_FRAME_BYTES`, 256 KiB): what the runtime maps of the heap's region at most.
-pub const MAX_HEAP_BYTES: u64 = 256 * 1024;
-
-/// Where the largest heap ends.
-pub const HEAP_END: u64 = MM_HEAP_START + MAX_HEAP_BYTES;
-
 /// Whether `address` is in the heap's region (`HEAP_ADDRESSES`).
 pub fn in_heap(address: u64) -> bool {
     let (lo, hi) = HEAP_ADDRESSES;

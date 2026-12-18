@@ -256,7 +256,7 @@ mod tests {
     use crate::{
         program::code::{Code, RelocCalls},
         sbpf::{self, syscalls::syscall_hash},
-        semantics::{Semantics, classify_calls},
+        semantics::classify_calls,
     };
 
     #[test]
@@ -288,7 +288,7 @@ mod tests {
         instr(sbpf::OP_CALL, 1, 0, target as i32 - slot as i32 - 1)
     }
     fn panic() -> [u8; 8] {
-        instr(sbpf::OP_CALL, 0, 0, syscall_hash("sol_panic_") as i32)
+        instr(sbpf::OP_CALL, 0, 0, syscall_hash("panic") as i32)
     }
     fn exit() -> [u8; 8] {
         instr(sbpf::OP_EXIT, 0, 0, 0)
@@ -301,7 +301,7 @@ mod tests {
     /// return.
     fn walked(prog: &[[u8; 8]], entries: &[usize]) -> (CallGraph, BTreeSet<usize>) {
         let code = Code::decode(&prog.concat(), 0, 0);
-        let semantics = Semantics::agave_default();
+        let semantics = crate::testing::runtime();
         let calls = classify_calls(&code, &RelocCalls::default(), &semantics);
         let graph = of_code(&code, &calls, &entries.iter().copied().collect(), &|c| {
             semantics.returns(c)

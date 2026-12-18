@@ -12,7 +12,7 @@ pub use sbpf_analysis::{
         memory::{ArgMemory, Len, Memory, place_at},
         pointers::Pointers,
     },
-    effects::{Digest, Effects, HashFunction, MayEffect, compared, hashed, invoked},
+    effects::{Digest, Effects, MayEffect, compared, hashed, invoked},
     lattice::{const_set::ConstSet, offset::Offset},
     observe::{
         memory::{Start, keys_at, start_at},
@@ -20,3 +20,5 @@ pub use sbpf_analysis::{
     },
     sbpf::registers,
 };
+
+pub use crate::runtime::HashFunction;
