@@ -1,21 +1,21 @@
 //! A function's state before an instruction (`State`): what its registers and frame slots hold,
-//! what it knows of the memory it is given, and the zone; and the few states kept apart at a
-//! block's entry (`States`).
+//! what it knows of the memory it is given, and the zone.
 
 use crate::{
     domain::{
+        alternatives::Alternatives,
         facts::{Fact, entails, signed_alike, unsigned_ranges},
         frame::{Frame, Slot},
-        memory::ArgMemory,
+        memory::{ArgMemory, Len},
         runs::{
-            Held, Run, Runs, arg_start, closed_runs, contents, forget_write, held_at, held_by,
-            insert_run, trimmed,
+            Held, Overwrite, Overwritten, Run, Runs, arg_start, closed_runs, contents,
+            either_overwritten, forget_write, held_at, held_by, insert_run, overwrite, trimmed,
         },
         store::{Word, merged_runs},
         symbolic::{Affine, Base, Block, Def, Ident, Loc, Sym, Term, Var},
         value::{
-            Equalities, MAX_SET, Value, joined_excluded, joined_within, names_one, offset_in,
-            part_of,
+            Equalities, MAX_SET, Value, joined_alts, joined_excluded, joined_within, names_one,
+            offset_in, part_of,
         },
         zone::Zone,
     },
@@ -71,6 +71,7 @@ pub(crate) struct State {
     pub(crate) frame: Frame,
     pub(super) store: Runs,
     pub(super) compared: Runs,
+    pub(super) overwritten: Overwritten,
     pub(crate) cursor: Option<Value>,
     pub(crate) zone: Zone,
 }
@@ -152,31 +153,63 @@ impl State {
         })
     }
 
-    /// A store of `size` bytes of `value` at address `a`, if known: to the frame, it forgets the
-    /// slots it overlaps and, at a known offset, sets its own to what a load of it reads
-    /// (`Value::truncated`); to memory the function is given, it forgets what the runs say there
-    /// (`forget_write`), and goes on from a run it continues or starts one (`insert_run`); into a
-    /// block handed out, only what may be in such a block (`forget_fresh_write`); anywhere else,
-    /// it may be into any argument's memory.
+    /// A store of `size` bytes of `value` at address `a`, if known: it forgets what is known there
+    /// (`forget_at`); then, to the frame at a known offset, it sets the slot to what a load of it
+    /// reads (`Value::truncated`), and to memory the function is given, where the address names one
+    /// memory (`Run::is_singular`), it goes on from a run it continues or starts one
+    /// (`insert_run`), or else the memory is written over (`overwritten`).
     pub(super) fn store(&mut self, a: Option<Affine>, size: u8, value: Value) {
+        self.forget_at(a, size);
         match a {
             Some(a) if a.base == Base::Frame => {
-                forget_from(
-                    &mut self.frame,
-                    offset_in(a, &self.zone),
-                    Some(i64::from(size)),
-                );
                 if let Some(slot) = slot_at(a, size) {
                     self.frame.insert(slot, Arc::new(value.truncated(size)));
                 }
             }
+            Some(a) if matches!(a.base, Base::Arg { .. }) && !self.add_run(a, size, &value) => {
+                overwrite(&mut self.overwritten, Overwrite::Through(a.base));
+            }
+            _ => {}
+        }
+    }
+
+    /// A store of `size` bytes at one of `addresses`, not known which: each may be written, so
+    /// what is known there is forgotten (`forget_at`), and nothing is known of what any holds after,
+    /// the memory a function is given written over (a weak update).
+    pub(super) fn store_among(&mut self, addresses: &[Affine], size: u8) {
+        for &a in addresses {
+            self.forget_at(Some(a), size);
+            if matches!(a.base, Base::Arg { .. }) {
+                overwrite(&mut self.overwritten, Overwrite::Through(a.base));
+            }
+        }
+    }
+
+    /// What is known of the `size` bytes at address `a` (none: not known), forgotten, as a store
+    /// there forgets it: in the frame, the slots it overlaps; in memory the function is given, what
+    /// the runs say there (`forget_write`); in a block handed out, only what may be in such a block
+    /// (`forget_fresh_write`); anywhere else, it may be in any argument's memory
+    /// (`forget_anywhere`).
+    fn forget_at(&mut self, a: Option<Affine>, size: u8) {
+        let size = Some(i64::from(size));
+        match a {
+            Some(a) if a.base == Base::Frame => {
+                forget_from(&mut self.frame, offset_in(a, &self.zone), size)
+            }
             Some(a) if matches!(a.base, Base::Arg { .. }) => {
-                forget_write(&mut self.store, &self.zone, a, Some(i64::from(size)));
-                self.add_run(a, size, &value);
+                forget_write(&mut self.store, &self.zone, a, size)
             }
             Some(a) if matches!(a.base, Base::Fresh(_)) => self.forget_fresh_write(),
-            _ => self.store = Runs::default(),
+            _ => self.forget_anywhere(),
         }
+    }
+
+    /// What is known of memory the function is given, forgotten, as by a write anywhere in it:
+    /// every run, and the memory is written over (`overwritten`). The frame is not, as nothing the
+    /// function is given reaches it.
+    pub(super) fn forget_anywhere(&mut self) {
+        self.store = Runs::default();
+        overwrite(&mut self.overwritten, Overwrite::Anywhere);
     }
 
     /// What this state knows once a block handed out is written: the runs through memory a
@@ -244,7 +277,7 @@ impl State {
         if self.zone.bounds_any(at_site) {
             self.zone = self.zone.projected(|v| !at_site(v));
         }
-        let handed_here = |b: Option<Block>| b.is_some_and(|b| b.site == site);
+        let handed_here = |w: &Word| w.one_of.blocks().any(|b| b.site == site);
         let here = |a: Affine| matches!(a.base, Base::Fresh(b) if b.site == site);
         let names = |i: Ident| match i {
             Ident::Affine(a) | Ident::Loaded(a, _) => here(a),
@@ -252,9 +285,16 @@ impl State {
         let stale = |v: &Value| {
             v.ident.is_some_and(names)
                 || v.equal_when_zero.iter().any(|&(a, b)| names(a) || names(b))
+                || v.alts
+                    .as_ref()
+                    .is_some_and(|alts| alts.idents().iter().any(|&i| names(i)))
         };
         let forgotten = |v: &Value| Value {
             ident: v.ident.filter(|&i| !names(i)),
+            alts: v
+                .alts
+                .clone()
+                .filter(|alts| !alts.idents().iter().any(|&i| names(i))),
             equal_when_zero: v
                 .equal_when_zero
                 .iter()
@@ -283,7 +323,7 @@ impl State {
             self.cursor = self.cursor.as_ref().map(forgotten);
         }
         let through = |run: &Run| here(run.start) || run.held.address().is_some_and(here);
-        let word_here = |run: &Run| matches!(&run.held, Held::Word(w) if handed_here(w.fresh));
+        let word_here = |run: &Run| matches!(&run.held, Held::Word(w) if handed_here(w));
         for runs in [&mut self.store, &mut self.compared] {
             if !runs.iter().any(|run| through(run) || word_here(run)) {
                 continue;
@@ -293,14 +333,14 @@ impl State {
                 .filter(|run| !through(run))
                 .filter_map(|run| match &run.held {
                     // The block it names is an older one now: some number within its bounds.
-                    Held::Word(w) if handed_here(w.fresh) => {
-                        let numbers = w.numbers.map_or(w.bounds, |n| n.hull(w.bounds));
+                    Held::Word(w) if handed_here(w) => {
+                        let others = w.one_of.without(names);
+                        let numbers = Alternatives::numbers(w.bounds);
                         let word = Word {
-                            numbers: Some(numbers),
-                            fresh: None,
+                            one_of: others.either(&numbers)?,
                             ..w.clone()
                         };
-                        (!numbers.is_all()).then(|| Run {
+                        Some(Run {
                             held: Held::Word(word),
                             ..run.clone()
                         })
@@ -313,16 +353,22 @@ impl State {
     }
 
     /// The run of `size` bytes at address `a` holding `value`, where a run can say what it holds
-    /// (`held_by`), added to the store (`insert_run`).
-    pub(super) fn add_run(&mut self, a: Affine, size: u8, value: &Value) {
-        if let Some(held) = held_by(value, size) {
-            let run = Run {
-                start: a,
-                len: Affine::number(i64::from(size)),
-                held,
-            };
+    /// (`held_by`) of one memory (`Run::is_singular`), added to the store (`insert_run`); whether
+    /// it is.
+    pub(super) fn add_run(&mut self, a: Affine, size: u8, value: &Value) -> bool {
+        let Some(held) = held_by(value, size) else {
+            return false;
+        };
+        let run = Run {
+            start: a,
+            len: Affine::number(i64::from(size)),
+            held,
+        };
+        let singular = run.is_singular();
+        if singular {
             insert_run(Arc::make_mut(&mut self.store), run, &self.zone);
         }
+        singular
     }
 
     /// What this state knows once `size` bytes at address `a` are known to hold `value`, what a
@@ -354,6 +400,25 @@ impl State {
     /// state follows it: no write it follows has changed those bytes since.
     pub(super) fn holds_as_loaded(&self, a: Affine, size: u8) -> bool {
         self.load(a, size).ident == Some(Ident::Loaded(a, size))
+    }
+
+    /// Whether the 8 bytes of memory `m` the function is given hold what they held on entry, as far
+    /// as this state tells: memory named as one (`Base::is_singular`), not written over through its
+    /// base or anywhere (`overwritten`), which a load reads as loaded.
+    pub(super) fn holds_on_entry(&self, m: ArgMemory) -> bool {
+        let base = Base::Arg {
+            reg: m.reg,
+            pointers: m.pointers,
+        };
+        let (Some(k), Len::Fixed(8)) = (m.offset.exact(), m.len) else {
+            return false;
+        };
+        let written = [Overwrite::Anywhere, Overwrite::Through(base)];
+        base.is_singular()
+            && !written.iter().any(|w| self.overwritten.contains(w))
+            && Affine::of(base)
+                .plus(k)
+                .is_some_and(|a| self.holds_as_loaded(a, 8))
     }
 
     /// Whether this state entails `fact` (`facts::entails`).
@@ -610,6 +675,8 @@ impl State {
                 .iter()
                 .map(|&(a, b)| (a.earlier_at(at), b.earlier_at(at)))
                 .collect(),
+            // Alternatives name no symbol.
+            alts: v.alts.clone(),
         };
         let runs = |runs: &Runs| -> Runs {
             Arc::new(
@@ -636,6 +703,7 @@ impl State {
             frame,
             store: runs(&self.store),
             compared: runs(&self.compared),
+            overwritten: self.overwritten.clone(),
             cursor: self.cursor.as_ref().map(earlier),
             zone: self.zone.renamed(|v| {
                 v.renamed(|s| Sym {
@@ -827,12 +895,17 @@ impl State {
                 true => a.equal_when_zero.clone(),
                 false => Equalities::default(),
             };
+            let alts = match ident {
+                None => joined_alts(a, b, how),
+                Some(_) => None,
+            };
             let value = Value {
                 ident,
                 consts,
                 excluded,
                 within,
                 equal_when_zero,
+                alts,
             };
             match (loc, slot) {
                 (Some(Loc::Reg(r)), _) => regs[r] = value,
@@ -881,11 +954,13 @@ impl State {
             Merge::Join => mine.join(&theirs),
             Merge::Widen => mine.widened(&mine.join(&theirs)),
         };
+        let overwritten = either_overwritten(&self.overwritten, &other.overwritten);
         let merged = State {
             regs: Arc::new(regs),
             frame,
             store,
             compared,
+            overwritten,
             cursor,
             zone,
         };
@@ -982,72 +1057,6 @@ impl State {
             .flatten()
             .collect()
     }
-}
-
-/// How many states a block keeps on entry, each from a different set of paths, before joining
-/// them. With 1, one state is joined from every path.
-pub(super) const MAX_STATES: usize = 4;
-
-/// The states on entry to a block, each from a different set of paths; none covers another. Where
-/// a backward edge enters, one: widening it ends the cycle.
-#[derive(Clone, Debug, Default)]
-pub(super) struct States(pub(super) SmallVec<[State; 1]>);
-
-impl States {
-    /// Add `new`, the state on one more path into the block at position `at`, merged as `how`
-    /// says; whether the states changed. Widened into the one state there; otherwise kept apart
-    /// unless a state already covers it, dropping those it covers. Past `MAX_STATES`, the two
-    /// states nearest each other are joined (`nearest_pair`).
-    pub(super) fn add(&mut self, new: &State, how: Merge, at: u32) -> bool {
-        let new = new.entering(at);
-        if self.0.is_empty() {
-            self.0.push(new.into_owned().without_earlier());
-            return true;
-        }
-        if how == Merge::Widen || MAX_STATES == 1 {
-            return self.0[0].merge(&new, how, at);
-        }
-        if self.0.iter().any(|s| s.covers(&new, at)) {
-            return false;
-        }
-        let new = new.into_owned().without_earlier();
-        self.0.retain(|s| !new.covers(s, at));
-        self.0.push(new);
-        if self.0.len() > MAX_STATES {
-            let (i, j) = nearest_pair(&self.0);
-            let other = self.0.remove(j);
-            self.0[i].merge(&other, Merge::Join, at);
-        }
-        true
-    }
-}
-
-/// The two of `states` to join where there are too many, by position, the second after the first:
-/// those whose allocator's cursor holds zero alike, where two do, as an allocator's first
-/// allocation and those after it are told apart by that, which its proof needs (`analysis::allocator::proof`);
-/// then with the fewest registers holding a constant each other than the other's, as a flag a
-/// later jump tests does, so that which path set it is lost last; then differing in the fewest
-/// registers.
-fn nearest_pair(states: &[State]) -> (usize, usize) {
-    let first = |s: &State| {
-        s.cursor
-            .as_ref()
-            .map(|c| c.consts == Some(ConstSet::from([0])))
-    };
-    let distance = |a: &State, b: &State| {
-        let conflicting = Reg::all()
-            .filter(|&r| match (&a.regs[r].consts, &b.regs[r].consts) {
-                (Some(x), Some(y)) => x != y,
-                _ => false,
-            })
-            .count();
-        let differing = Reg::all().filter(|&r| a.regs[r] != b.regs[r]).count();
-        (first(a) != first(b), conflicting, differing)
-    };
-    let pairs = (0..states.len()).flat_map(|i| (i + 1..states.len()).map(move |j| (i, j)));
-    pairs
-        .min_by_key(|&(i, j)| distance(&states[i], &states[j]))
-        .expect("two states at least")
 }
 
 /// Forget the stack slots a write of `len` bytes (None: unbounded) from frame offset `start` may

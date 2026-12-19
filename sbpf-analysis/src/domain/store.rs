@@ -3,8 +3,8 @@
 
 use crate::{
     domain::{
+        alternatives::Alternatives,
         memory::{ArgMemory, ArgStart, Len},
-        pointers::Pointers,
         symbolic::{Affine, Base, Block, Ident, Term},
         value::{MAX_SET, Value},
     },
@@ -12,7 +12,6 @@ use crate::{
     sbpf::{memory_map, registers::Reg},
 };
 use imbl::OrdMap;
-use std::collections::BTreeSet;
 
 /// A partial store: what memory a function is given holds, as far as is known, in terms of its
 /// registers on entry: where, and what. Each run of bytes is at an exact offset, and holds one
@@ -63,17 +62,18 @@ impl Contents {
 }
 
 /// An 8-byte word as callers of the function holding it can read it, in memory it leaves or as what
-/// it yields: one of `numbers`, read unsigned, what one of `given`'s registers holds on entry plus
-/// an offset, or the start of a block an allocator handed out during the function (`fresh`, as the
-/// function names it: `symbolic::Block`), as an address a function stores there may be one it
-/// allocated or one it was given. None of `numbers`: only the others. At most `MAX_SET` of
-/// `given`. Whichever it is, it is one of `bounds`, read unsigned: what the function learned of
-/// its numbers on the way, as a register's value it compared.
+/// it yields: one of some alternatives in the function's own terms (`one_of`, `Alternatives`):
+/// numbers, read unsigned; addresses from where registers point on entry, through pointers loaded
+/// on the way (`Base::Arg`), as an address a function stores may be one it was given; or the start
+/// of a block an allocator handed out during the function (`Base::Fresh`, as the function names
+/// it: `symbolic::Block`), as it may be one it allocated. Whichever it is, it is one of `bounds`,
+/// read unsigned: what the function learned of its numbers on the way, as a register's value it
+/// compared. In memory, it may also be what the memory held on entry (`kept`), as where some
+/// returns write it and others leave it be.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Word {
-    pub numbers: Option<Wrapped>,
-    pub given: BTreeSet<(Reg, i64)>,
-    pub fresh: Option<Block>,
+    pub one_of: Alternatives,
+    pub kept: bool,
     pub bounds: Wrapped,
 }
 
@@ -81,29 +81,37 @@ impl Word {
     /// One of `numbers`.
     pub fn numbers(numbers: Wrapped) -> Word {
         Word {
-            numbers: Some(numbers),
-            given: BTreeSet::new(),
-            fresh: None,
+            one_of: Alternatives::numbers(numbers),
+            kept: false,
             bounds: numbers,
         }
     }
 
     /// What `reg` holds on entry, plus `offset`.
     pub fn given(reg: Reg, offset: i64) -> Word {
-        Word {
-            numbers: None,
-            given: [(reg, offset)].into(),
-            fresh: None,
-            bounds: Wrapped::ALL,
-        }
+        let at = Affine::of(Base::entry(reg)).plus(offset);
+        Word::address(at.expect("an offset from an entry register's value"))
     }
 
     /// The start of block `block`.
     pub fn fresh(block: Block) -> Word {
+        Word::address(Affine::of(Base::Fresh(block)))
+    }
+
+    /// Address `a`, from a register's value on entry or a block's start.
+    fn address(a: Affine) -> Word {
         Word {
-            numbers: None,
-            given: BTreeSet::new(),
-            fresh: Some(block),
+            one_of: Alternatives::ident(Ident::Affine(a)),
+            kept: false,
+            bounds: Wrapped::ALL,
+        }
+    }
+
+    /// What the memory holding it held on entry, and nothing else.
+    pub fn kept() -> Word {
+        Word {
+            one_of: Alternatives::default(),
+            kept: true,
             bounds: Wrapped::ALL,
         }
     }
@@ -117,60 +125,73 @@ impl Word {
     }
 
     /// The word value `v` is, as callers of the function holding it read it: the numbers its
-    /// constants are on; what a register held on entry plus a constant; the start of a block handed
-    /// out; or else the numbers it may be, where bounded; each within the numbers `v` may be. None
-    /// where nothing is known of it.
+    /// constants are on; or what it may be (`Value::alternatives`), where callers can name each
+    /// (`for_callers`); or else the numbers it may be, where bounded; each within the numbers `v`
+    /// may be. None where nothing is known of it.
     pub(crate) fn of(v: &Value) -> Option<Word> {
         let bounds = v.bounds();
-        let word = match (&v.consts, v.affine()) {
-            (Some(_), _) => Word::numbers(bounds),
-            (
-                None,
-                Some(Affine {
-                    base: Base::Fresh(block),
-                    term: Term::None,
-                    k: 0,
-                }),
-            ) => Word::fresh(block),
-            (
-                None,
-                Some(Affine {
-                    base:
-                        Base::Arg {
-                            reg,
-                            pointers: Pointers::NONE,
-                        },
-                    term: Term::None,
-                    k,
-                }),
-            ) => Word::given(reg, k),
-            _ if bounds.is_all() => return None,
-            _ => Word::numbers(bounds),
+        let one_of = match v.consts {
+            Some(_) => None,
+            None => v
+                .alternatives()
+                .filter(|a| a.idents().iter().all(|&i| for_callers(i))),
+        };
+        let one_of = match one_of {
+            Some(one_of) => one_of,
+            None if bounds.is_all() => return None,
+            None => Alternatives::numbers(bounds),
+        };
+        let word = Word {
+            one_of,
+            kept: false,
+            bounds: Wrapped::ALL,
         };
         Some(word.within(bounds))
     }
 
-    /// The value this word is to a reader that has what a register held on entry plus an offset as
-    /// `given` gives it, and names block `b` as `name` does (none: a block it does not tell apart):
-    /// the start of the block, where the word is that or a number below the stack's region
+    /// The value this word is to a reader that has an address from where a register points on
+    /// entry as `entry` gives it, and names block `b` as `name` does (none: a block it does not tell
+    /// apart): the start of the block, where the word is that or a number below the stack's region
     /// (`fresh_or_below_stack`); nothing known of a word that may be a block or something else;
-    /// what the one register it names held plus the offset, where it names no numbers; else one of
-    /// the numbers, or of those the registers it names may be plus the offsets; each within its
-    /// bounds. None where nothing is known. The one reading of a word: by the function holding it
-    /// (`runs::held_at`), and by its callers (`interpret::transfer`).
+    /// the address, where it is one and no numbers; else one of the numbers, or of those the
+    /// addresses may be; each within its bounds. A word that may be what its memory held on entry
+    /// is that, as `before` gives it, where it is nothing else, or else one of the numbers it or the
+    /// others may be. None where nothing is known. The one reading of a word: by the function
+    /// holding it (`runs::held_at`), and by its callers (`interpret::transfer`).
     pub(crate) fn read(
         &self,
-        given: impl Fn(Reg, i64) -> Value,
+        entry: impl Fn(Affine) -> Value,
         name: impl Fn(Block) -> Option<Block>,
+        before: impl Fn() -> Value,
     ) -> Option<Value> {
-        let only = self.given.iter().next().filter(|_| self.given.len() == 1);
-        let read = match (self.fresh_or_below_stack().and_then(name), self.fresh, only) {
+        if self.kept {
+            let before = before();
+            if self.one_of == Alternatives::default() {
+                return Some(before).filter(Value::is_known);
+            }
+            let rest = Word {
+                kept: false,
+                ..self.clone()
+            };
+            let within = rest
+                .read(entry, name, Value::default)?
+                .bounds()
+                .hull(before.bounds());
+            return Some(Value {
+                within,
+                ..Value::default()
+            })
+            .filter(|v| !v.within.is_all());
+        }
+        let block = self.fresh_or_below_stack();
+        let read = match (block.and_then(name), block, self.one_of.only()) {
             (Some(block), _, _) => Value::of(Ident::Affine(Affine::of(Base::Fresh(block)))),
-            (None, Some(_), _) => Value::default(),
-            (None, None, Some(&(reg, k))) if self.numbers.is_none() => given(reg, k),
-            (None, None, _) => {
-                let registers = self.given.iter().map(|&(reg, k)| given(reg, k).bounds());
-                let within = registers.chain(self.numbers).reduce(Wrapped::hull);
+            _ if self.one_of.blocks().next().is_some() => Value::default(),
+            (None, None, Some(Ident::Affine(a))) => entry(a),
+            _ => {
+                let addresses = self.one_of.idents().iter().filter_map(|i| i.as_address());
+                let read = addresses.map(|a| entry(a).bounds());
+                let within = read.chain(self.one_of.numbers).reduce(Wrapped::hull);
                 Value {
                     within: within.unwrap_or(Wrapped::ALL),
                     ..Value::default()
@@ -185,31 +206,23 @@ impl Word {
         known.then_some(read)
     }
 
-    /// Whether it is the start of a block handed out, or else a number below the stack's region,
+    /// Whether it is the start of one block handed out, or else a number below the stack's region,
     /// as a null or dangling pointer is (`memory_map::below_stack`): an address through which a
     /// write reaches no memory the function was given.
     pub fn fresh_or_below_stack(&self) -> Option<Block> {
-        let below = self.numbers.is_none_or(memory_map::below_stack);
-        self.fresh.filter(|_| below && self.given.is_empty())
+        let below = self.one_of.numbers.is_none_or(memory_map::below_stack);
+        let [block] = self.one_of.blocks().collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        (below && self.one_of.idents().len() == 1 && !self.kept).then_some(block)
     }
 
-    /// What a word holding this or `other` holds: the smallest arc holding either's numbers,
-    /// either's registers, and the block either was handed, within the smallest arc holding
-    /// either's bounds; None past `MAX_SET` registers, or for two blocks.
+    /// What a word holding this or `other` holds: what either may be (`Alternatives::either`),
+    /// within the smallest arc holding either's bounds; None where that is too many.
     pub fn either(&self, other: &Word) -> Option<Word> {
-        let numbers = match (self.numbers, other.numbers) {
-            (Some(a), Some(b)) => Some(a.hull(b)),
-            (a, b) => a.or(b),
-        };
-        let given: BTreeSet<(Reg, i64)> = self.given.union(&other.given).copied().collect();
-        let fresh = match (self.fresh, other.fresh) {
-            (Some(a), Some(b)) if a != b => return None,
-            (a, b) => a.or(b),
-        };
-        (given.len() <= MAX_SET).then_some(Word {
-            numbers,
-            given,
-            fresh,
+        Some(Word {
+            one_of: self.one_of.either(&other.one_of)?,
+            kept: self.kept || other.kept,
             bounds: self.bounds.hull(other.bounds),
         })
     }
@@ -226,6 +239,25 @@ impl Word {
             Contents::Constant { width: 8, values } => Word::of_constants(values),
             _ => None,
         }
+    }
+}
+
+/// Whether callers of a function can name identity `i`, which it may leave in memory or yield: an
+/// address from where a register points on entry, through pointers to one memory
+/// (`Base::is_singular`), or a block's start.
+fn for_callers(i: Ident) -> bool {
+    match i {
+        Ident::Affine(Affine {
+            base: base @ Base::Arg { .. },
+            term: Term::None,
+            ..
+        }) => base.is_singular(),
+        Ident::Affine(Affine {
+            base: Base::Fresh(_),
+            term: Term::None,
+            k: 0,
+        }) => true,
+        _ => false,
     }
 }
 

@@ -1,6 +1,8 @@
 //! What memory reached from a register holds, run by run (`Run`): constants, a word as callers can
-//! read it, a copy of other memory, or memory it was compared with (`Held`). Runs are cut by writes, joined where one goes on
-//! from another, and closed into argument memory where the function returns.
+//! read it, a copy of other memory, or memory it was compared with (`Held`). Runs are cut by
+//! writes, joined where one goes on from another, and closed into argument memory where the
+//! function returns. Only memory named as one holds runs (`Run::is_singular`); where memory may
+//! have been written with what is not known is kept apart (`Overwritten`).
 
 use crate::{
     domain::{
@@ -15,6 +17,7 @@ use crate::{
     sbpf::registers::Reg,
 };
 use smallvec::SmallVec;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// One of a function's runs of bytes in memory it is given (see `State::store`): `len` bytes, a
@@ -103,7 +106,44 @@ impl Held {
     }
 }
 
+/// Where memory the function is given may have been written with what is not known, on some path
+/// since entry (`Overwrite`): a load there reads what it was written with, of which nothing is
+/// known, but where a load reads a value the state follows (as a write through another base whose
+/// value is not known leaves it, `forget_write`); so memory not written over holds what it held
+/// on entry as far as a load can tell, which a callee leaves its callers (`Word::kept`).
+pub(crate) type Overwritten = Arc<BTreeSet<Overwrite>>;
+
+/// Memory written with what is not known: through a base, or anywhere a register may reach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Overwrite {
+    Through(Base),
+    Anywhere,
+}
+
+/// Where memory may have been written over on either of two paths: `a`'s and `b`'s, shared with
+/// `a` where it holds `b`'s.
+pub(crate) fn either_overwritten(a: &Overwritten, b: &Overwritten) -> Overwritten {
+    if b.is_subset(a) {
+        return a.clone();
+    }
+    Arc::new(a.union(b).copied().collect())
+}
+
+/// `set` with `w` added, shared with others where it is there already.
+pub(crate) fn overwrite(set: &mut Overwritten, w: Overwrite) {
+    if !set.contains(&w) {
+        Arc::make_mut(set).insert(w);
+    }
+}
+
 impl Run {
+    /// Whether what it says is of one memory: it starts in memory a base names one of, and copies
+    /// from such memory if it copies. Memory named among many is written by a store through the
+    /// name only somewhere among them, so it holds nothing a store is known to have written.
+    pub(crate) fn is_singular(&self) -> bool {
+        self.start.base.is_singular() && self.held.address().is_none_or(|a| a.base.is_singular())
+    }
+
     /// The symbols it names.
     pub(crate) fn named(&self) -> impl Iterator<Item = Sym> {
         [Some(self.start), Some(self.len), self.held.address()]
@@ -280,12 +320,10 @@ pub(crate) fn held_at(runs: &Runs, zone: &Zone, at: Affine, size: u8) -> Option<
             Held::Word(word) => {
                 let whole = into.constant() == Some(0) && size == 8;
                 whole.then_some(())?;
-                // In the function's own terms: a register's value on entry, its own blocks.
-                let entry = |reg, k| {
-                    let at = Affine::of(Base::entry(reg)).plus(k);
-                    at.map_or_else(Value::default, |a| Value::of(Ident::Affine(a)))
-                };
-                word.read(entry, Some)
+                // In the function's own terms: addresses from its registers on entry, its own
+                // blocks.
+                let entry = |a| Value::of(Ident::Affine(a));
+                word.read(entry, Some, || Value::of(Ident::Loaded(at, size)))
             }
             Held::Copy(_) => match piece(zone, run, into, Affine::number(i64::from(size)))?.held {
                 Held::Copy(from) => Some(Value::of(Ident::Loaded(from, size))),

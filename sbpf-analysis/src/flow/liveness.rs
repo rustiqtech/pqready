@@ -42,6 +42,11 @@ impl RegSet {
     fn without(self, other: RegSet) -> RegSet {
         RegSet(self.0 & !other.0)
     }
+
+    /// Whether it holds any of `other`.
+    fn contains_any(self, other: RegSet) -> bool {
+        self.0 & other.0 != 0
+    }
 }
 
 /// `r`'s number.
@@ -219,6 +224,77 @@ fn live_in_calling(
     live
 }
 
+/// The registers whose value where each of `cfg`'s blocks is entered, by position, some path from
+/// there tests before writing them: compares in a conditional jump, or returns in r0, which its
+/// callers may tell its returns apart by (`effects::Returns`); or moves or computes into a register
+/// that is then tested. The values a state's later branches decide on, which partition the
+/// states (`interpret::state::States`), as trace partitioning keeps apart the paths a later test
+/// tells apart (Mauborgne and Rival, "Trace Partitioning in Abstract Interpretation Based Static
+/// Analyzers", ESOP 2005).
+pub fn tested_in(code: &Code, calls: &Calls, cfg: &Blocks) -> Vec<RegSet> {
+    let tested_before = |idx: usize, after: RegSet| -> RegSet {
+        let i = &code.instrs[idx];
+        let (dst, src) = (RegSet::of([i.dst]), RegSet::of([i.src]));
+        let reg_form = i.opc & 0x08 != 0;
+        match i.opc {
+            OP_EXIT | OP_RETURN => RegSet::of([0]),
+            OP_LDDW => after.without(dst),
+            OP_JA => after,
+            OP_CALL | OP_CALLX => match calls.get(&idx) {
+                Some(Call::Syscall { .. }) => after.without(RegSet::of([0])),
+                _ => after.without(changed_by_internal_call()),
+            },
+            _ if !code.model_alu => after,
+            opc if code.is_cond_jump(opc) => match reg_form {
+                true => after.union(dst).union(src),
+                false => after.union(dst),
+            },
+            opc if load_size(opc).is_some() => after.without(dst),
+            opc if store_size(opc).is_some() => after,
+            // `mov`: what is tested of the destination is the source's.
+            opc if matches!(opc & 0x07, 0x04 | 0x07) && opc & 0xf0 == 0xb0 => {
+                let moved = after.without(dst);
+                match (after.contains_any(dst), reg_form) {
+                    (true, true) => moved.union(src),
+                    _ => moved,
+                }
+            }
+            // Other arithmetic: a destination tested after is tested before, and so is the source
+            // register it is computed with.
+            opc if matches!(opc & 0x07, 0x04 | 0x07) => {
+                let unary = matches!(opc & 0xf0, 0x80 | 0xd0);
+                match after.contains_any(dst) && reg_form && !unary {
+                    true => after.union(src),
+                    false => after,
+                }
+            }
+            _ => after,
+        }
+    };
+    let mut tested = vec![RegSet::default(); cfg.blocks.len()];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in (0..cfg.blocks.len()).rev() {
+            let block = &cfg.blocks[b];
+            let out = block
+                .succs
+                .iter()
+                .fold(RegSet::default(), |set, &n| set.union(tested[n]));
+            let entering = block
+                .instrs
+                .iter()
+                .rev()
+                .fold(out, |t, &idx| tested_before(idx, t));
+            if entering != tested[b] {
+                tested[b] = entering;
+                changed = true;
+            }
+        }
+    }
+    tested
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,6 +304,26 @@ mod tests {
         semantics::classify_calls,
         testing::{call_to, exit, instr, mov},
     };
+
+    #[test]
+    fn a_register_moved_into_one_a_jump_tests_is_tested() {
+        // 0: r1 = r2; 1: r1 += r4; 2: if r1 == 0 goto 4; 3: r3 = 1; 4: exit (r0).
+        let prog = [
+            instr(sbpf::OP_MOV64_REG, 1, 2, 0, 0),
+            instr(sbpf::OP_ADD64_REG, 1, 4, 0, 0),
+            instr(0x15, 1, 0, 1, 0),
+            mov(3, 1),
+            exit(),
+        ];
+        let mut code = Code::decode(&prog.concat(), 0, 0);
+        code.model_alu = true;
+        let calls = classify_calls(&code, &RelocCalls::default(), &crate::testing::runtime());
+        let cfg = blocks::blocks(&code, &Stops::default(), &|_| false, 0);
+        let tested = tested_in(&code, &calls, &cfg)[0];
+        let regs: Vec<Reg> = Reg::all().filter(|&r| tested.contains(r)).collect();
+        // r0, returned; r2, moved into r1, and r4, added to it; not r1, written first, nor r3.
+        assert_eq!(regs, [R0, R2, R4]);
+    }
 
     #[test]
     fn a_function_reads_on_entry_what_its_callees_read_before_it_writes_them() {

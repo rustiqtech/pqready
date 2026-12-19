@@ -1,13 +1,15 @@
 //! Memory an effect acts on, named in a function's own terms (`ArgMemory`): from where a register
 //! points on entry, through pointers read on the way, at an offset, of a length. Translated through
-//! a call into the caller's terms (`ArgMemory::through_call`), and at a call as a place the caller
-//! names (`place_at`); what it holds at an observed call is `observe::memory`'s.
+//! a call into the caller's terms (`ArgMemory::through_call`) by following its pointers through
+//! what the caller holds (`follow`, the one such mapping, over the caller's state while it is
+//! analysed or what is known at the call after), and at a call as a place the caller names
+//! (`place_at`); what it holds at an observed call is `observe::memory`'s.
 
 use crate::{
     domain::{
         call::RawCall,
         closed::{Place, Val},
-        pointers::Pointers,
+        pointers::{Pointers, Step},
     },
     lattice::{
         join::{Join, Merge},
@@ -44,8 +46,8 @@ impl fmt::Display for ArgMemory {
     /// of r2's memory; `r2[0]->[16]->[0]` through two pointers.
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{:?}", self.reg)?;
-        for at in self.pointers.as_slice() {
-            write!(f, "[{at}]->")?;
+        for step in self.pointers.steps() {
+            write!(f, "[{step}]->")?;
         }
         write!(f, "[{:?}]", self.offset)
     }
@@ -72,6 +74,16 @@ impl Memory {
             (Memory::OffStack, Memory::OffStack) => Some(Memory::OffStack),
             (Memory::Unknown, Memory::Unknown) => Some(Memory::Unknown),
             _ => None,
+        }
+    }
+
+    /// This memory and `other`, found for it on a later pass, as one, where they differ only in
+    /// offsets, or where `other` is reached through pointers that went on growing past this
+    /// memory's (`ArgMemory::widened_path`).
+    pub(crate) fn widened_any(self, other: Memory) -> Option<Memory> {
+        match (self, other) {
+            (Memory::Arg(a), Memory::Arg(b)) => a.widened_path(b).map(Memory::Arg),
+            _ => self.widened(other),
         }
     }
 
@@ -138,6 +150,25 @@ impl ArgMemory {
         })
     }
 
+    /// This memory and `other`, found for it on a later pass, as one: where they differ only in
+    /// offsets, `widened`; where `other`'s pointers went on growing past these, through the same
+    /// register and of the same length, through the pointers both start with and any beyond
+    /// (`Pointers::widened`), at offsets widened; None otherwise.
+    pub(crate) fn widened_path(self, other: ArgMemory) -> Option<ArgMemory> {
+        if self.pointers == other.pointers {
+            return self.widened(other);
+        }
+        if (self.reg, self.len) != (other.reg, other.len) {
+            return None;
+        }
+        let pointers = other.pointers.widened(self.pointers)?;
+        Some(ArgMemory {
+            pointers,
+            offset: self.offset.merged(&other.offset, Merge::Widen),
+            ..self
+        })
+    }
+
     /// This memory, a callee's, as the calling function sees it, given what call `c` is given
     /// (`followed`): memory the caller reaches from its own registers (`behind`), or a copy of such
     /// memory the caller keeps in its own frame (`copied_from`); None where it is otherwise the
@@ -180,17 +211,10 @@ impl ArgMemory {
         }
     }
 
-    /// What this memory's register holds at call `c`, and the pointers left to follow from there:
-    /// those the caller keeps in its own frame read from the slots known at the call. None where
-    /// such a slot is not known.
+    /// What this memory's register holds at call `c`, and the pointers left to follow from there
+    /// (`follow`): those the caller keeps in its own frame read from the slots known at the call.
     pub(crate) fn followed(self, c: &RawCall) -> Option<(Val, Pointers)> {
-        let (mut held, mut pointers) = (c[self.reg].clone(), self.pointers);
-        while let (Val::Stack(k), Some((first, rest))) = (&held, pointers.split_first()) {
-            let slot = k.exact()?.checked_add(first)?;
-            held = c.slot(Place::Frame(Offset::at(slot)))?;
-            pointers = rest;
-        }
-        Some((held, pointers))
+        follow(c, self.reg, self.pointers)
     }
 
     /// The memory this one copies, where it is the caller's frame from offset `k`: 8-byte slots
@@ -221,6 +245,67 @@ impl ArgMemory {
         (1..n / 8)
             .all(|j| copied(j) == Some((reg, pointers, from)))
             .then_some((reg, pointers, Offset::at(from)))
+    }
+}
+
+/// What a caller holds at a call, through which a callee's paths are followed into the caller's
+/// terms (`follow`): the state it is in while it is analysed (`interpret::transfer`), or what is
+/// known of it at the call once analysed (`RawCall`). The one mapping of a callee's memory onto its
+/// caller's, as a compositional analysis maps a callee's nodes onto its caller's (Whaley and
+/// Rinard, "Compositional Pointer and Escape Analysis for Java Programs", OOPSLA 1999).
+pub(crate) trait CallerMemory {
+    type Value;
+
+    /// What register `reg` holds at the call.
+    fn passed(&self, reg: Reg) -> Self::Value;
+
+    /// The 8-byte pointer the caller holds at `step` from address `held`: one it holds (`Held`);
+    /// one it names only by the path there, in memory it was given (`Named`); None where it is not
+    /// known, as in a slot of its frame not known, or where `held` is no address it follows.
+    fn pointer(&self, held: &Self::Value, step: Step) -> Option<Pointer<Self::Value>>;
+}
+
+/// A pointer in a caller's memory (`CallerMemory::pointer`): one it holds, or one it names only by
+/// the path to it.
+pub(crate) enum Pointer<V> {
+    Held(V),
+    Named,
+}
+
+/// `pointers` followed from what register `reg` holds at a call, through the caller's memory `c`:
+/// what is reached, and the pointers left, which name memory from it, where the caller names a
+/// pointer only by the path to it; None where a pointer on the way is not known.
+pub(crate) fn follow<C: CallerMemory>(
+    c: &C,
+    reg: Reg,
+    pointers: Pointers,
+) -> Option<(C::Value, Pointers)> {
+    let (mut held, mut left) = (c.passed(reg), pointers);
+    while let Some((first, rest)) = left.split_first() {
+        match c.pointer(&held, first)? {
+            Pointer::Held(v) => (held, left) = (v, rest),
+            Pointer::Named => break,
+        }
+    }
+    Some((held, left))
+}
+
+impl CallerMemory for RawCall {
+    type Value = Val;
+
+    fn passed(&self, reg: Reg) -> Val {
+        self[reg].clone()
+    }
+
+    /// In the caller's frame, the slot known at the call; elsewhere, named by the path.
+    fn pointer(&self, held: &Val, step: Step) -> Option<Pointer<Val>> {
+        match held {
+            Val::Stack(k) => {
+                let slot = k.exact()?.checked_add(step.exact()?)?;
+                self.slot(Place::Frame(Offset::at(slot))).map(Pointer::Held)
+            }
+            _ => Some(Pointer::Named),
+        }
     }
 }
 
@@ -270,8 +355,7 @@ pub(crate) fn arg_or_unknown(reached: Option<(Reg, Pointers, Offset)>, len: Len)
 /// The memory `offset` bytes on from address `held`, after following `pointers`, as the caller's
 /// register, pointers and offset: `held` is an address in memory the caller reaches from one of
 /// its registers, which moves the memory or, with pointers, where the first is; or a pointer the
-/// caller read from such memory, followed by `pointers`. None for any other address, or past the pointers
-/// a path holds.
+/// caller read from such memory, followed by `pointers`. None for any other address.
 pub(crate) fn behind(
     held: &Val,
     pointers: Pointers,
@@ -279,11 +363,9 @@ pub(crate) fn behind(
 ) -> Option<(Reg, Pointers, Offset)> {
     match held {
         Val::Entry(i, before, moved) if pointers.is_none() => Some((*i, *before, offset + *moved)),
-        Val::Entry(i, before, moved) => Some((
-            *i,
-            before.then_all(pointers.moved(moved.exact()?)?)?,
-            offset,
-        )),
+        Val::Entry(i, before, moved) => {
+            Some((*i, before.then_all(pointers.moved(moved.exact())?), offset))
+        }
         Val::Loaded(
             Place::Arg {
                 reg,
@@ -291,7 +373,7 @@ pub(crate) fn behind(
                 offset: at,
             },
             8,
-        ) => Some((*reg, before.then(at.exact()?)?.then_all(pointers)?, offset)),
+        ) => Some((*reg, before.then(Step::at(*at)).then_all(pointers), offset)),
         _ => None,
     }
 }

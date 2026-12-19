@@ -4,7 +4,7 @@ use crate::{
     domain::{
         closed::{Place, Val},
         memory::{ArgStart, Len},
-        pointers::Pointers,
+        pointers::{Pointers, Step},
         store::{Contents, PartialStore, Word, merged_runs, met},
     },
     effects::syscalls,
@@ -66,7 +66,10 @@ fn consts(v: i64) -> Val {
 }
 
 /// A function: its entry and, per call site, (site, callee, r1..r3).
-type Function<'a> = (usize, &'a [(usize, Call, Regs<Val>)]);
+/// A call: its site, its callee, and what it is given.
+type Site = (usize, Call, Regs<Val>);
+
+type Function<'a> = (usize, &'a [Site]);
 
 fn region(fns: &[Function]) -> (BTreeMap<usize, FnSnapshots>, Calls) {
     let mut snapshots = BTreeMap::new();
@@ -829,22 +832,82 @@ fn passing_what_an_argument_points_to_adds_a_pointer_load() {
 }
 
 #[test]
-fn more_pointers_than_a_path_holds_are_not_told_apart() {
+fn pointers_are_followed_one_by_one_however_many() {
     // Each function passes what its arguments point to on to the one before: 20 compares
-    // through one pointer, 30 through two, and 40 would through three.
+    // through one pointer, 30 through two, and so on, 90 through eight, each named one by one.
     let to_10 = regs![R2 => pointee(R1), R3 => pointee(R2)];
     let pointees = regs![R1 => pointee(R1), R2 => pointee(R2)];
+    let sites: Vec<(usize, Vec<Site>)> = (2..=9)
+        .map(|n| {
+            let (f, regs) = match n {
+                2 => (10, to_10.clone()),
+                _ => (10 * (n - 1), pointees.clone()),
+            };
+            (10 * n, vec![(10 * n + 4, Call::Internal(f), regs)])
+        })
+        .collect();
+    let chain: Vec<Function> = sites.iter().map(|(f, s)| (*f, s.as_slice())).collect();
+    let found = comparators_with_body(&chain, 10);
+    let through = |n: usize| (0..n).fold(Pointers::NONE, |p, _| p.then(Step::Exact(0)));
+    assert!(compared(&found[&30]).all(|m| m.pointers == through(2)));
+    assert_eq!(compared(&found[&90]).count(), 2);
+    assert!(compared(&found[&90]).all(|m| m.pointers == through(8) && m.pointers.is_singular()));
+}
+
+#[test]
+fn a_recursive_walk_moving_a_pointer_ends_with_it_at_an_offset_not_known() {
+    // 20 compares what r2 and r3 point to (by 10), then calls itself with r2 + 8 and r3 + 8, as a
+    // walk down an array of pointers does: the pointer compared moves 8 bytes every pass, and is
+    // widened to one anywhere in the memory, so the passes end.
+    let to_10 = regs![R2 => pointee(R2), R3 => pointee(R3)];
+    let moved = |r| Entry(r, Pointers::NONE, Offset::at(8));
+    let walk = regs![R2 => moved(R2), R3 => moved(R3)];
     let found = comparators_with_body(
-        &[
-            (20, &[(24, Call::Internal(10), to_10)]),
-            (30, &[(34, Call::Internal(20), pointees.clone())]),
-            (40, &[(44, Call::Internal(30), pointees)]),
-        ],
+        &[(
+            20,
+            &[
+                (24, Call::Internal(10), to_10),
+                (26, Call::Internal(20), walk),
+            ],
+        )],
         10,
     );
-    let two = Pointers::at(0).then(0).unwrap();
-    assert!(compared(&found[&30]).all(|m| m.pointers == two));
-    assert_eq!(found[&40], [MayEffect::Compares(Memory::Unknown)].into());
+    let anywhere = |reg| ArgMemory {
+        pointers: Pointers::NONE.then(Step::Inexact),
+        ..fact(reg, false, Len::Fixed(32))
+    };
+    assert_eq!(found[&20], compares([anywhere(R2), anywhere(R3)]));
+}
+
+#[test]
+fn a_recursive_walk_ends_with_the_paths_it_grows_widened() {
+    // 20 compares what r2 and r3 point to (by 10), then calls itself with what r2 and r3 point to,
+    // as a walk down two lists does: the paths compared grow by a pointer every pass, and are
+    // widened where they part from those found before, so the passes end.
+    let to_10 = regs![R2 => pointee(R2), R3 => pointee(R3)];
+    let walk = regs![R2 => pointee(R2), R3 => pointee(R3)];
+    let found = comparators_with_body(
+        &[(
+            20,
+            &[
+                (24, Call::Internal(10), to_10),
+                (26, Call::Internal(20), walk),
+            ],
+        )],
+        10,
+    );
+    // Through r2 and r3: what each points to, and any further pointers, which names r2[0] and
+    // r2[0][0] found first, and every longer path a further pass would find.
+    let widened = Pointers::at(0)
+        .then(Step::Exact(0))
+        .widened(Pointers::at(0))
+        .unwrap();
+    assert_eq!(format!("{widened}"), "[0]..");
+    let each = |reg| ArgMemory {
+        pointers: widened,
+        ..fact(reg, false, Len::Fixed(32))
+    };
+    assert_eq!(found[&20], compares([each(R2), each(R3)]));
 }
 
 #[test]

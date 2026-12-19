@@ -84,6 +84,7 @@ impl<A, B> Analysis<(A, B)> {
                     returns: info.returns,
                     compared: info.compared,
                     body_effects: info.body_effects,
+                    ceiling_joins: info.ceiling_joins,
                 };
                 (f, info)
             })

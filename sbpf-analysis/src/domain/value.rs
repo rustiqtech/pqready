@@ -4,6 +4,7 @@
 
 use crate::{
     domain::{
+        alternatives::Alternatives,
         closed::{Place, Val, consts},
         symbolic::{Affine, Base, Ident, Sym, Term, Var},
         zone::Zone,
@@ -24,7 +25,8 @@ pub const MAX_SET: usize = 16;
 /// exclusive or and an or of values compute, the values equal where it is zero
 /// (`equal_when_zero`), as an unrolled comparison tests them. A zone bounds the numbers identities
 /// name (`zone::Zone`); what the rules see of a value is its closed form, a `Val`
-/// (`Value::closed`).
+/// (`Value::closed`). Where its identity is not known, as where two paths' values of different
+/// bases join, what it may be is kept where it is few things (`alts`, `alternatives`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Value {
     pub(crate) ident: Option<Ident>,
@@ -32,6 +34,19 @@ pub(crate) struct Value {
     pub(crate) excluded: Option<ConstSet>,
     pub(crate) within: Wrapped,
     pub(crate) equal_when_zero: Equalities,
+    pub(crate) alts: Option<Arc<Alternatives>>,
+}
+
+/// What `a` and `b`, two paths' values of one location, may be where their join's identity is not
+/// known (`Alternatives::either`, `Value::alternatives`): at a loop's head (`Merge::Widen`), only where that is what `a`
+/// may be already, so that the rounds end.
+pub(crate) fn joined_alts(a: &Value, b: &Value, how: Merge) -> Option<Arc<Alternatives>> {
+    let mine = a.alternatives()?;
+    let either = mine.either(&b.alternatives()?)?;
+    let kept = how == Merge::Join || either == mine;
+    // Only numbers, or one identity, a value says without alternatives.
+    let more = either.idents().len() > 1 || !either.idents().is_empty() && either.numbers.is_some();
+    (kept && more).then(|| Arc::new(either))
 }
 
 /// Pairs of values, each equal to the other where a value is zero (`Value::equal_when_zero`).
@@ -132,6 +147,22 @@ impl Value {
             || self.consts.is_some()
             || self.excluded.is_some()
             || !self.within.is_all()
+            || self.alts.is_some()
+    }
+
+    /// What it may be, as alternatives: its own; the numbers its constants are on; its identity
+    /// where it names no symbol; or else the numbers it may be, where bounded; None where it may be
+    /// anything.
+    pub(crate) fn alternatives(&self) -> Option<Alternatives> {
+        if let Some(alts) = &self.alts {
+            return Some((**alts).clone());
+        }
+        match self.ident {
+            Some(i) if self.consts.is_none() && i.named().is_none() => Some(Alternatives::ident(i)),
+            _ => Some(self.bounds())
+                .filter(|b| !b.is_all())
+                .map(Alternatives::numbers),
+        }
     }
 
     /// The numbers it may be, read unsigned: those its constants are on, or else `within`.
@@ -161,6 +192,11 @@ impl Value {
                 Some(_) => Wrapped::ALL,
                 None => self.within.plus(k),
             },
+            alts: self
+                .alts
+                .as_ref()
+                .and_then(|alts| alts.plus(k))
+                .map(Arc::new),
             ..Value::default()
         }
     }
@@ -378,9 +414,10 @@ pub(crate) fn part_of(set: &ConstSet, width: u8, from: i64, size: u8) -> Option<
 }
 
 /// Whether `ident` names one value: not an address or a value loaded from one at an offset not
-/// known (`Term::Unknown`), which may be any of many.
+/// known (`Term::Unknown`), or in memory named among many (`Base::is_singular`), which may be any
+/// of many.
 pub(crate) fn names_one(ident: Ident) -> bool {
     match ident {
-        Ident::Affine(a) | Ident::Loaded(a, _) => a.term != Term::Unknown,
+        Ident::Affine(a) | Ident::Loaded(a, _) => a.term != Term::Unknown && a.base.is_singular(),
     }
 }

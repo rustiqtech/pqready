@@ -4,7 +4,7 @@ use crate::{
         closed::{Place, Slots, Val, consts},
         frame::Slot,
         memory::{ArgMemory, ArgStart, Len, Memory},
-        pointers::Pointers,
+        pointers::{Pointers, Step},
         runs::{Held, Run, Runs, forget_write, insert_run},
         store::{Contents, PartialStore, Word},
         symbolic::{Affine, Base, Block, Def, Ident, Loc, Sym, Term, Var},
@@ -15,11 +15,13 @@ use crate::{
         Effect, Effects, MayEffect, MustEffect, WRITES_UNKNOWN,
         returns::{Outcome, ResultAt, Returns},
     },
+    flow::liveness::RegSet,
     interpret::{
         function::{FnInfo, analyze_function, block_states, effects_at, entry_state},
         joined::{derived, joined_runs},
+        partition::{MAX_STATES, States},
         range::{Level, Summaries, analyze_range, analyze_range_while},
-        state::{MAX_STATES, PerState, State, States, one},
+        state::{PerState, State, one},
         transfer::{refined, transfer},
     },
     lattice::{const_set::ConstSet, join::Merge, offset::Offset, wrapped::Wrapped},
@@ -1199,6 +1201,37 @@ fn a_callee_writing_through_a_loaded_pointer_forgets_it() {
 }
 
 #[test]
+fn a_callee_writing_through_a_pointer_the_caller_holds_forgets_only_where_it_points() {
+    // The caller keeps r10 - 120 at r10 - 72 and passes r1 = r10 - 72; the callee writes 1 behind
+    // the pointer r1 points to. That is the caller's slot at -120, which then holds 1; the 7
+    // spilled at -16, above r1 but not where the pointer leads, stays.
+    let prog = [
+        mov(6, 7),
+        instr(STXDW, 10, 6, -16, 0),
+        instr(sbpf::OP_MOV64_REG, 3, 10, 0, 0),
+        instr(sbpf::OP_ADD64_IMM, 3, 0, 0, -120),
+        instr(STXDW, 10, 3, -72, 0),
+        instr(STXDW, 10, 6, -120, 0),
+        instr(sbpf::OP_MOV64_REG, 1, 10, 0, 0),
+        instr(sbpf::OP_ADD64_IMM, 1, 0, 0, -72),
+        call_to(8, 15),
+        instr(LDXDW, 2, 10, -16, 0),
+        instr(LDXDW, 3, 10, -120, 0),
+        mov(1, 0),
+        syscall(CURVE),
+        exit(),
+        exit(),
+        instr(LDXDW, 1, 1, 0, 0),
+        instr(0x7a, 1, 0, 0, 1),
+        exit(),
+    ];
+    let (_, r) = snaps(&prog, &[0], true);
+    let at = one(&r.snapshots[&0].calls[&12]);
+    assert_eq!(at.raw[R2], consts(7));
+    assert_eq!(at.raw[R3], consts(1));
+}
+
+#[test]
 fn a_callee_writes_through_its_callees() {
     // The callee stores 8 bytes at r1 + 8, and passes r1 + 16 to a memcpy wrapper with
     // r3 = 8: two 8-byte writes, joined, at 8..24 from r1.
@@ -1308,18 +1341,191 @@ fn a_key_returned_through_a_pointer_is_on_the_callers_stack() {
 }
 
 #[test]
-fn a_value_held_on_one_path_only_is_not_kept() {
+fn a_value_held_on_one_path_only_is_held_only_where_the_result_says() {
     // if r3 == 0 skip the store; *r1 = 5; exit.
     let getter = [instr(0x15, 3, 0, 1, 0), instr(0x7a, 1, 0, 0, 5), exit()];
     let (code, r) = returned_through_r1(&getter);
     let getter = &r.summaries[&at_slot(&code, 7)];
     let writes = getter.may().filter(|e| matches!(e, MayEffect::Writes(_)));
     assert_eq!(writes.count(), 1);
-    assert!(returned_store(getter).is_empty());
+    // At every return the word is 5 or what it held: neither alone.
+    let five_or_kept = Word {
+        kept: true,
+        bounds: Wrapped::ALL,
+        ..Word::numbers(Wrapped::from_to(5, 5))
+    };
+    let word = ArgMemory::word(R1, Pointers::NONE, 0);
+    let always = getter.must().returns().expect("returns").always();
     assert_eq!(
-        one(&r.snapshots[&0].calls[&5]).raw[R2],
-        Val::Loaded(Place::Frame(Offset::at(-32)), 8)
+        always.store,
+        PartialStore::unit(word, Contents::Word(five_or_kept))
     );
+    // The word tells the returns apart: the caller holds 5 only where the result is 5, as on a
+    // jump's edge, and elsewhere what the slot held.
+    let states = &r.snapshots[&0].calls[&5];
+    assert_eq!(states.len(), 2);
+    assert_eq!(
+        states.iter().filter(|at| at.raw[R2] == consts(5)).count(),
+        1
+    );
+}
+
+#[test]
+fn a_word_written_on_some_paths_is_it_or_what_the_caller_held() {
+    // The caller keeps one heap address at r10 - 16 and passes r1 = r10 - 16, r2 another; the
+    // callee, unless r4 is 0, stores r2 at *r1, as a vector growing stores its new buffer. After
+    // the call the slot holds one of the two, not anything at all.
+    let [a, b] = lddw(3, 0x3_0000_0100);
+    let [c, d] = lddw(2, 0x3_0000_0200);
+    let prog = [
+        a,
+        b,
+        instr(STXDW, 10, 3, -16, 0),
+        instr(sbpf::OP_MOV64_REG, 1, 10, 0, 0),
+        instr(sbpf::OP_ADD64_IMM, 1, 0, 0, -16),
+        c,
+        d,
+        call_to(7, 13),
+        instr(LDXDW, 2, 10, -16, 0),
+        mov(1, 0),
+        syscall(CURVE),
+        exit(),
+        exit(),
+        instr(0x15, 4, 0, 1, 0),
+        instr(STXDW, 1, 2, 0, 0),
+        exit(),
+    ];
+    let (code, r) = snaps(&prog, &[0], true);
+    let at = one(&r.snapshots[&0].calls[&at_slot(&code, 10)]);
+    assert_eq!(
+        at.raw[R2],
+        Val::Within(Wrapped::from_to(0x3_0000_0100, 0x3_0000_0200))
+    );
+}
+
+/// Five paths, by r6 to r9, each setting r0 to one of `sources`, a register plus an immediate,
+/// and then `last`: more paths than states are kept apart, so two are joined before `last`.
+fn five_paths(sources: [(u8, i32); 5], last: [[u8; 8]; 2]) -> Vec<[u8; 8]> {
+    let set = |(reg, k): (u8, i32)| {
+        [
+            instr(sbpf::OP_MOV64_REG, 0, reg, 0, 0),
+            instr(sbpf::OP_ADD64_IMM, 0, 0, 0, k),
+        ]
+    };
+    // Each path: a branch to the next (but the last), two instructions, a jump to `last`.
+    let mut prog = Vec::new();
+    for (n, &source) in sources.iter().enumerate() {
+        let start = 4 * n;
+        if n < 4 {
+            prog.push(instr(0x15, 6 + n as u8, 0, 3, 0));
+        }
+        prog.extend(set(source));
+        let to_last = 4 * 4 + 2;
+        let at = prog.len();
+        if n < 4 {
+            prog.push(instr(0x05, 0, 0, (to_last - at - 1) as i16, 0));
+        }
+        debug_assert!(prog.len() <= start + 4);
+    }
+    prog.extend(last);
+    prog
+}
+
+/// Five paths, by r6 to r9, each setting r5 to 1 to 5, then a syscall, which leaves r5 be; then,
+/// where `tested`, a jump on r5. The states at the call, by r5's constants.
+fn flags_at_call(tested: bool) -> Vec<Option<ConstSet>> {
+    let mut prog = Vec::new();
+    for n in 0..5 {
+        if n < 4 {
+            prog.push(instr(0x15, 6 + n as u8, 0, 2, 0));
+        }
+        prog.push(mov(5, n + 1));
+        if n < 4 {
+            let at = prog.len();
+            prog.push(instr(0x05, 0, 0, (4 * 3 + 1 - at - 1) as i16, 0));
+        }
+    }
+    prog.push(syscall(CURVE));
+    if tested {
+        prog.push(instr(0x15, 5, 0, 0, 3));
+    }
+    prog.push(exit());
+    let (code, r) = snaps(&prog, &[0], true);
+    let site = code
+        .instrs
+        .iter()
+        .position(|i| i.opc == sbpf::OP_CALL)
+        .unwrap();
+    let mut flags: Vec<Option<ConstSet>> = r.snapshots[&0].calls[&site]
+        .iter()
+        .map(|c| match &c.raw[R5] {
+            Val::Consts(set) => Some(set.clone()),
+            _ => None,
+        })
+        .collect();
+    flags.sort();
+    flags
+}
+
+#[test]
+fn paths_a_later_test_tells_apart_are_kept_apart() {
+    // r5 is 1 to 5 by the path. A jump after the call tests r5, so each path's state reaches the
+    // call apart; with no such jump, past the states a block keeps, some are joined.
+    let each = |k: i64| Some(ConstSet::from([k]));
+    assert_eq!(
+        flags_at_call(true),
+        [each(1), each(2), each(3), each(4), each(5)]
+    );
+    assert!(flags_at_call(false).len() < 5);
+}
+
+#[test]
+fn a_word_one_of_several_arguments_is_one_of_them() {
+    // r0 = one of r1, r2, r3, r4 and r1 + 8 by the path; *r5 = r0. The paths joined have no
+    // identity in common, but the word stored is one of the registers as given.
+    let prog = five_paths(
+        [(1, 0), (2, 0), (3, 0), (4, 0), (1, 8)],
+        [instr(STXDW, 5, 0, 0, 0), exit()],
+    );
+    let (_, r) = snaps(&prog, &[0], true);
+    let store = &r.summaries[&0]
+        .must()
+        .returns()
+        .expect("returns")
+        .always()
+        .store;
+    let given = [(R1, 0), (R2, 0), (R3, 0), (R4, 0), (R1, 8)].map(|(r, k)| Word::given(r, k));
+    let one_of = given
+        .iter()
+        .skip(1)
+        .fold(given[0].clone(), |w, g| w.either(g).unwrap());
+    assert_eq!(
+        *store,
+        PartialStore::unit(
+            ArgMemory::word(R5, Pointers::NONE, 0),
+            Contents::Word(one_of)
+        )
+    );
+}
+
+#[test]
+fn a_store_through_one_of_several_addresses_writes_each_and_no_other() {
+    // r0 = one of r10 - 16, r2, r10 - 32, r2 + 8, r10 - 48 by the path; *r0 = 5: a write into the
+    // frame, which callers do not see, or into r2's memory; not memory not told apart.
+    let prog = five_paths(
+        [(10, -16), (2, 0), (10, -32), (2, 8), (10, -48)],
+        [instr(0x7a, 0, 0, 0, 5), exit()],
+    );
+    let (_, r) = snaps(&prog, &[0], true);
+    let written: Vec<&MayEffect> = r.summaries[&0]
+        .may()
+        .filter(|e| e.written().is_some())
+        .collect();
+    let r2 = ArgMemory {
+        len: Len::Fixed(16),
+        ..ArgMemory::word(R2, Pointers::NONE, 0)
+    };
+    assert_eq!(written, [&MayEffect::Writes(Memory::Arg(r2))]);
 }
 
 #[test]
@@ -1494,8 +1700,7 @@ fn a_cycle_writing_further_on_every_pass_writes_with_no_upper_bound() {
 
 #[test]
 fn loads_through_pointers_read_from_an_argument_name_the_memory_behind_them() {
-    // r5 = *(r2 + 8); r4 = *(r5 + 16); r3 = *(r4 + 24): through two pointers, as far as a path
-    // goes; r0 = *(r3 + 0) would take a third.
+    // r5 = *(r2 + 8); r4 = *(r5 + 16); r3 = *(r4 + 24); r0 = *(r3 + 0): through three pointers.
     let (regs, _) = at_last_call(&[
         instr(LDXDW, 5, 2, 8, 0),
         instr(LDXDW, 4, 5, 16, 0),
@@ -1506,8 +1711,7 @@ fn loads_through_pointers_read_from_an_argument_name_the_memory_behind_them() {
     let behind = |pointers: &[i64], offset: i64| {
         let pointers = pointers
             .iter()
-            .try_fold(Pointers::NONE, |p, &at| p.then(at))
-            .unwrap();
+            .fold(Pointers::NONE, |p, &at| p.then(Step::Exact(at)));
         let place = Place::Arg {
             reg: R2,
             pointers,
@@ -1518,24 +1722,63 @@ fn loads_through_pointers_read_from_an_argument_name_the_memory_behind_them() {
     assert_eq!(regs[R5], Val::Loaded(Place::arg(R2, Offset::at(8)), 8));
     assert_eq!(regs[R4], behind(&[8], 16));
     assert_eq!(regs[R3], behind(&[8, 16], 24));
-    assert_eq!(regs[R0], Val::Unknown);
-    assert_eq!(format!("{:?}", regs[R3]), "Loaded(Arg(r2[8][16], 24), 8)");
+    assert_eq!(regs[R0], behind(&[8, 16, 24], 0));
+    assert_eq!(
+        format!("{:?}", regs[R0]),
+        "Loaded(Arg(r2[8][16][24], 0), 8)"
+    );
 }
 
 #[test]
-fn a_pointer_too_far_into_memory_for_a_path_names_nothing() {
-    // r5 = *(r2 + 0x8000): past what a path's 16-bit offsets hold, so a load through it is
-    // not given a place, rather than a wrong one.
+fn a_pointer_loaded_at_an_offset_not_known_names_a_pointer_anywhere_there() {
+    // r5 = *(r2 + 0x8000), past what a path's 16-bit offsets hold; r4 = *(r2 + (r1 & 0xf8)), at
+    // an offset not known. What each points to is memory behind a pointer somewhere in r2's memory: some one
+    // of many, not a wrong one.
     let (regs, _) = at_last_call(&[
-        instr(LDXDW, 5, 2, 0x7ff8, 0),
         instr(sbpf::OP_ADD64_IMM, 2, 0, 0, 8),
-        instr(LDXDW, 4, 2, 0x7ff8, 0),
-        instr(LDXDW, 3, 4, 0, 0),
+        instr(LDXDW, 5, 2, 0x7ff8, 0),
+        instr(LDXDW, 3, 5, 0, 0),
+        instr(sbpf::OP_AND64_IMM, 1, 0, 0, 0xf8),
+        instr(sbpf::OP_MOV64_REG, 4, 2, 0, 0),
+        instr(sbpf::OP_ADD64_REG, 4, 1, 0, 0),
+        instr(LDXDW, 4, 4, 0, 0),
+        instr(LDXDW, 0, 4, 16, 0),
         syscall(CURVE),
     ]);
-    assert_eq!(regs[R4], Val::Loaded(Place::arg(R2, Offset::at(0x8000)), 8));
-    assert_eq!(regs[R3], Val::Unknown);
-    assert!(regs[R5].place().is_some());
+    assert_eq!(regs[R5], Val::Loaded(Place::arg(R2, Offset::at(0x8000)), 8));
+    let anywhere = |offset: i64| {
+        let place = Place::Arg {
+            reg: R2,
+            pointers: Pointers::NONE.then(Step::Inexact),
+            offset: Offset::at(offset),
+        };
+        Val::Loaded(place, 8)
+    };
+    assert_eq!(regs[R3], anywhere(0));
+    assert_eq!(regs[R0], anywhere(16));
+}
+
+#[test]
+fn a_store_through_a_pointer_named_among_many_is_not_read_back_through_another() {
+    // r4 and r5 are pointers loaded at offsets not known into r2's memory, both named r2[*]: a
+    // store of 7 through r4 may be to other memory than r5 points to, so a load through r5 reads
+    // what that memory held, not 7; nor is what was loaded through r5 before taken as still held.
+    let (regs, _) = at_last_call(&[
+        instr(sbpf::OP_AND64_IMM, 1, 0, 0, 0xf8),
+        instr(sbpf::OP_AND64_IMM, 3, 0, 0, 0xf0),
+        instr(sbpf::OP_MOV64_REG, 4, 2, 0, 0),
+        instr(sbpf::OP_ADD64_REG, 4, 1, 0, 0),
+        instr(LDXDW, 4, 4, 0, 0),
+        instr(sbpf::OP_MOV64_REG, 5, 2, 0, 0),
+        instr(sbpf::OP_ADD64_REG, 5, 3, 0, 0),
+        instr(LDXDW, 5, 5, 0, 0),
+        mov(0, 7),
+        instr(STXDW, 4, 0, 0, 0),
+        instr(LDXDW, 3, 5, 0, 0),
+        syscall(CURVE),
+    ]);
+    assert_ne!(regs[R3], consts(7));
+    assert!(regs[R3].single().is_none());
 }
 
 #[test]
@@ -1568,6 +1811,7 @@ fn state(regs: &[(Reg, Val)], slots: &[(i64, Val)]) -> State {
             .collect(),
         store: Runs::default(),
         compared: Runs::default(),
+        overwritten: Default::default(),
         cursor: None,
         zone: Zone::default(),
     };
@@ -1619,7 +1863,7 @@ fn states_before_with(prog: &[[u8; 8]], idx: usize, semantics: &Semantics) -> Ve
             semantics,
         )
     };
-    let (cfg, state) = block_states(&code, &Stops::default(), &|_| false, 0, &step);
+    let (cfg, state) = block_states(&code, &calls, &Stops::default(), &|_| false, 0, &step);
     let mut out = Vec::new();
     for (b, block) in cfg.blocks.iter().enumerate() {
         if let Some(n) = block.instrs.iter().position(|&i| i == idx) {
@@ -1764,7 +2008,7 @@ fn a_state_coming_back_to_a_block_drops_what_names_its_symbols() {
     st.regs_mut()[R4] = Value::number(7);
     st.zone.add(Var::Sym(here), Var::Zero, 9);
     let mut states = States::default();
-    assert!(states.add(&st, Merge::Join, 3));
+    assert!(states.add(&st, Merge::Join, 3, RegSet::default()));
     let kept = &states.0[0];
     assert_eq!(kept.regs[R2], Value::default());
     assert_eq!(kept.regs[R4], Value::number(7));
@@ -2627,7 +2871,8 @@ fn a_callee_returning_0_where_it_writes_a_key_has_a_case_for_it() {
                         width: 8,
                         values: [1].into(),
                     }),
-                    store: PartialStore::new(),
+                    // Where it does not write the key, the word holds what it held.
+                    store: PartialStore::unit(word, Contents::Word(Word::kept())),
                 },
             ),
         ]
@@ -3219,11 +3464,12 @@ fn a_word_naming_a_block_handed_out_again_is_still_an_address_within_its_bounds(
     let mut st = state(&[], &[]);
     let at = Affine::of(Base::entry(R1));
     let heap = Wrapped::from_to(0, 0x3_0004_0000);
+    let word = Word::numbers(Wrapped::from_to(0, 7))
+        .either(&Word::fresh(Block::stored_at(6)))
+        .unwrap();
     let word = Word {
-        numbers: Some(Wrapped::from_to(0, 7)),
-        given: BTreeSet::new(),
-        fresh: Some(Block::stored_at(6)),
         bounds: heap,
+        ..word
     };
     st.store = Arc::new(vec![Run {
         start: at,

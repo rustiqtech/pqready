@@ -6,9 +6,9 @@ use crate::{
     domain::{
         facts::{Comparison, Fact, of_and, of_comparison},
         frame::Slot,
-        memory::{Len, Memory},
-        pointers::Pointers,
-        runs::{Held, Run, Runs, forget_bytes, held_by, insert_run},
+        memory::{ArgMemory, CallerMemory, Len, Memory, Pointer, follow},
+        pointers::{Pointers, Step},
+        runs::{Held, Overwrite, Run, Runs, forget_bytes, held_by, insert_run, overwrite},
         store::{Contents, PartialStore, Word},
         symbolic::{Affine, Base, Block, Def, Ident, Loc, Sym, Term},
         value::{Equalities, Value, added, names_one, offset_in},
@@ -38,34 +38,36 @@ use std::sync::Arc;
 /// Forget what a call may write, from its callee's `effects` (see `MayEffect::written`) with what it
 /// is given in `st`: the frame slots in the memory written, and what the runs say there
 /// (`forget_bytes`), as a store there does. A callee has its own frame, so it reaches the caller's
-/// only through what it is given, from there up: where it may write memory not told apart, or
-/// behind a pointer, everything from each frame address it is given, and every run; through a
-/// register at offsets with no lower bound, everything from where the register points. A write
-/// through an address neither in the frame nor in memory reached from a register may be into any
-/// argument's memory, as may a write outside the stack, which reaches no frame; one into a block
-/// the caller was handed, only what such a block may be (`State::forget_fresh_write`). The
-/// allocator's cursor is forgotten at every call: the callee may allocate.
+/// only through what it is given, from there up. Memory written behind pointers is where the
+/// caller's own frame and memory lead (`caller_address`); where they do not lead anywhere known, or
+/// where the callee may write memory not told apart, everything from each frame address it is
+/// given, and every run. Through an address at offsets with no lower bound, everything from where
+/// it points. A write through an address neither in the frame nor in memory reached from a register
+/// may be into any argument's memory, as may a write outside the stack, which reaches no frame; one
+/// into a block the caller was handed, only what such a block may be
+/// (`State::forget_fresh_write`). The allocator's cursor is forgotten at every call: the callee may
+/// allocate.
 pub(super) fn call_forgets(out: &mut State, effects: &Effects, st: &State) {
     out.cursor = None;
     let written = || effects.may().filter_map(MayEffect::written);
-    let address = |r: Reg| st.regs[r].address();
+    let address = |m: &ArgMemory| caller_address(st, m.reg, m.pointers, 0);
     let anywhere = |m: &Memory| match m {
-        Memory::Arg(m) => !m.pointers.is_none(),
+        Memory::Arg(m) => !m.pointers.is_none() && address(m).is_none(),
         Memory::OffStack => false,
         Memory::Unknown => true,
     };
     if written().any(|m| anywhere(&m)) {
         for r in Reg::inputs() {
-            if let Some(a) = address(r).filter(|a| a.base == Base::Frame) {
+            if let Some(a) = st.regs[r].address().filter(|a| a.base == Base::Frame) {
                 forget_from(&mut out.frame, offset_in(a, &st.zone), None);
             }
         }
-        out.store = Runs::default();
+        out.forget_anywhere();
         return;
     }
     for m in written() {
         let Memory::Arg(m) = m else {
-            out.store = Runs::default();
+            out.forget_anywhere();
             continue;
         };
         let len = match m.len {
@@ -82,41 +84,65 @@ pub(super) fn call_forgets(out: &mut State, effects: &Effects, st: &State) {
             Some(_) => m.offset,
             None => Offset::between(Some(0), m.offset.hi()).unwrap_or(m.offset),
         };
-        match address(m.reg) {
+        match address(&m) {
             Some(a) if a.base == Base::Frame => {
                 forget_from(&mut out.frame, offset_in(a, &st.zone) + offset, len);
             }
             Some(a) if matches!(a.base, Base::Arg { .. }) => {
                 let bytes = (offset_in(a, &st.zone) + offset).bytes(len);
                 forget_bytes(&mut out.store, &st.zone, a.base, bytes);
+                overwrite(&mut out.overwritten, Overwrite::Through(a.base));
             }
-            Some(a) if matches!(a.base, Base::Fresh(_)) && m.pointers.is_none() => {
-                out.forget_fresh_write()
-            }
-            _ => out.store = Runs::default(),
+            Some(a) if matches!(a.base, Base::Fresh(_)) => out.forget_fresh_write(),
+            _ => out.forget_anywhere(),
         }
     }
 }
 
-/// The address a callee's argument memory starting at `m` is, in the caller's state `st`: where
-/// the register points, then each pointer read on the way, from the caller's frame or from memory
-/// it is given (`Ident::as_address`).
+/// The address a callee's argument memory starting at `offset` bytes on from where `reg` points,
+/// through `pointers`, is in the caller's state `st` (`follow`): where the register points, then
+/// each pointer read on the way, from the caller's frame or from memory it is given, as the
+/// caller's state holds it; past a pointer it does not hold at a known offset of memory it is
+/// given, that memory's path, the pointers left after it.
 pub(super) fn caller_address(
     st: &State,
     reg: Reg,
     pointers: Pointers,
     offset: i64,
 ) -> Option<Affine> {
-    let mut at = st.regs[reg].address()?;
-    for &p in pointers.as_slice() {
-        let word = at.plus(i64::from(p))?;
-        at = match word.base {
-            Base::Frame => st.slot(word)?.address()?,
-            Base::Arg { .. } => Ident::Loaded(word, 8).as_address()?,
-            Base::Zero | Base::Fresh(_) => return None,
-        };
-    }
+    let (held, left) = follow(st, reg, pointers)?;
+    let at = held.address()?;
+    let at = match at.base {
+        _ if left.is_none() => at,
+        Base::Arg { reg, pointers } => {
+            let moved = (at.term == Term::None).then_some(at.k);
+            let pointers = pointers.then_all(left.moved(moved)?);
+            Affine::of(Base::Arg { reg, pointers })
+        }
+        _ => return None,
+    };
     at.plus(offset)
+}
+
+impl CallerMemory for State {
+    type Value = Value;
+
+    fn passed(&self, reg: Reg) -> Value {
+        self.regs[reg].clone()
+    }
+
+    /// In the caller's frame, the slot known there; in memory it is given, what it holds there, as
+    /// a load reads it (`State::load`), at a known offset, and else named by the path; elsewhere,
+    /// none.
+    fn pointer(&self, held: &Value, step: Step) -> Option<Pointer<Value>> {
+        let at = held.address()?;
+        match (at.base, step.exact()) {
+            (Base::Frame, Some(k)) => self.slot(at.plus(k)?).cloned().map(Pointer::Held),
+            (Base::Arg { .. }, Some(k)) => Some(Pointer::Held(self.load(at.plus(k)?, 8))),
+            (Base::Arg { .. }, None) => Some(Pointer::Named),
+            _ => None,
+        }
+    }
 }
 
 /// Bytes of the VM's stack: 64 frames of 4 KiB (sbpf `Config::stack_size`).
@@ -176,7 +202,7 @@ pub(super) fn returned_with(
             .constant()
             .filter(|n| (0..=STACK_SIZE).contains(n))
             .map(|n| (0..n / w).map(move |j| w * j));
-        let unit = |j: i64| unit_at_call(contents, j, source, st, named, read_only);
+        let unit = |j: i64| unit_at_call(contents, j, source, to.plus(j), st, named, read_only);
         match to.base {
             Base::Frame if to.term == Term::None => {
                 for j in units.into_iter().flatten() {
@@ -196,7 +222,7 @@ pub(super) fn returned_with(
                     },
                 }),
                 (Contents::Word(word), _) => {
-                    if let Some(held) = held_by(&word_at_call(word, st, named), 8) {
+                    if let Some(held) = held_by(&word_at_call(word, st, named, Some(to)), 8) {
                         out.runs.push(Run {
                             start: to,
                             len,
@@ -269,29 +295,44 @@ fn all_read_only(a: Affine, len: Affine, read_only: &ReadOnly) -> bool {
 }
 
 /// The value unit `j` bytes into contents `c`, a callee's, is in its caller, whose state just
-/// before the call is `st`: one of the constants; a word as the caller reads it (`word_at_call`);
-/// or what a load of the memory copied reads, `j` bytes on from where it starts (`source`).
+/// before the call is `st`, the unit being at address `to` there (none: yielded): one of the
+/// constants; a word as the caller reads it (`word_at_call`); or what a load of the memory copied
+/// reads, `j` bytes on from where it starts (`source`).
 fn unit_at_call(
     c: &Contents,
     j: i64,
     source: Option<Affine>,
+    to: Option<Affine>,
     st: &State,
     named: &BTreeMap<Block, Block>,
     read_only: &ReadOnly,
 ) -> Option<Value> {
     match c {
         Contents::Constant { values, .. } => Some(Value::one_of(values.clone())),
-        Contents::Word(word) => Some(word_at_call(word, st, named)),
+        Contents::Word(word) => Some(word_at_call(word, st, named, to)),
         Contents::CopyOf(_) => Some(loaded(st, read_only, source?.plus(j)?, 8)),
     }
 }
 
 /// The value word `word`, a callee's, is in its caller, whose state just before the call is `st`
-/// (`Word::read`): what a register held on entry is what the caller passed in it, and a block the
-/// callee handed out is the caller's as `named` names it.
-fn word_at_call(word: &Word, st: &State, named: &BTreeMap<Block, Block>) -> Value {
-    let passed = |reg: Reg, k| st.regs[reg].plus(k);
-    word.read(passed, |b| named.get(&b).copied())
+/// (`Word::read`), the word being at address `at` there (none: yielded): what a register held on
+/// entry is what the caller passed in it, an address behind pointers from it is where the caller's
+/// memory leads (`caller_address`), a block the callee handed out is the caller's as `named` names
+/// it, and what the memory held on entry is what a load there reads before the call.
+fn word_at_call(
+    word: &Word,
+    st: &State,
+    named: &BTreeMap<Block, Block>,
+    at: Option<Affine>,
+) -> Value {
+    let passed = |a: Affine| match a.base {
+        Base::Arg { reg, pointers } if pointers.is_none() => st.regs[reg].plus(a.k),
+        Base::Arg { reg, pointers } => caller_address(st, reg, pointers, a.k)
+            .map_or_else(Value::default, |a| Value::of(Ident::Affine(a))),
+        _ => Value::default(),
+    };
+    let before = || at.map_or_else(Value::default, |a| st.load(a, 8));
+    word.read(passed, |b| named.get(&b).copied(), before)
         .unwrap_or_default()
 }
 
@@ -380,7 +421,7 @@ pub(super) fn called(
             let yielded = outcome.yields.as_ref().and_then(|c| {
                 let source =
                     copy_source(c, Len::Fixed(8), Affine::number(8), st, read_only, callee);
-                unit_at_call(c, 0, source, st, &named, read_only)
+                unit_at_call(c, 0, source, None, st, &named, read_only)
             });
             let yielded = yielded.unwrap_or_default();
             out.regs_mut()[R0] = match yielded.ident {
@@ -402,7 +443,7 @@ pub(super) fn called(
                 out.store(Some(a), slot.width, v);
             }
             let runs = Arc::make_mut(&mut out.store);
-            for run in returned.runs {
+            for run in returned.runs.into_iter().filter(Run::is_singular) {
                 insert_run(runs, run, &out.zone);
             }
             let excluded = Some(constants.clone()).filter(|set| !set.is_empty());
@@ -576,16 +617,22 @@ pub(super) fn transfer(
         opc if sbpf::is_store(opc) => match store_size(opc).filter(|_| model_alu) {
             Some(size) => {
                 let stored = st.stored(i);
-                let to = value(i.dst)
-                    .address()
-                    .and_then(|a| a.plus(i64::from(i.off)));
-                match cursor {
-                    Some(_) => {
+                let dst = value(i.dst);
+                let to = dst.address().and_then(|a| a.plus(i64::from(i.off)));
+                let among = || {
+                    let alts = dst.alts.as_ref()?.plus(i64::from(i.off))?;
+                    alts.addresses()
+                };
+                match (cursor, to) {
+                    (Some(_), _) => {
                         let holding = Reg::new(i.src).filter(|_| sbpf::stores_register(opc));
                         out.cursor = Some(stored.clone());
                         out.handed_out(at, &stored, holding);
                     }
-                    None => out.store(to, size, stored),
+                    (None, None) if let Some(addresses) = among() => {
+                        out.store_among(&addresses, size)
+                    }
+                    (None, to) => out.store(to, size, stored),
                 }
             }
             None => out.store = Runs::default(),

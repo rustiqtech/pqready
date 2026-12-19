@@ -32,7 +32,7 @@ pub fn start_at(c: &AtCall, m: ArgMemory) -> Option<Start> {
         (None, Some(k)) => Start::Frame(k),
         (None, None) => Start::Data(c.regs[m.reg].clone()?),
         (Some((at, Pointers::NONE)), Some(k)) => {
-            match c.slot(Place::Frame(Offset::at(k.checked_add(at)?)))? {
+            match c.slot(Place::Frame(Offset::at(k.checked_add(at.exact()?)?)))? {
                 Val::Consts(s) => Start::Data(s),
                 v => Start::Frame(v.stack_at()?),
             }

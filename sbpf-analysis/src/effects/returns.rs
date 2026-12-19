@@ -54,14 +54,11 @@ impl Outcome {
 
     /// The blocks it says were handed out during the call: one it yields, and those memory holds.
     pub fn blocks(&self) -> impl Iterator<Item = Block> + '_ {
-        let block = |c: &Contents| match c {
-            Contents::Word(w) => w.fresh,
-            _ => None,
-        };
-        self.yields
-            .iter()
-            .chain(self.store.values())
-            .filter_map(block)
+        let words = self.yields.iter().chain(self.store.values());
+        words.flat_map(|c| match c {
+            Contents::Word(w) => w.one_of.blocks().collect(),
+            _ => Vec::new(),
+        })
     }
 }
 

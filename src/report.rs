@@ -45,6 +45,11 @@ pub struct ElfReport {
     /// address-taking we did not detect.
     pub indirect_calls: usize,
     pub functions: usize,
+    /// How many functions' effects were worked out, and how many of those may write memory not
+    /// told apart (`Range::summaries`).
+    pub summaries: (usize, usize),
+    /// How often states were joined at the ceiling (`Range::ceiling_joins`).
+    pub ceiling_joins: u64,
     /// False if no entry point, exported function or address-taken function was found; reachability
     /// is then not meaningful and is not reported.
     pub roots_found: bool,
@@ -118,6 +123,10 @@ pub fn scan_elf(bytes: &[u8], semantics: &Semantics, rbs: &[RefBytes]) -> Result
                 .flat_map(|f| f.lddws.values().copied()),
         );
         report.functions += analysed_range.functions();
+        let (summaries, writing_unknown) = analysed_range.summaries();
+        report.summaries.0 += summaries;
+        report.summaries.1 += writing_unknown;
+        report.ceiling_joins += analysed_range.ceiling_joins();
         let pda_checks = pda::off_curve_checks(range, regions);
 
         for (&idx, call) in analysed_range.calls {

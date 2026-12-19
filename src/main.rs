@@ -796,6 +796,9 @@ fn scan_program(
         unknown_imports: String::new(),
         addressing: Some(recorded(semantics.addressing)),
         allocator: None,
+        summaries: None,
+        summaries_writing_unknown: None,
+        ceiling_joins: None,
     };
 
     let bytes = match fs::read(elf_path(raw, p)) {
@@ -842,6 +845,9 @@ fn scan_program(
     s.indirect_calls = r.indirect_calls;
     s.roots_found = r.roots_found;
     s.allocator = Some(r.allocators.join(";"));
+    s.summaries = Some(r.summaries.0);
+    s.summaries_writing_unknown = Some(r.summaries.1);
+    s.ceiling_joins = Some(r.ceiling_joins);
     s.unknown_imports = vrows
         .iter()
         .filter(|v| v.class == Class::Unknown)

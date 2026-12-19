@@ -228,6 +228,14 @@ pub struct SummaryRow {
     /// range, ';'-separated: `bump_down at 0x…`, proved; `no_cursor`; or `not_modelled: ` and why,
     /// with the address it concerns. Empty in files written before it was recorded.
     pub allocator: Option<String>,
+    /// How many functions' effects the analysis worked out. Empty in files written before it was
+    /// recorded, as are the two after it.
+    pub summaries: Option<usize>,
+    /// How many of those may write memory not told apart, which makes their callers forget most.
+    pub summaries_writing_unknown: Option<usize>,
+    /// How often blocks' states were joined because more paths reached a block than the analysis
+    /// keeps apart.
+    pub ceiling_joins: Option<u64>,
 }
 
 /// One row of vulnerable.csv: one piece of evidence for quantum-vulnerable crypto.
@@ -398,6 +406,9 @@ mod tests {
             unknown_imports: String::new(),
             addressing: Some(Addressing::WithinBlock),
             allocator: Some("bump_down at 0x300000000".into()),
+            summaries: Some(12),
+            summaries_writing_unknown: Some(3),
+            ceiling_joins: Some(7),
         });
         check(VulnerableRow {
             program_id: "P".into(),

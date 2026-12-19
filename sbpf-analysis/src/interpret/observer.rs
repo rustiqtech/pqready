@@ -12,6 +12,7 @@ use crate::{
     domain::{
         call::RawCall,
         closed::{Slots, Val},
+        value::Value,
     },
     interpret::state::State,
     sbpf::registers::{R10, Reg, Regs},
@@ -66,6 +67,16 @@ impl<'a> StateView<'a> {
     /// The value register `r` holds, plus `k`: where it points, `k` bytes on.
     pub fn reg_plus(&self, r: Reg, k: i64) -> Val {
         self.state.regs[r].plus(k).closed(&self.state.zone)
+    }
+
+    /// Each value register `r` may be, where it is not known which but is one of few
+    /// (`Value::alts`): each address or value loaded it may be, and the numbers it may be else.
+    pub fn alternatives(&self, r: Reg) -> Option<Vec<Val>> {
+        let alts = self.state.regs[r].alts.as_ref()?;
+        let zone = &self.state.zone;
+        let idents = alts.idents().iter().map(|&i| Value::of(i).closed(zone));
+        let numbers = alts.numbers.map(Val::Within);
+        Some(idents.chain(numbers).collect())
     }
 
     /// The known 8-byte slots of the function's own frame.

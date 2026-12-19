@@ -19,8 +19,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// cycle has functions take every effect around it once, and past those (`widen`) a cycle can
 /// move a pointer or write further every time, so each function keeps one effect per kind, memory
 /// and length, widening offsets (`widen_into`), and the hull of what it writes through each base,
-/// widened (`widen_writes`). That ends the passes: the registers, `MAX_POINTERS` and the lengths
-/// seen are finite. The partial store returned with, what both imply, only weakens, to
+/// widened (`widen_writes`), and paths that go on growing are widened where they part from
+/// those found before (`Pointers::widened`). That ends the passes: the registers and lengths seen
+/// are finite, and so are the paths once widened, as each widening names more memory with fewer
+/// pointers. The partial store returned with, what both imply, only weakens, to
 /// no more than `MAX_SET` constants a word; what is yielded, still moving, goes (`widen_yields`).
 pub fn grown(last: &Effects, found: Effects, widen: bool) -> Effects {
     let mut next = last.clone();
@@ -38,14 +40,23 @@ pub fn grown(last: &Effects, found: Effects, widen: bool) -> Effects {
 
 /// `effects` added to `summary`: each may effect widening the one there it differs from only in
 /// offsets, if any, the one already there first, so that an offset moving on every pass loses that
-/// bound; the must effects met with those there.
+/// bound; or else the one there whose memory its own is reached past through pointers that went on
+/// growing, the nearest such (`MayEffect::widened_path`), so that a path growing on every pass
+/// stops; the must effects met with those there.
 pub(super) fn widen_into(summary: &mut Effects, effects: Effects) {
     for e in effects.may {
-        let widened = summary
+        let in_offsets = summary
             .may
             .iter()
             .find_map(|s| Some((s.clone(), s.widened(&e)?)));
-        if let Some((s, j)) = widened {
+        let grown = || {
+            let near = summary.may.iter().filter_map(|s| {
+                let widened = s.widened_path(&e)?;
+                Some((s.nearness(&e), s.clone(), widened))
+            });
+            near.max_by_key(|(n, ..)| *n).map(|(_, s, j)| (s, j))
+        };
+        if let Some((s, j)) = in_offsets.or_else(grown) {
             summary.may.remove(&s);
             summary.may.insert(j);
         } else {
@@ -184,6 +195,23 @@ pub(super) fn widen_writes(last: &Effects, next: &mut Effects) {
         hull
     };
     let (before, now) = (hulls(last), hulls(next));
+    // Writes through pointers that went on growing past those written through before: through the
+    // pointers both start with and any beyond, the nearest such, anywhere in the memory named.
+    for &(reg, pointers) in now.keys().filter(|base| !before.contains_key(base)) {
+        let widened = before
+            .keys()
+            .filter(|(r, _)| *r == reg)
+            .filter_map(|&(_, last)| Some((last.shared(pointers), pointers.widened(last)?)))
+            .max_by_key(|(n, _)| *n);
+        if let Some((_, widened)) = widened {
+            next.may.retain(|e| {
+                !matches!(e, MayEffect::Writes(Memory::Arg(m))
+                    if (m.reg, m.pointers) == (reg, pointers))
+            });
+            let anywhere = covering((reg, widened), (None, None));
+            next.may.insert(MayEffect::Writes(Memory::Arg(anywhere)));
+        }
+    }
     for (base, (lo, end)) in now {
         let Some(&(was_lo, was_end)) = before.get(&base) else {
             continue;

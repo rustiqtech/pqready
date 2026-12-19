@@ -13,7 +13,10 @@
 //! variable (Allen, Cocke and Kennedy, "Reduction of Operator Strength", 1981). The numbers
 //! identities name are compared in a zone (`zone::Zone`).
 
-use crate::{domain::pointers::Pointers, sbpf::registers::Reg};
+use crate::{
+    domain::pointers::{Pointers, Step},
+    sbpf::registers::Reg,
+};
 
 /// A location a function's state follows: a register, the 8-byte slot of its own frame at this
 /// offset, or the word an allocator keeps its cursor in (`model::allocator::Allocator`).
@@ -133,6 +136,15 @@ impl Base {
         Base::Arg {
             reg,
             pointers: Pointers::NONE,
+        }
+    }
+
+    /// Whether it names one memory: reached from a register through a path naming one
+    /// (`Pointers::is_singular`), or not reached through pointers at all.
+    pub fn is_singular(self) -> bool {
+        match self {
+            Base::Arg { pointers, .. } => pointers.is_singular(),
+            Base::Zero | Base::Frame | Base::Fresh(_) => true,
         }
     }
 
@@ -412,22 +424,29 @@ impl Ident {
         self.named().is_some_and(|s| s.earlier)
     }
 
-    /// The address this value is, used as one: an affine form, or an 8-byte pointer loaded from a
-    /// known offset of memory reached from a register, one pointer more to follow (`Pointers`).
+    /// The address this value is, used as one: an affine form, or an 8-byte pointer loaded from
+    /// memory reached from a register, one pointer more to follow (`Pointers`), at the offset it
+    /// was loaded from where that is known.
     pub fn as_address(self) -> Option<Affine> {
         match self {
             Ident::Affine(a) => Some(a),
             Ident::Loaded(
                 Affine {
                     base: Base::Arg { reg, pointers },
-                    term: Term::None,
+                    term,
                     k,
                 },
                 8,
-            ) => Some(Affine::of(Base::Arg {
-                reg,
-                pointers: pointers.then(k)?,
-            })),
+            ) => {
+                let step = match term {
+                    Term::None => Step::Exact(k),
+                    Term::Sym(..) | Term::Unknown => Step::Inexact,
+                };
+                Some(Affine::of(Base::Arg {
+                    reg,
+                    pointers: pointers.then(step),
+                }))
+            }
             Ident::Loaded(..) => None,
         }
     }

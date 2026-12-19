@@ -125,7 +125,9 @@ pub fn invokes(
 fn unknown(c: &AtCall, m: ArgMemory) -> Target {
     let mut via = vec![c.raw[m.reg].clone()];
     if let (Some((first, _)), Some(k)) = (m.pointers.split_first(), via[0].stack_at()) {
-        let pointer = c.slot(Place::Frame(Offset::at(k + first)));
+        let pointer = first
+            .exact()
+            .and_then(|first| c.slot(Place::Frame(Offset::at(k + first))));
         via.push(pointer.unwrap_or_default());
     }
     let slots = match start_at(c, m) {

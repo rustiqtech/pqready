@@ -6,21 +6,24 @@ use crate::{
     domain::{
         call::RawCall,
         closed::Val,
-        memory::ArgMemory,
+        memory::{ArgMemory, Len},
+        runs::Overwritten,
         runs::Runs,
+        store::{Contents, Word},
         symbolic::{Affine, Base, Ident},
         value::Value,
         zone::Zone,
     },
     effects::{
         self, Effects,
-        returns::Returns,
+        returns::{Exit, Returns},
         summaries::{body_effects, written_by_store},
     },
-    flow::{blocks, loops},
+    flow::{blocks, liveness, loops},
     interpret::{
         observer::{Observer, StateView},
-        state::{PerState, State, States, push_new},
+        partition::States,
+        state::{PerState, State, push_new},
         transfer::{refined, transfer},
     },
     lattice::join::Merge,
@@ -55,6 +58,9 @@ pub struct FnInfo<F> {
     pub compared: BTreeSet<ArgMemory>,
     /// The effects its own body shows (see `body_effects`).
     pub body_effects: Effects,
+    /// How often its blocks' states were joined because more paths reached a block than it keeps
+    /// apart (see `States`).
+    pub ceiling_joins: u32,
 }
 
 /// The state on entry to a function: r1 to r5 as given, r10 the frame pointer, each the value it
@@ -70,6 +76,7 @@ pub(super) fn entry_state() -> State {
         frame: OrdMap::new(),
         store: Runs::default(),
         compared: Runs::default(),
+        overwritten: Overwritten::default(),
         cursor: None,
         zone: Zone::default(),
     }
@@ -83,14 +90,16 @@ pub(super) fn entry_state() -> State {
 /// every cycle ends; joined elsewhere, whatever order the paths arrive in.
 pub(super) fn block_states(
     code: &Code,
+    calls: &Calls,
     stops: &Stops,
     branching: &dyn Fn(usize) -> bool,
     entry: usize,
     step: &dyn Fn(usize, &State) -> PerState<State>,
 ) -> (blocks::Blocks, Vec<States>) {
     let cfg = blocks::blocks(code, stops, branching, entry);
+    let tested = liveness::tested_in(code, calls, &cfg);
     let mut state: Vec<States> = vec![States::default(); cfg.blocks.len()];
-    state[0].add(&entry_state(), Merge::Join, 0);
+    state[0].add(&entry_state(), Merge::Join, 0, tested[0]);
     let mut work = BTreeSet::from([0]);
     while let Some(b) = work.pop_first() {
         let block = &cfg.blocks[b];
@@ -117,7 +126,7 @@ pub(super) fn block_states(
                         false => Some(Cow::Borrowed(out)),
                     };
                     if let Some(on_edge) = on_edge
-                        && state[n].add(&on_edge, how, n as u32)
+                        && state[n].add(&on_edge, how, n as u32, tested[n])
                     {
                         work.insert(n);
                     }
@@ -159,7 +168,7 @@ pub fn analyze_function<'a, O: Observer>(
             .map(|c| effects_at(Some(c), semantics, internal).must().returns());
         matches!(returns, Some(Some(Returns::By { .. })))
     };
-    let (cfg, state) = block_states(code, stops, &branching, entry, &step);
+    let (cfg, state) = block_states(code, calls, stops, &branching, entry, &step);
 
     // Each block once more from each of its entry states, showing the observer the state before
     // each instruction, and keeping what each call is given and what each store writes.
@@ -167,6 +176,7 @@ pub fn analyze_function<'a, O: Observer>(
     let mut written = BTreeSet::new();
     let mut compared = BTreeSet::new();
     let mut exits = Vec::new();
+    let mut exit_states = Vec::new();
     for (b, block) in cfg.blocks.iter().enumerate() {
         let instrs = &block.instrs;
         for start in state[b].0.iter() {
@@ -181,13 +191,25 @@ pub fn analyze_function<'a, O: Observer>(
                     } else if code.model_alu
                         && let Some(size) = store_size(i.opc)
                     {
-                        let addr = Reg::new(i.dst).map_or(Val::Unknown, |r| view.reg(r));
                         let off = i64::from(i.off);
-                        written.extend(written_by_store(&addr, off, size, semantics.addressing));
+                        let addrs = match Reg::new(i.dst) {
+                            None => vec![Val::Unknown],
+                            Some(r) => match (view.reg(r), view.alternatives(r)) {
+                                (Val::Unknown | Val::Within(_), Some(alts)) => alts,
+                                (addr, _) => vec![addr],
+                            },
+                        };
+                        let addressing = semantics.addressing;
+                        written.extend(
+                            addrs
+                                .iter()
+                                .filter_map(|a| written_by_store(a, off, size, addressing)),
+                        );
                     }
                     let returns = matches!(i.opc, sbpf::OP_EXIT | sbpf::OP_RETURN);
                     if returns {
                         exits.push(st.exit());
+                        exit_states.push(st.clone());
                     }
                     if returns || stops.contains(&idx) {
                         compared.extend(st.compared_memory());
@@ -199,6 +221,7 @@ pub fn analyze_function<'a, O: Observer>(
             }
         }
     }
+    keep_words(&mut exits, &exit_states);
     FnInfo {
         facts: observer.finish(),
         calls: calls_given,
@@ -207,6 +230,41 @@ pub fn analyze_function<'a, O: Observer>(
         returns: Returns::of_exits(&exits),
         body_effects: body_effects(&compared, &written, code.model_alu),
         compared,
+        ceiling_joins: state.iter().map(|s| s.1.0).sum(),
+    }
+}
+
+/// Each of `exits`, from `states`, leaving a word where others write one (8 bytes at a known
+/// offset holding a word or a constant) and it leaves what the memory held on entry
+/// (`State::holds_on_entry`): that word, kept (`Word::kept`), so that what every exit implies is
+/// either, rather than nothing.
+fn keep_words(exits: &mut [Exit], states: &[State]) {
+    let words: BTreeSet<ArgMemory> = exits
+        .iter()
+        .flat_map(|e| &e.store)
+        .filter(|&(m, c)| {
+            m.len == Len::Fixed(8)
+                && m.offset.exact().is_some()
+                && matches!(c, Contents::Word(_) | Contents::Constant { width: 8, .. })
+        })
+        .map(|(&m, _)| m)
+        .collect();
+    for (exit, st) in exits.iter_mut().zip(states) {
+        for &m in &words {
+            let overlaps = |held: &ArgMemory| {
+                let bytes = |a: ArgMemory| match a.len {
+                    Len::Fixed(n) => a.offset.bytes(Some(n)),
+                    _ => a.offset.bytes(None),
+                };
+                let ((lo, end), (m_lo, m_end)) = (bytes(*held), bytes(m));
+                let apart = end.zip(m_lo).is_some_and(|(e, l)| e <= l)
+                    || m_end.zip(lo).is_some_and(|(e, l)| e <= l);
+                (held.reg, held.pointers) == (m.reg, m.pointers) && !apart
+            };
+            if !exit.store.keys().any(overlaps) && st.holds_on_entry(m) {
+                exit.store.insert(m, Contents::Word(Word::kept()));
+            }
+        }
     }
 }
 

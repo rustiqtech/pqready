@@ -6,6 +6,7 @@ use crate::cpi;
 use anyhow::Result;
 use sbpf_analysis::{
     analysis::{Heap, analyze_range},
+    effects::WRITES_UNKNOWN,
     interpret::range::Analysis,
     lattice::const_set::ConstSet,
     observe::snapshots::{RangeSnapshots, RawSnapshots, Snapshots},
@@ -109,6 +110,24 @@ impl Range<'_> {
     }
 
     /// Whether the call at instruction `site` is in a function reachable from the roots.
+    /// How many functions' effects were worked out, and of those how many may write memory not
+    /// told apart: what makes their callers forget the most.
+    pub fn summaries(&self) -> (usize, usize) {
+        let effects = &self.analysis.effects;
+        let unknown = effects
+            .values()
+            .filter(|e| e.may().any(|m| *m == WRITES_UNKNOWN))
+            .count();
+        (effects.len(), unknown)
+    }
+
+    /// How often blocks' states were joined because more paths reached a block than it keeps
+    /// apart.
+    pub fn ceiling_joins(&self) -> u64 {
+        let joins = self.analysis.functions.values().map(|f| f.ceiling_joins);
+        joins.map(u64::from).sum()
+    }
+
     pub fn reaches_call(&self, site: usize) -> bool {
         self.analysis.reaches_call(site)
     }

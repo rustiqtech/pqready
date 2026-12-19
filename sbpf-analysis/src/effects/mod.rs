@@ -49,14 +49,18 @@ pub struct Digest {
 }
 
 impl Digest {
-    /// This digest and `other` as one, where they differ only in offsets.
-    fn widened(self, other: Digest) -> Option<Digest> {
+    /// This digest and `other` as one, each memory as `widen` takes the two.
+    fn widened_by(
+        self,
+        other: Digest,
+        widen: impl Fn(Memory, Memory) -> Option<Memory>,
+    ) -> Option<Digest> {
         if self.function != other.function {
             return None;
         }
         Some(Digest {
-            slices: self.slices.widened(other.slices)?,
-            output: self.output.widened(other.output)?,
+            slices: widen(self.slices, other.slices)?,
+            output: widen(self.output, other.output)?,
             ..self
         })
     }
@@ -241,13 +245,46 @@ impl MayEffect {
     /// This effect and `other` as one, where they differ only in offsets: `self`'s widened by
     /// `other`'s (see `Merge::Widen`). Writes are widened by what they cover (`widen_writes`).
     fn widened(&self, other: &MayEffect) -> Option<MayEffect> {
+        self.widened_by(other, Memory::widened)
+    }
+
+    /// This effect and `other`, found on a later pass, as one, where they differ only in offsets
+    /// or `other`'s memory is reached through pointers that went on growing past this one's
+    /// (`Memory::widened_any`).
+    fn widened_path(&self, other: &MayEffect) -> Option<MayEffect> {
+        self.widened_by(other, Memory::widened_any)
+    }
+
+    /// This effect and `other` as one, each memory as `widen` takes the two.
+    fn widened_by(
+        &self,
+        other: &MayEffect,
+        widen: impl Fn(Memory, Memory) -> Option<Memory>,
+    ) -> Option<MayEffect> {
         match (self, other) {
             (MayEffect::Compares(a), MayEffect::Compares(b)) => {
-                a.widened(*b).map(MayEffect::Compares)
+                widen(*a, *b).map(MayEffect::Compares)
             }
-            (MayEffect::Invokes(a), MayEffect::Invokes(b)) => a.widened(*b).map(MayEffect::Invokes),
-            (MayEffect::Hashes(a), MayEffect::Hashes(b)) => a.widened(*b).map(MayEffect::Hashes),
+            (MayEffect::Invokes(a), MayEffect::Invokes(b)) => widen(*a, *b).map(MayEffect::Invokes),
+            (MayEffect::Hashes(a), MayEffect::Hashes(b)) => {
+                a.widened_by(*b, &widen).map(MayEffect::Hashes)
+            }
             _ => None,
+        }
+    }
+
+    /// How near `other`'s memory is to this effect's: how many pointers the two share, where each
+    /// concerns memory reached through the same register.
+    pub(super) fn nearness(&self, other: &MayEffect) -> usize {
+        let memory = |e: &MayEffect| match *e {
+            MayEffect::Compares(m) | MayEffect::Invokes(m) | MayEffect::Writes(m) => Some(m),
+            MayEffect::Hashes(d) => Some(d.slices),
+        };
+        match (memory(self), memory(other)) {
+            (Some(Memory::Arg(a)), Some(Memory::Arg(b))) if a.reg == b.reg => {
+                a.pointers.shared(b.pointers)
+            }
+            _ => 0,
         }
     }
 

@@ -2,7 +2,7 @@
 //! function's own state resolved away.
 
 use crate::{
-    domain::pointers::Pointers,
+    domain::pointers::{Pointers, Step},
     lattice::{const_set::ConstSet, offset::Offset, wrapped::Wrapped},
     sbpf::registers::Reg,
 };
@@ -35,10 +35,7 @@ impl fmt::Debug for Place {
                 offset,
             } => {
                 write!(f, "Arg({reg:?}")?;
-                for at in pointers.as_slice() {
-                    write!(f, "[{at}]")?;
-                }
-                write!(f, ", {offset:?})")
+                write!(f, "{pointers}, {offset:?})")
             }
         }
     }
@@ -167,7 +164,7 @@ impl Val {
                 8,
             ) => Some(Place::Arg {
                 reg: *reg,
-                pointers: pointers.then(offset.exact()?)?,
+                pointers: pointers.then(Step::at(*offset)),
                 offset: Offset::ZERO,
             }),
             _ => None,
