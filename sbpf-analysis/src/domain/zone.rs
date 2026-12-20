@@ -228,28 +228,38 @@ impl Zone {
             .iter()
             .copied()
             .partition(|&(x, y, _)| x != y && fresh(x));
-        let mut bounds = (*zone.bounds).clone();
-        for (x, y, k) in at_once {
-            let Some(minus) = k.checked_neg() else {
-                continue;
-            };
-            bounds.extend([((x, y), k), ((y, x), minus)]);
-            if y == Var::Zero {
-                continue;
-            }
-            for &((i, j), c) in zone.bounds.iter() {
-                if i == y
-                    && let Some(c) = c.checked_add(k)
-                {
-                    bounds.push(((x, j), c));
-                }
-                if j == y
-                    && let Some(c) = c.checked_sub(k)
-                {
-                    bounds.push(((i, x), c));
-                }
+        let at_once: Vec<_> = at_once
+            .into_iter()
+            .filter(|&(_, _, k)| k.checked_neg().is_some())
+            .collect();
+        // `v` itself, and each number defined from it, with how far past it each is; through
+        // zero, `v` alone, as a bound through zero is composed when asked for.
+        let named = |v: Var| {
+            let defined = at_once
+                .iter()
+                .filter(move |&&(_, y, _)| y == v && v != Var::Zero)
+                .map(|&(x, _, k)| (x, k));
+            std::iter::once((v, 0)).chain(defined)
+        };
+        let mut bounds = Vec::new();
+        // Each defined number against what it is defined from, and against each other number
+        // defined from the same.
+        for &(x, y, k) in &at_once {
+            let apart = named(y).filter(|&(w, _)| w != x);
+            bounds.extend(apart.filter_map(|(w, j)| Some(((x, w), k.checked_sub(j)?))));
+            bounds.push(((y, x), -k));
+        }
+        // Each bound `i - j ≤ c`, carried to every pair of the numbers `i` and `j` name:
+        // `(i + a) - (j + b) ≤ c + a - b`.
+        for &((i, j), c) in zone.bounds.iter() {
+            for (x, a) in named(i) {
+                let carried =
+                    named(j).filter_map(|(y, b)| Some(((x, y), c.checked_add(a)?.checked_sub(b)?)));
+                bounds.extend(carried.filter(|&((x, y), _)| x != y));
             }
         }
+        bounds.sort_unstable();
+        bounds.dedup_by_key(|&mut (pair, _)| pair);
         let mut zone = Zone::of(bounds);
         for (x, y, k) in one_by_one {
             zone.define(x, y, k);
@@ -393,6 +403,28 @@ mod tests {
         assert_eq!(z.bound(s(2), Var::Zero), Some(12));
         assert_eq!(z.bound(Var::Zero, s(2)), Some(-4));
         assert_eq!(z.bound(s(2), Var::Entry(R3)), Some(3));
+    }
+
+    #[test]
+    fn numbers_defined_at_once_are_bounded_against_one_another_as_one_by_one() {
+        // s1 - s2 ≤ 0 and 0 ≤ s2 ≤ 8; s3 = s1, s4 = s2 + 4, s5 = s2 - 1.
+        let mut z = Zone::default();
+        z.add(s(1), s(2), 0);
+        z.add(s(2), Var::Zero, 8);
+        z.add(Var::Zero, s(2), 0);
+        let defined = [(s(3), s(1), 0), (s(4), s(2), 4), (s(5), s(2), -1)];
+        let at_once = z.defined(&defined);
+        let mut one_by_one = z.clone();
+        for (x, y, k) in defined {
+            one_by_one.define(x, y, k);
+        }
+        assert_eq!(at_once, one_by_one);
+        // With what they were defined from projected away, as a join renames the numbers each
+        // path names.
+        let renamed = at_once.projected(|v| ![s(1), s(2)].contains(&v));
+        assert_eq!(renamed.bound(s(3), s(4)), Some(-4));
+        assert_eq!(renamed.bound(s(5), s(4)), Some(-5));
+        assert_eq!(renamed.bound(s(4), Var::Zero), Some(12));
     }
 
     #[test]
