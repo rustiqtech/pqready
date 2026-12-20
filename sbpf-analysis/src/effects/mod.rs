@@ -7,8 +7,9 @@
 //! functions of one component of the call graph, as `interpret` analyses them callee first, and
 //! `summaries` widens and settles them.
 //!
-//! The effects are comparisons, which precompile ID checks are made of; invocations, whose
-//! memory holds the invoked program's ID; hashing, of which hash chains are made; and writes, so
+//! The effects are comparisons, which precompile ID checks are made of; invocations, by the
+//! memory holding the invoked program's ID and the number of signers they add, each followed up
+//! through calls until known (`Invocation`); hashing, of which hash chains are made; and writes, so
 //! that a call forgets only what its callee can write (see `interpret`): what it may do on some
 //! path (`MayEffect`). And returning, with what it yields and what memory it is given holds when it
 //! does (`returns::Outcome`): constants, words as its callers read them, among them blocks an
@@ -26,7 +27,7 @@ mod tests;
 use crate::{
     domain::{
         call::RawCall,
-        memory::{ArgMemory, Memory},
+        memory::{ArgMemory, Memory, Number},
     },
     effects::{
         returns::{Outcome, Returns},
@@ -66,13 +67,81 @@ impl Digest {
     }
 }
 
+/// An invocation of a program, by the operands a runtime's invoke takes that the analysis follows:
+/// the program's ID, and the number of signers the invocation adds. Each is the function's own
+/// argument until a call passes it no further up (`through_call`): the ID is then read at that call
+/// (`Id::ReadAt`), and the number found there (`Number::Found`). Once both are, the invocation is
+/// told in full where they were, and the function's callers see no more of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Invocation {
+    pub id: Id,
+    pub signers: Number,
+}
+
+/// Where an invoked program's ID is: the 32 bytes of memory the function is given, or read at the
+/// call at this instruction, where its memory stopped being an argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Id {
+    Passed(ArgMemory),
+    ReadAt(usize),
+}
+
+impl Invocation {
+    /// This invocation, a callee's, in terms of the calling function's own registers given what the
+    /// call at `site` is given: the ID read there where its memory is not the caller's argument
+    /// (`ArgMemory::through_call`), the number of signers found there where it is not
+    /// (`Number::through_call`); None once both are.
+    pub fn through_call(self, site: usize, c: &RawCall) -> Option<Invocation> {
+        let id = match self.id {
+            Id::Passed(m) => match m.through_call(c) {
+                Some(Memory::Arg(m)) => Id::Passed(m),
+                _ => Id::ReadAt(site),
+            },
+            read => read,
+        };
+        let signers = self.signers.through_call(c);
+        let told = matches!(id, Id::ReadAt(_)) && matches!(signers, Number::Found(_));
+        (!told).then_some(Invocation { id, signers })
+    }
+
+    /// This invocation and `other` as one, where each operand is the same, or memory `widen` takes
+    /// as one.
+    fn widened_by(
+        self,
+        other: Invocation,
+        widen: impl Fn(Memory, Memory) -> Option<Memory>,
+    ) -> Option<Invocation> {
+        let arg = |a: ArgMemory, b: ArgMemory| match widen(Memory::Arg(a), Memory::Arg(b))? {
+            Memory::Arg(m) => Some(m),
+            _ => None,
+        };
+        let id = match (self.id, other.id) {
+            (Id::Passed(a), Id::Passed(b)) => Id::Passed(arg(a, b)?),
+            (a, b) => (a == b).then_some(a)?,
+        };
+        let signers = match (self.signers, other.signers) {
+            (Number::Word(a), Number::Word(b)) => Number::Word(arg(a, b)?),
+            (a, b) => (a == b).then_some(a)?,
+        };
+        Some(Invocation { id, signers })
+    }
+
+    /// The memory the invocation names, its ID's first, while each is the function's argument.
+    fn memory(self) -> Option<ArgMemory> {
+        match self.id {
+            Id::Passed(m) => Some(m),
+            Id::ReadAt(_) => self.signers.memory(),
+        }
+    }
+}
+
 /// Something a function may do on some path from its entry.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MayEffect {
     /// Compares this memory with other memory.
     Compares(Memory),
-    /// Invokes the program whose ID is this memory's 32 bytes.
-    Invokes(Memory),
+    /// Invokes a program (`Invocation`).
+    Invokes(Invocation),
     /// Hashes slices into a digest.
     Hashes(Digest),
     /// Writes this memory.
@@ -265,7 +334,9 @@ impl MayEffect {
             (MayEffect::Compares(a), MayEffect::Compares(b)) => {
                 widen(*a, *b).map(MayEffect::Compares)
             }
-            (MayEffect::Invokes(a), MayEffect::Invokes(b)) => widen(*a, *b).map(MayEffect::Invokes),
+            (MayEffect::Invokes(a), MayEffect::Invokes(b)) => {
+                a.widened_by(*b, &widen).map(MayEffect::Invokes)
+            }
             (MayEffect::Hashes(a), MayEffect::Hashes(b)) => {
                 a.widened_by(*b, &widen).map(MayEffect::Hashes)
             }
@@ -277,7 +348,8 @@ impl MayEffect {
     /// concerns memory reached through the same register.
     pub(super) fn nearness(&self, other: &MayEffect) -> usize {
         let memory = |e: &MayEffect| match *e {
-            MayEffect::Compares(m) | MayEffect::Invokes(m) | MayEffect::Writes(m) => Some(m),
+            MayEffect::Compares(m) | MayEffect::Writes(m) => Some(m),
+            MayEffect::Invokes(i) => i.memory().map(Memory::Arg),
             MayEffect::Hashes(d) => Some(d.slices),
         };
         match (memory(self), memory(other)) {
@@ -288,14 +360,20 @@ impl MayEffect {
         }
     }
 
-    /// This effect, a callee's, in terms of the calling function's own registers given what call
-    /// `c` is given; None where its memory is the caller's own, which its callers do not see (see
-    /// `ArgMemory::through_call`). A hash of the caller's own slices still writes its digest. Memory
-    /// written or hashed into is located as `addressing` takes addresses moved.
-    pub(crate) fn through_call(&self, c: &RawCall, addressing: Addressing) -> Option<MayEffect> {
+    /// This effect, a callee's, in terms of the calling function's own registers given what the call
+    /// at `site` is given (`c`); None where its memory is the caller's own, which its callers do not
+    /// see (see `ArgMemory::through_call`), or an invocation is told in full there
+    /// (`Invocation::through_call`). A hash of the caller's own slices still writes its digest.
+    /// Memory written or hashed into is located as `addressing` takes addresses moved.
+    pub(crate) fn through_call(
+        &self,
+        site: usize,
+        c: &RawCall,
+        addressing: Addressing,
+    ) -> Option<MayEffect> {
         match *self {
             MayEffect::Compares(m) => m.through_call(c).map(MayEffect::Compares),
-            MayEffect::Invokes(m) => m.through_call(c).map(MayEffect::Invokes),
+            MayEffect::Invokes(i) => i.through_call(site, c).map(MayEffect::Invokes),
             MayEffect::Hashes(d) => {
                 let output = d.output.located_through(c, addressing)?;
                 Some(match d.slices.located_through(c, addressing) {
@@ -344,10 +422,10 @@ pub fn compared(effects: &Effects) -> impl Iterator<Item = ArgMemory> + '_ {
     })
 }
 
-/// The memory holding invoked programs' IDs among `effects`, where it is told apart.
-pub fn invoked(effects: &Effects) -> impl Iterator<Item = ArgMemory> + '_ {
+/// The invocations among `effects`.
+pub fn invocations(effects: &Effects) -> impl Iterator<Item = Invocation> + '_ {
     effects.may().filter_map(|e| match e {
-        MayEffect::Invokes(Memory::Arg(m)) => Some(*m),
+        MayEffect::Invokes(i) => Some(*i),
         _ => None,
     })
 }

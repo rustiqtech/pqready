@@ -104,7 +104,7 @@ pub(super) fn own_and_passed<'a>(
         effects.extend(
             passed
                 .may()
-                .filter_map(|e| e.through_call(c, addressing))
+                .filter_map(|e| e.through_call(site, c, addressing))
                 .filter(seen),
         );
     }

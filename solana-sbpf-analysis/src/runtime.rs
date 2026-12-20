@@ -6,7 +6,7 @@
 
 use sbpf_analysis::{
     domain::{
-        memory::{ArgMemory, Len},
+        memory::{ArgMemory, Found, Len, Number},
         pointers::Pointers,
     },
     effects::{
@@ -15,7 +15,7 @@ use sbpf_analysis::{
     },
     lattice::offset::Offset,
     model::allocator::RuntimeHeap,
-    sbpf::registers::{R1, R2, R3, R4},
+    sbpf::registers::{R1, R2, R3, R4, R5},
     semantics::Semantics,
 };
 
@@ -72,6 +72,13 @@ const C_INSTRUCTION_ID: ArgMemory = ArgMemory {
     offset: Offset::ZERO,
     len: Len::Fixed(32),
 };
+
+/// The number of signers an invoke syscall adds: `sol_invoke_signed_rust` and `_c` take the signer
+/// seeds as an address and a count, in r4 and r5, one entry per program-derived address the
+/// invoking program signs as. VERIFY `sol_invoke_signed_v2`'s arguments (SIMD-0670) before
+/// following its count; until then, not known.
+const SIGNERS: Number = Number::Reg(R5);
+const SIGNERS_V2: Number = Number::Found(Found::Unknown);
 
 /// Agave's syscalls, by name.
 ///
@@ -174,9 +181,15 @@ fn agave_effects() -> Vec<(&'static str, Effects)> {
         ("sol_memmove_", copying(R1, R2, R3)),
         ("sol_memset_", filling(R1, R3)),
         ("sol_memcmp_", comparing(R1, R2, R3, R4)),
-        ("sol_invoke_signed_rust", invoking(RUST_INSTRUCTION_ID)),
-        ("sol_invoke_signed_c", invoking(C_INSTRUCTION_ID)),
-        ("sol_invoke_signed_v2", invoking(C_INSTRUCTION_ID)),
+        (
+            "sol_invoke_signed_rust",
+            invoking(RUST_INSTRUCTION_ID, SIGNERS),
+        ),
+        ("sol_invoke_signed_c", invoking(C_INSTRUCTION_ID, SIGNERS)),
+        (
+            "sol_invoke_signed_v2",
+            invoking(C_INSTRUCTION_ID, SIGNERS_V2),
+        ),
         ("sol_panic_", stopping()),
         ("abort", stopping()),
     ];

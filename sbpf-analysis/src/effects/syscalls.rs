@@ -7,12 +7,12 @@
 
 use crate::{
     domain::{
-        memory::{ArgMemory, ArgStart, Len, Memory},
+        memory::{ArgMemory, ArgStart, Len, Memory, Number},
         pointers::Pointers,
         store::{Contents, PartialStore},
     },
     effects::{
-        Digest, Effects, MayEffect, MustEffect, WRITES_UNKNOWN,
+        Digest, Effects, Id, Invocation, MayEffect, MustEffect, WRITES_UNKNOWN,
         returns::{Outcome, ResultAt, Returns},
     },
     lattice::offset::Offset,
@@ -97,10 +97,13 @@ pub fn hashing(
     )
 }
 
-/// Invokes the program whose ID is the 32 bytes of `id`, which may write any memory it is passed,
-/// as the analysis does not follow it.
-pub fn invoking(id: ArgMemory) -> Effects {
-    let invokes = MayEffect::Invokes(Memory::Arg(id));
+/// Invokes the program whose ID is the 32 bytes of `id`, adding as many signers as `signers` says,
+/// which may write any memory it is passed, as the analysis does not follow it.
+pub fn invoking(id: ArgMemory, signers: Number) -> Effects {
+    let invokes = MayEffect::Invokes(Invocation {
+        id: Id::Passed(id),
+        signers,
+    });
     and_returning(
         [invokes, WRITES_UNKNOWN],
         Returns::Always(Outcome::default()),

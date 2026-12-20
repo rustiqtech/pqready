@@ -21,8 +21,8 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use indicatif::{ProgressBar, ProgressStyle};
 use pqready_schema::{
-    self as schema, Class, Confidence, CpiRow, CpiTarget, PqKind, PqRow, SummaryRow,
-    VulnerableKind, VulnerableRow,
+    self as schema, CallsRow, Class, Confidence, CpiRow, CpiTarget, PqKind, PqRow, Signing,
+    SummaryRow, VulnerableKind, VulnerableRow,
 };
 use precompile::RefName;
 use solana_sbpf_analysis::{Addressing, Semantics, cpi, keys, observed::Val, program, runtime};
@@ -457,7 +457,8 @@ fn scan_all(raw: &Path, out: &Path, memory_mib: Option<u64>, addressing: Address
     let semantics = runtime::agave().with_addressing(addressing);
     let refs = precompile::decoded_refs();
 
-    // Programs with a downloaded ELF (closed, retracted or skipped ones have none).
+    // Programs with a downloaded ELF: closed ones have none, nor any a fetch with --skip-elfs left;
+    // retracted ones keep theirs.
     let mut programs = Vec::new();
     for row in csv::Reader::from_path(raw.join("programs.csv"))?.deserialize::<fetch::ProgramRow>()
     {
@@ -523,6 +524,14 @@ fn scan_all(raw: &Path, out: &Path, memory_mib: Option<u64>, addressing: Address
     let mut vulnerable = csv::Writer::from_path(out.join("vulnerable.csv"))?;
     let mut pq = csv::Writer::from_path(out.join("pq.csv"))?;
     let mut cpi = csv::Writer::from_path(out.join("cpi.csv"))?;
+    let mut calls = csv::Writer::from_path(out.join("calls.csv"))?;
+    let ids: Vec<&str> = results
+        .iter()
+        .map(|(s, ..)| s.program_id.as_str())
+        .collect();
+    for row in calls_rows(&ids, results.iter().flat_map(|(.., cs)| cs)) {
+        calls.serialize(row)?;
+    }
     let (mut vtally, mut ptally) = (Tally::default(), Tally::default());
     for (s, vs, ps, cs) in &results {
         vtally.add(s.vulnerable);
@@ -542,6 +551,7 @@ fn scan_all(raw: &Path, out: &Path, memory_mib: Option<u64>, addressing: Address
     vulnerable.flush()?;
     pq.flush()?;
     cpi.flush()?;
+    calls.flush()?;
 
     println!(
         "scanned {} programs ({} distinct ELFs) in {}",
@@ -680,8 +690,8 @@ fn vulnerable_rows(program_id: &str, r: &ElfReport, semantics: &Semantics) -> Ve
 
 /// Rows for pq.csv: lattice tables found in data, and PQ constants found only
 /// as immediates. Keccak constants are not rows; see the summary.
-/// cpi.csv rows: one per place an invoked program's ID is read, and one per ID where several are
-/// read there.
+/// cpi.csv rows: one per place an invoked program's ID is read and signing it is invoked with
+/// there, and one per ID where several are read there.
 fn cpi_rows(program_id: &str, invokes: &[cpi::Invoke]) -> Vec<CpiRow> {
     let joined = |vals: &[Val]| {
         vals.iter()
@@ -695,6 +705,11 @@ fn cpi_rows(program_id: &str, invokes: &[cpi::Invoke]) -> Vec<CpiRow> {
             program_id: program_id.to_string(),
             address: format!("{:#x}", i.address),
             target,
+            signing: match i.signing {
+                cpi::Signing::Signed => Signing::Signed,
+                cpi::Signing::Unsigned => Signing::Unsigned,
+                cpi::Signing::Unknown => Signing::Unknown,
+            },
             invoked: None,
             via: None,
             slots: None,
@@ -718,6 +733,30 @@ fn cpi_rows(program_id: &str, invokes: &[cpi::Invoke]) -> Vec<CpiRow> {
                 })
             }),
         }
+    }
+    rows
+}
+
+/// calls.csv rows, from cpi.csv's (`cpi`): one per program, program it invokes, and signing, each
+/// program named by its row among `programs`, scan_summary.csv's in order, or, invoked but not
+/// scanned, by its ID; sorted.
+fn calls_rows<'a>(
+    programs: &[&str],
+    cpi: impl IntoIterator<Item = &'a CpiRow>,
+) -> BTreeSet<CallsRow> {
+    let row: HashMap<&str, usize> = programs.iter().enumerate().map(|(i, &p)| (p, i)).collect();
+    let mut rows = BTreeSet::new();
+    for c in cpi {
+        let (Some(&program), Some(id)) = (row.get(c.program_id.as_str()), &c.invoked) else {
+            continue;
+        };
+        let invoked = row.get(id.as_str()).copied();
+        rows.insert(CallsRow {
+            program,
+            invoked,
+            invoked_key: invoked.is_none().then(|| id.clone()),
+            signing: c.signing,
+        });
     }
     rows
 }
@@ -865,7 +904,15 @@ mod tests {
 
     #[test]
     fn cpi_rows_give_one_row_per_id_and_spell_out_the_rest() {
-        let invoke = |address, target| cpi::Invoke { address, target };
+        let invoke = |address, target| cpi::Invoke {
+            address,
+            target,
+            signing: cpi::Signing::Unknown,
+        };
+        let signed = cpi::Invoke {
+            signing: cpi::Signing::Signed,
+            ..invoke(0x50, cpi::Target::Keys([[1; 32]].into()))
+        };
         let rows = cpi_rows(
             "P",
             &[
@@ -895,13 +942,19 @@ mod tests {
                         len: Len::Fixed(32),
                     }),
                 ),
+                signed,
             ],
         );
-        let shown: Vec<(&str, CpiTarget, Option<&str>)> = rows
+        let shown: Vec<(&str, CpiTarget, Signing, Option<&str>)> = rows
             .iter()
             .map(|r| {
                 let detail = [&r.invoked, &r.via, &r.memory].into_iter().flatten().next();
-                (r.address.as_str(), r.target, detail.map(String::as_str))
+                (
+                    r.address.as_str(),
+                    r.target,
+                    r.signing,
+                    detail.map(String::as_str),
+                )
             })
             .collect();
         assert_eq!(
@@ -910,16 +963,77 @@ mod tests {
                 (
                     "0x10",
                     CpiTarget::Id,
+                    Signing::Unknown,
                     Some("11111111111111111111111111111111")
                 ),
                 (
                     "0x10",
                     CpiTarget::Id,
+                    Signing::Unknown,
                     Some("4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi")
                 ),
-                ("0x20", CpiTarget::Unknown, Some("Stack(-96);Unknown")),
-                ("0x30", CpiTarget::Argument, Some("r1[0]->[0]")),
-                ("0x40", CpiTarget::Input, Some("r1[48]")),
+                (
+                    "0x20",
+                    CpiTarget::Unknown,
+                    Signing::Unknown,
+                    Some("Stack(-96);Unknown")
+                ),
+                (
+                    "0x30",
+                    CpiTarget::Argument,
+                    Signing::Unknown,
+                    Some("r1[0]->[0]")
+                ),
+                ("0x40", CpiTarget::Input, Signing::Unknown, Some("r1[48]")),
+                (
+                    "0x50",
+                    CpiTarget::Id,
+                    Signing::Signed,
+                    Some("4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi")
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn calls_rows_name_programs_by_their_row_and_others_by_their_id() {
+        // A invokes B at two places, unsigned at one and signed at the other, and the system
+        // program, not scanned; an ID not known adds no row.
+        let row = |program: &str, address: &str, invoked: Option<&str>, signing| CpiRow {
+            program_id: program.into(),
+            address: address.into(),
+            target: match invoked {
+                Some(_) => CpiTarget::Id,
+                None => CpiTarget::Unknown,
+            },
+            signing,
+            invoked: invoked.map(Into::into),
+            via: None,
+            slots: None,
+            memory: None,
+        };
+        let system = "11111111111111111111111111111111";
+        let cpi = [
+            row("A", "0x10", Some("B"), Signing::Unsigned),
+            row("A", "0x20", Some("B"), Signing::Signed),
+            row("A", "0x28", Some("B"), Signing::Signed),
+            row("A", "0x30", Some(system), Signing::Unsigned),
+            row("A", "0x40", None, Signing::Unknown),
+        ];
+        let call = |invoked: Option<usize>, key: Option<&str>, signing| CallsRow {
+            program: 1,
+            invoked,
+            invoked_key: key.map(Into::into),
+            signing,
+        };
+        assert_eq!(
+            calls_rows(&["B", "A"], &cpi)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            [
+                call(None, Some(system), Signing::Unsigned),
+                call(Some(0), None, Signing::Signed),
+                call(Some(0), None, Signing::Unsigned),
             ]
         );
     }

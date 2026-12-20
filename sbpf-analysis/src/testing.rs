@@ -4,7 +4,7 @@
 
 use crate::{
     domain::{
-        memory::{ArgMemory, Len},
+        memory::{ArgMemory, Len, Number},
         pointers::Pointers,
     },
     effects::{
@@ -19,7 +19,7 @@ use crate::{
     program::code::{Call, Calls, Stops},
     sbpf::{
         self,
-        registers::{R1, R2, R3, R4},
+        registers::{R1, R2, R3, R4, R5},
         syscalls::syscall_hash,
     },
     semantics::Semantics,
@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// (`effects::syscalls`), by names no runtime has, so that nothing here stands in for a real
 /// runtime's table: `copy`, `fill` and `compare` over r1, r2 and r3 (`compare`'s result at r4),
 /// `hash` of r2 slices described at r1 into 32 bytes at r3, `invoke` of the program whose ID r1's
-/// first field points to, `log`, which only returns, and `panic`, which never does. And `observe`,
+/// first field points to, adding r5 signers, `log`, which only returns, and `panic`, which never does. And `observe`,
 /// known by its name only, which may write memory not told apart, for tests to see the registers
 /// at; `alloc_free`, handing out heap memory itself; and a 256 KiB heap, zero-filled.
 pub fn runtime() -> Semantics {
@@ -46,7 +46,7 @@ pub fn runtime() -> Semantics {
         .with_syscall("fill", filling(R1, R3))
         .with_syscall("compare", comparing(R1, R2, R3, R4))
         .with_syscall("hash", hashing("hash", R1, R2, R3, 32))
-        .with_syscall("invoke", invoking(id))
+        .with_syscall("invoke", invoking(id, Number::Reg(R5)))
         .with_syscall("log", returning())
         .with_syscall("panic", stopping())
         .with_named("observe")

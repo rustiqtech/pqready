@@ -3,7 +3,7 @@ use crate::sbpf::registers::*;
 use crate::{
     domain::{
         closed::{Place, Val},
-        memory::{ArgStart, Len},
+        memory::{ArgStart, Found, Len},
         pointers::{Pointers, Step},
         store::{Contents, PartialStore, Word, merged_runs, met},
     },
@@ -705,11 +705,53 @@ fn every_shape_of_syscall_returns_but_stopping() {
         syscalls::filling(R1, R3),
         syscalls::comparing(R1, R2, R3, R4),
         syscalls::hashing("hash", R1, R2, R3, 32),
-        syscalls::invoking(id),
+        syscalls::invoking(id, Number::Reg(R5)),
     ] {
         assert!(returns.must().returns().is_some(), "{returns:?}");
     }
     assert!(unknown().must().returns().is_some());
+}
+
+#[test]
+fn an_invocation_is_passed_up_until_its_id_and_signers_are_both_known() {
+    let invocation = Invocation {
+        id: Id::Passed(fact(R1, false, Len::Fixed(32))),
+        signers: Number::Reg(R5),
+    };
+    let given = |r| Entry(r, Pointers::NONE, Offset::ZERO);
+    let at = |regs| RawCall::with_slots(regs, []);
+    // The caller passes on its own r2 as the ID's memory and its r3 as the number: both its
+    // arguments still.
+    let passing = at(regs![R1 => given(R2), R5 => given(R3)]);
+    assert_eq!(
+        invocation.through_call(7, &passing),
+        Some(Invocation {
+            id: Id::Passed(fact(R2, false, Len::Fixed(32))),
+            signers: Number::Reg(R3),
+        })
+    );
+    // The ID in the caller's frame is read at the call; the number, still its argument, goes up.
+    let frame = Val::Stack(Offset::at(-32));
+    let own_id = at(regs![R1 => frame.clone(), R5 => given(R3)]);
+    assert_eq!(
+        invocation.through_call(7, &own_id),
+        Some(Invocation {
+            id: Id::ReadAt(7),
+            signers: Number::Reg(R3),
+        })
+    );
+    // The number found first, the ID still an argument: it goes up found.
+    let own_number = at(regs![R1 => given(R2), R5 => Val::Consts(ConstSet::from([1]))]);
+    assert_eq!(
+        invocation.through_call(7, &own_number),
+        Some(Invocation {
+            id: Id::Passed(fact(R2, false, Len::Fixed(32))),
+            signers: Number::Found(Found::NonZero),
+        })
+    );
+    // Both known at the call: told in full there, and passed no further up.
+    let both = at(regs![R1 => frame, R5 => Val::Consts(ConstSet::from([0]))]);
+    assert_eq!(invocation.through_call(7, &both), None);
 }
 
 #[test]

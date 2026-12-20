@@ -405,6 +405,84 @@ impl Len {
     }
 }
 
+/// A number an effect names, as a length is named (`Len`): while it is the function's argument,
+/// what a register holds on entry, or the 8 bytes of memory it is given; once a call passes it no
+/// further up, what it was found to be there (`Found`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Number {
+    Reg(Reg),
+    Word(ArgMemory),
+    Found(Found),
+}
+
+/// Whether a number found at a call is zero: on every path there, on none, on some only, as the
+/// constants it may be tell; or not known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Found {
+    Zero,
+    NonZero,
+    Either,
+    Unknown,
+}
+
+impl Number {
+    /// This number, a callee's, in terms of the calling function's own, given what call `c` is
+    /// given: still its argument, where the caller is given it in turn (`ArgMemory::through_call`
+    /// for a word); otherwise found from what the caller holds, or reads from its own frame.
+    pub fn through_call(self, c: &RawCall) -> Number {
+        match self {
+            Number::Reg(r) => Number::held(&c[r]),
+            Number::Word(m) => match m.through_call(c) {
+                Some(Memory::Arg(m)) => Number::Word(m),
+                Some(_) => Number::Found(Found::Unknown),
+                None => match place_at(c, m).and_then(|p| c.slot(p)) {
+                    Some(v) => Number::held(&v),
+                    None => Number::Found(Found::Unknown),
+                },
+            },
+            found => found,
+        }
+    }
+
+    /// The number value `v` is, as a caller holds it: a register it was given, 8 bytes it read from
+    /// memory it was given, or found.
+    fn held(v: &Val) -> Number {
+        match v {
+            Val::Entry(i, Pointers::NONE, Offset::ZERO) => Number::Reg(*i),
+            Val::Loaded(
+                Place::Arg {
+                    reg,
+                    pointers,
+                    offset,
+                },
+                8,
+            ) => Number::Word(ArgMemory {
+                reg: *reg,
+                pointers: *pointers,
+                offset: *offset,
+                len: Len::Fixed(8),
+            }),
+            Val::Consts(s) if !s.is_empty() => {
+                let zero = s.contains(&0);
+                Number::Found(match (zero, s.len() > 1) {
+                    (true, false) => Found::Zero,
+                    (true, true) => Found::Either,
+                    (false, _) => Found::NonZero,
+                })
+            }
+            _ => Number::Found(Found::Unknown),
+        }
+    }
+
+    /// The memory this number is, while it is a word of the function's argument.
+    pub fn memory(self) -> Option<ArgMemory> {
+        match self {
+            Number::Word(m) => Some(m),
+            _ => None,
+        }
+    }
+}
+
 /// Where argument memory `m`, a callee's, starts at call `c`, at a known offset, as a place the
 /// calling function names: in its own frame, or in memory it reaches from its registers
 /// (`ArgMemory::followed`, `behind`).

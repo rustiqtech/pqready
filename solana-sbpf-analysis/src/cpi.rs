@@ -1,19 +1,21 @@
 //! The programs a program invokes: for each cross-program invocation, where the invoked program's
-//! ID comes from.
+//! ID comes from, and whether the program signs for it.
 //!
-//! An invoke syscall reads the ID from memory its instruction argument points to (see
-//! `sbpf_analysis::semantics`). A function that passes such memory on from its own arguments has
-//! the invocation among its effects, so the ID is read where the memory stops being an argument:
-//! at the call in the function that holds it. Where it is still an argument of a function no call
-//! reaches, the ID comes from outside the code: from the program's input, where that function is
-//! the entrypoint and the memory is reached through r1, or from an indirect or external caller.
+//! An invoke syscall reads the ID from memory its instruction argument points to, and the number
+//! of signers it adds from another argument (see `runtime`). A function that passes either on from
+//! its own arguments has the invocation among its effects (`Invocation`), so each is read where it
+//! stops being an argument: the ID at the call in the function that holds its memory, the number
+//! where a caller holds it, which may be further up. Where either is still an argument of a
+//! function no call reaches, it comes from outside the code: from the program's input, where that
+//! function is the entrypoint and the memory is reached through r1, or from an indirect or
+//! external caller.
 
 use sbpf_analysis::{
     domain::{
         closed::{Place, Val},
-        memory::{ArgMemory, Memory},
+        memory::{ArgMemory, Found, Memory, Number},
     },
-    effects,
+    effects::{self, Id, Invocation},
     lattice::offset::Offset,
     observe::{
         memory::{Start, keys_at, start_at},
@@ -22,7 +24,7 @@ use sbpf_analysis::{
     program::{code::Call, regions::DataRegion},
     sbpf::registers::R1,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Where an invoked program's ID comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,19 +45,53 @@ pub enum Target {
     Argument(ArgMemory),
 }
 
-/// One place an invoked program's ID is read.
+/// Whether the invoking program signs for an invocation, as one or more of its program-derived
+/// addresses: it adds signers, adds none, or how many is not known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Signing {
+    Signed,
+    Unsigned,
+    Unknown,
+}
+
+impl Signing {
+    /// The signing a number of signers found at a call tells, on the paths there.
+    fn of(found: Found) -> &'static [Signing] {
+        match found {
+            Found::Zero => &[Signing::Unsigned],
+            Found::NonZero => &[Signing::Signed],
+            Found::Either => &[Signing::Signed, Signing::Unsigned],
+            Found::Unknown => &[Signing::Unknown],
+        }
+    }
+
+    /// The signing number `n`, as a function no call reaches holds it, tells: found, or given
+    /// from outside the code, so not known.
+    fn at_root(n: Number) -> &'static [Signing] {
+        match n {
+            Number::Found(found) => Signing::of(found),
+            _ => &[Signing::Unknown],
+        }
+    }
+}
+
+/// One place an invoked program's ID is read, with one signing the program invokes it with there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invoke {
     /// Virtual address of the call, or, for `Target::Input` and `Target::Argument`, of the
     /// function's entry.
     pub address: u64,
     pub target: Target,
+    pub signing: Signing,
 }
 
-/// Every place in this code region (`range`) an invoked program's ID is read: each call whose
-/// callee invokes a program through memory the calling function holds, and each function in
-/// `roots`, or that no call reaches, with an invocation through its arguments among its effects.
-/// `entrypoint`: the program's entrypoint, where it is in this code region.
+/// Every place in this code region (`range`) an invoked program's ID is read, each with every
+/// signing it is invoked with: each call whose callee invokes a program through memory the calling
+/// function holds, and each function in `roots`, or that no call reaches, with an invocation
+/// through its arguments among its effects. The signing is found where the number of signers stops
+/// being an argument, at the same call or one further up; where it is still one at a function no
+/// call reaches, it is not known. `entrypoint`: the program's entrypoint, where it is in this code
+/// region.
 pub fn invokes(
     range: &RangeSnapshots,
     roots: &BTreeSet<usize>,
@@ -78,46 +114,85 @@ pub fn invokes(
             _ => None,
         })
         .collect();
-    let mut out = Vec::new();
+    // Each ID read at a call, by the call's index, and each read from outside the code, with the
+    // signings found for it, in the order they are met.
+    let mut read: Vec<(usize, Target)> = Vec::new();
+    let mut outside: Vec<Invoke> = Vec::new();
+    let mut signings: BTreeMap<usize, BTreeSet<Signing>> = BTreeMap::new();
     for (&entry, fs) in snapshots {
         for (&site, states) in &fs.calls {
-            let invoked: Vec<ArgMemory> = effects::invoked(range.effects_at(site)).collect();
-            // Each set of paths on which the memory is not passed up to the calling function's
-            // callers: it is the caller's own, or the caller cannot tell it apart, which a callee
-            // reports as not told apart from there on.
-            let mut targets = Vec::new();
-            for c in states {
-                let passed_up =
-                    |m: &ArgMemory| matches!(m.through_call(&c.raw), Some(Memory::Arg(_)));
-                for &m in invoked.iter().filter(|m| !passed_up(m)) {
-                    let keys = keys_at(c, m, regions);
-                    let target = if keys.is_empty() {
-                        unknown(c, m)
-                    } else {
-                        Target::Keys(keys)
+            for i in effects::invocations(range.effects_at(site)) {
+                for c in states {
+                    let read_at = match i.id {
+                        Id::Passed(m) => match m.through_call(&c.raw) {
+                            Some(Memory::Arg(_)) => None,
+                            _ => {
+                                let keys = keys_at(c, m, regions);
+                                let target = match keys.is_empty() {
+                                    true => unknown(c, m),
+                                    false => Target::Keys(keys),
+                                };
+                                if !read.contains(&(site, target.clone())) {
+                                    read.push((site, target));
+                                }
+                                Some(site)
+                            }
+                        },
+                        Id::ReadAt(at) => Some(at),
                     };
-                    if !targets.contains(&target) {
-                        targets.push(target);
+                    if let (Some(at), Number::Found(found)) =
+                        (read_at, i.signers.through_call(&c.raw))
+                    {
+                        signings.entry(at).or_default().extend(Signing::of(found));
                     }
                 }
             }
-            out.extend(targets.into_iter().map(|target| Invoke {
-                address: address(site),
-                target,
-            }));
         }
         if roots.contains(&entry) || !called.contains(&entry) {
-            let own = summaries.get(&entry).into_iter().flat_map(effects::invoked);
-            let target = |m: ArgMemory| match m.reg {
-                R1 if entrypoint == Some(entry) => Target::Input(m),
-                _ => Target::Argument(m),
-            };
-            out.extend(own.map(|m| Invoke {
-                address: address(entry),
-                target: target(m),
-            }));
+            let own = summaries
+                .get(&entry)
+                .into_iter()
+                .flat_map(effects::invocations);
+            for Invocation { id, signers } in own {
+                match id {
+                    Id::Passed(m) => {
+                        let target = match m.reg {
+                            R1 if entrypoint == Some(entry) => Target::Input(m),
+                            _ => Target::Argument(m),
+                        };
+                        for &signing in Signing::at_root(signers) {
+                            let found = Invoke {
+                                address: address(entry),
+                                target: target.clone(),
+                                signing,
+                            };
+                            if !outside.contains(&found) {
+                                outside.push(found);
+                            }
+                        }
+                    }
+                    Id::ReadAt(at) => {
+                        let found = Signing::at_root(signers);
+                        signings.entry(at).or_default().extend(found);
+                    }
+                }
+            }
         }
     }
+    // An ID read where no path told the signing, as where every path to it is cut off.
+    let unknown = BTreeSet::from([Signing::Unknown]);
+    let mut out: Vec<Invoke> = read
+        .into_iter()
+        .flat_map(|(site, target)| {
+            let signed = signings.get(&site).unwrap_or(&unknown);
+            signed.iter().map(move |&signing| Invoke {
+                address: address(site),
+                target: target.clone(),
+                signing,
+            })
+        })
+        .collect();
+    out.extend(outside);
     out
 }
 
@@ -261,6 +336,7 @@ mod tests {
         Invoke {
             address,
             target: Target::Keys([token()].into()),
+            signing: Signing::Unknown,
         }
     }
 
@@ -296,6 +372,7 @@ mod tests {
         Invoke {
             address: 0x1000,
             target: Target::Input(id),
+            signing: Signing::Unknown,
         }
     }
 
@@ -373,6 +450,7 @@ mod tests {
         let argument = Invoke {
             address: 0x1050,
             target: Target::Argument(id),
+            signing: Signing::Unknown,
         };
         assert_eq!(
             found(std::slice::from_ref(&wrapper), &[10], None),
@@ -382,6 +460,7 @@ mod tests {
         let input = Invoke {
             address: 0x1050,
             target: Target::Input(id),
+            signing: Signing::Unknown,
         };
         assert_eq!(found(&[wrapper], &[10], Some(10)), [input]);
     }
@@ -401,6 +480,7 @@ mod tests {
         let behind = Invoke {
             address: 0x1000,
             target: Target::Argument(id),
+            signing: Signing::Unknown,
         };
         assert_eq!(found(&[(0, vec![site])], &[0], Some(0)), [behind]);
     }
@@ -429,6 +509,7 @@ mod tests {
         let argument = Invoke {
             address: 0x1000,
             target: Target::Argument(key),
+            signing: Signing::Unknown,
         };
         assert_eq!(found(&[(0, vec![site])], &[0], Some(0)), [argument]);
     }
@@ -445,6 +526,7 @@ mod tests {
                 via: vec![Val::Stack(Offset::at(-40)), pointer],
                 slots: None,
             },
+            signing: Signing::Unknown,
         };
         assert_eq!(found(&[(0, vec![site])], &[0], Some(0)), [unknown]);
     }
@@ -461,6 +543,84 @@ mod tests {
         assert_eq!(
             found.iter().map(|i| i.address).collect::<Vec<_>>(),
             [0x1000 + 8 * 24]
+        );
+    }
+
+    /// The signings found for a C instruction invoking the ID at 0x2000, `signers` in r5.
+    fn signed_with(signers: Val) -> Vec<Signing> {
+        let (regs, slots) = c_instruction(consts(0x2000));
+        let site = (
+            5,
+            syscall("sol_invoke_signed_c"),
+            regs.with(R5, signers),
+            slots,
+        );
+        let found = found(&[(0, vec![site])], &[0], Some(0));
+        found.iter().map(|i| i.signing).collect()
+    }
+
+    #[test]
+    fn the_signers_added_at_the_call_tell_whether_the_program_signs() {
+        assert_eq!(signed_with(consts(0)), [Signing::Unsigned]);
+        assert_eq!(signed_with(consts(2)), [Signing::Signed]);
+        let either = Val::Consts(ConstSet::from([0, 1]));
+        assert_eq!(signed_with(either), [Signing::Signed, Signing::Unsigned]);
+        assert_eq!(signed_with(Val::Unknown), [Signing::Unknown]);
+    }
+
+    /// 10 invokes the ID at 0x2000 from its own C instruction, adding as many signers as `signers`
+    /// says, which its callers give it.
+    fn signing_helper(signers: Val) -> (usize, Vec<Site>) {
+        let (regs, slots) = c_instruction(consts(0x2000));
+        let site = (
+            14,
+            syscall("sol_invoke_signed_c"),
+            regs.with(R5, signers),
+            slots,
+        );
+        (10, vec![site])
+    }
+
+    fn signed(signing: Signing) -> Invoke {
+        Invoke {
+            signing,
+            ..keys(0x1000 + 8 * 14)
+        }
+    }
+
+    #[test]
+    fn an_id_read_in_a_helper_is_signed_for_as_each_caller_says() {
+        // 0 has 10 add no signers, 30 one: the ID read at 10's call is invoked both ways.
+        let helper = signing_helper(Val::Entry(R3, Pointers::NONE, Offset::ZERO));
+        let unsigned = (
+            0,
+            vec![(5, Call::Internal(10), regs![R3 => consts(0)], vec![])],
+        );
+        let signed_for = (
+            30,
+            vec![(35, Call::Internal(10), regs![R3 => consts(1)], vec![])],
+        );
+        assert_eq!(
+            found(&[helper.clone(), unsigned, signed_for], &[0, 30], Some(0)),
+            [signed(Signing::Signed), signed(Signing::Unsigned)]
+        );
+        // Where no call reaches 10, the number comes from outside the code.
+        assert_eq!(found(&[helper], &[10], None), [signed(Signing::Unknown)]);
+    }
+
+    #[test]
+    fn signers_kept_in_memory_a_caller_holds_are_read_there() {
+        // 10 reads the number 8 bytes into r2's memory, as a context the caller built holds the
+        // signer seeds; 0 gives it r10 - 64, the slot 8 bytes on holding 1.
+        let helper = signing_helper(Val::Loaded(Place::arg(R2, Offset::at(8)), 8));
+        let regs = regs![R2 => Val::Stack(Offset::at(-64))];
+        let caller = (
+            0,
+            vec![(5, Call::Internal(10), regs, vec![(-56, consts(1))])],
+        );
+        assert_eq!(
+            found(&[helper, caller], &[0], Some(0)),
+            [signed(Signing::Signed)]
         );
     }
 

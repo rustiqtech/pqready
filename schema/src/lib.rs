@@ -150,6 +150,28 @@ impl CpiTarget {
     }
 }
 
+/// Whether a program signs for an invocation, in cpi.csv and calls.csv: as one or more of its
+/// program-derived addresses, so that the invoked program acts with the invoking program's
+/// authority; adding no signer, so that it acts only with signatures the transaction carries; or
+/// not known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Signing {
+    Signed,
+    Unsigned,
+    Unknown,
+}
+
+impl Signing {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Signing::Signed => "signed",
+            Signing::Unsigned => "unsigned",
+            Signing::Unknown => "unknown",
+        }
+    }
+}
+
 /// How a scan took an address moved by a number (sbpf-analysis `semantics::addressing`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -191,6 +213,7 @@ as_text!(
     VulnerableKind,
     PqKind,
     CpiTarget,
+    Signing,
     Addressing
 );
 
@@ -292,6 +315,8 @@ pub struct CpiRow {
     /// The call's virtual address, or the function's entry's for `argument`, in hex.
     pub address: String,
     pub target: CpiTarget,
+    /// Whether the program signs for the invocation; a place with several gives a row for each.
+    pub signing: Signing,
     /// `id`: the invoked program's ID, in base58.
     pub invoked: Option<String>,
     /// `unknown`: what the register holds, then each pointer loaded on the way, ';'-separated.
@@ -302,6 +327,20 @@ pub struct CpiRow {
     /// its memory each pointer on the way is, and the offset range from the last: `r1[48]`,
     /// `r1[0]->[0]`, `r2[8]->[16]->[0]`.
     pub memory: Option<String>,
+}
+
+/// One row of calls.csv: a program invoking another, with one signing. A program is named by its
+/// row in the same scan's scan_summary.csv, counted from 0 after the header; one invoked but not
+/// scanned, by its ID.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CallsRow {
+    /// The invoking program's row in scan_summary.csv.
+    pub program: usize,
+    /// The invoked program's row in scan_summary.csv, where it was scanned.
+    pub invoked: Option<usize>,
+    /// The invoked program's ID, in base58, where it was not scanned.
+    pub invoked_key: Option<String>,
+    pub signing: Signing,
 }
 
 #[cfg(test)]
@@ -358,6 +397,7 @@ mod tests {
             CpiTarget::Input,
             CpiTarget::Argument,
         ]);
+        round_trip(&[Signing::Signed, Signing::Unsigned, Signing::Unknown]);
     }
 
     #[test]
@@ -428,10 +468,23 @@ mod tests {
             program_id: "P".into(),
             address: "0x13f8".into(),
             target: CpiTarget::Unknown,
+            signing: Signing::Unknown,
             invoked: None,
             via: Some("Stack(-96);Unknown".into()),
             slots: None,
             memory: None,
+        });
+        check(CallsRow {
+            program: 0,
+            invoked: Some(7),
+            invoked_key: None,
+            signing: Signing::Signed,
+        });
+        check(CallsRow {
+            program: 3,
+            invoked: None,
+            invoked_key: Some("11111111111111111111111111111111".into()),
+            signing: Signing::Unsigned,
         });
         let text = check(PqRow {
             program_id: "P".into(),
