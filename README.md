@@ -11,6 +11,8 @@ RUSTFLAGS="-C target-cpu=native" cargo build --release
 ./target/release/pqready fetch --rpc https://api.mainnet.solana.com --out data/raw
 #    metadata only, fast first pass:
 ./target/release/pqready fetch --rpc https://api.mainnet.solana.com --out data/raw --skip-elfs
+#    from snapshot archives instead of a node: a full snapshot, optionally then an incremental one
+./target/release/pqready fetch --snapshot snapshot-<slot>-<hash>.tar.zst --out data/raw
 
 # 2. Scan
 ./target/release/pqready scan --raw data/raw --out data/scan

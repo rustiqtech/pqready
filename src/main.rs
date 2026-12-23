@@ -12,6 +12,7 @@ mod profile;
 mod report;
 mod rules;
 mod schedule;
+mod snapshot;
 
 use crate::{
     report::{ElfReport, scan_elf},
@@ -49,7 +50,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Download program metadata and ELFs from an RPC node.
+    /// Download program metadata and ELFs from an RPC node, or read them from snapshot archives.
     Fetch {
         #[arg(long, default_value = "http://127.0.0.1:8899")]
         rpc: String,
@@ -65,6 +66,10 @@ enum Cmd {
         /// duplicates.
         #[arg(long)]
         previous: Option<PathBuf>,
+        /// Read every program from snapshot archives instead of an RPC node: a full snapshot
+        /// (snapshot-<slot>-<hash>.tar.zst), then optionally an incremental one built on it.
+        #[arg(long, num_args = 1..=2, conflicts_with = "rpc")]
+        snapshot: Vec<PathBuf>,
     },
     /// Scan downloaded ELFs and write dependency tables.
     Scan {
@@ -134,11 +139,25 @@ enum Cmd {
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Fetch {
+            rpc: _,
+            out,
+            batch: _,
+            skip_elfs,
+            previous,
+            snapshot,
+        } if !snapshot.is_empty() => snapshot::run(&snapshot::SnapshotOpts {
+            archives: snapshot,
+            out,
+            skip_elfs,
+            previous,
+        }),
+        Cmd::Fetch {
             rpc,
             out,
             batch,
             skip_elfs,
             previous,
+            snapshot: _,
         } => fetch::run(&fetch::FetchOpts {
             rpc,
             out,

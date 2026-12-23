@@ -1,7 +1,7 @@
 //! Pull every program from an RPC node: metadata first, ELFs second.
 //!
 //! Loaders and account layouts (verify against the Agave release you scan):
-//! - Upgradeable loader: `Program` accounts (36 bytes: u32 tag = 2, programdata
+//! - Upgradeable loader: `Program` accounts (36 bytes: u32 tag = 2, program_data
 //!   address) and `ProgramData` accounts (u32 tag = 3, u64 deploy slot,
 //!   Option<Pubkey> upgrade authority = 1 + 32 bytes; ELF from offset 45).
 //!   Buffer accounts (tag 1) are excluded.
@@ -32,7 +32,7 @@ pub const LOADER_V3: &str = "BPFLoaderUpgradeab1e11111111111111111111111";
 pub const LOADER_V4: &str = "LoaderV411111111111111111111111111111111111";
 
 pub const UPGRADEABLE_PROGRAM_LEN: u64 = 36;
-pub const PROGRAMDATA_HEADER_LEN: usize = 45;
+pub const PROGRAM_DATA_HEADER_LEN: usize = 45;
 pub const LOADER_V4_HEADER_LEN: usize = 48;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -40,7 +40,7 @@ pub struct ProgramRow {
     pub program_id: String,
     /// v1 | v2 | v3 (upgradeable) | v4
     pub loader: LoaderVersion,
-    pub programdata: String,
+    pub program_data: String,
     pub deploy_slot: Option<u64>,
     pub upgradeable: bool,
     /// Empty when not upgradeable.
@@ -60,7 +60,8 @@ pub struct FetchOpts {
     pub previous: Option<PathBuf>,
 }
 
-struct Previous {
+/// The programs and ELFs a previous fetch wrote, to link unchanged ELFs from.
+pub(crate) struct Previous {
     dir: PathBuf,
     rows: HashMap<String, ProgramRow>,
 }
@@ -73,7 +74,7 @@ impl Previous {
         (prev.elf_sha256 == sha && path.exists()).then_some(path)
     }
 
-    fn load(dir: &Path) -> Result<Self> {
+    pub(crate) fn load(dir: &Path) -> Result<Self> {
         let mut r = csv::Reader::from_path(dir.join("programs.csv"))?;
         let rows = r
             .deserialize::<ProgramRow>()
@@ -235,8 +236,8 @@ fn decode_data(v: &Value) -> Result<Vec<u8>> {
 }
 
 /// (deploy slot, upgrade authority) from a ProgramData header.
-pub fn parse_programdata_header(d: &[u8]) -> Option<(u64, Option<String>)> {
-    if d.len() < PROGRAMDATA_HEADER_LEN || d[0..4] != [3, 0, 0, 0] {
+pub fn parse_program_data_header(d: &[u8]) -> Option<(u64, Option<String>)> {
+    if d.len() < PROGRAM_DATA_HEADER_LEN || d[0..4] != [3, 0, 0, 0] {
         return None;
     }
     let slot = u64::from_le_bytes(d[4..12].try_into().ok()?);
@@ -244,7 +245,7 @@ pub fn parse_programdata_header(d: &[u8]) -> Option<(u64, Option<String>)> {
     Some((slot, auth))
 }
 
-/// programdata address from an upgradeable Program account.
+/// program_data address from an upgradeable Program account.
 pub fn parse_program_account(d: &[u8]) -> Option<String> {
     (d.len() == UPGRADEABLE_PROGRAM_LEN as usize && d[0..4] == [2, 0, 0, 0])
         .then(|| bs58::encode(&d[4..36]).into_string())
@@ -277,80 +278,173 @@ fn store_elf(
     Ok((elf.len(), sha))
 }
 
-pub fn run(opts: &FetchOpts) -> Result<()> {
-    fs::create_dir_all(opts.out.join("elf"))?;
-    let previous = opts.previous.as_deref().map(Previous::load).transpose()?;
-    let mut rpc = Rpc::new(&opts.rpc)?;
-    let slot = rpc
-        .call("getSlot", json!([{"commitment": "finalized"}]))?
-        .as_u64()
-        .ok_or_else(|| anyhow!("getSlot"))?;
-    eprintln!("fetching at finalized slot {slot}");
+/// An account a loader owns, which may be a program: an upgradeable Program account, a v1 or v2
+/// executable, or a v4 program. Other loader accounts are left out when rows are made.
+pub(crate) struct Listed {
+    pub address: String,
+    pub owner: &'static str,
+    pub data: Vec<u8>,
+    pub executable: bool,
+}
+
+/// Upgradeable ProgramData headers, (deploy slot, upgrade authority), by address.
+pub(crate) type Headers = HashMap<String, (u64, Option<String>)>;
+
+/// Where the ELFs of upgradeable programs are read from: their ProgramData accounts.
+pub(crate) trait ProgramDataSource {
+    /// The data of each ProgramData account `addrs` names, None for one that is gone.
+    fn program_data(&mut self, addrs: &[String]) -> Result<Vec<Option<Vec<u8>>>>;
+}
+
+impl ProgramDataSource for Rpc {
+    fn program_data(&mut self, addrs: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+        self.multiple_accounts(addrs)
+    }
+}
+
+/// Where and how ELFs are stored: under `out`, not at all with `skip_elfs`, linked from
+/// `previous` where unchanged.
+pub(crate) struct ElfStore<'a> {
+    pub out: &'a Path,
+    pub skip_elfs: bool,
+    pub previous: Option<&'a Previous>,
+}
+
+/// The rows of the programs among `listed`, at slot `slot`, storing their ELFs as `store` says:
+/// those of loaders v1, v2 and v4 from their accounts, those of upgradeable programs from their
+/// ProgramData accounts as `source` gives them, `batch` at a time. An upgradeable program whose
+/// ProgramData account has no header in `headers`, or is gone, is closed.
+pub(crate) fn rows(
+    listed: impl IntoIterator<Item = Result<Listed>>,
+    headers: &Headers,
+    slot: u64,
+    store: &ElfStore,
+    source: &mut impl ProgramDataSource,
+    batch: usize,
+) -> Result<Vec<ProgramRow>> {
     let mut rows: Vec<ProgramRow> = Vec::new();
-
-    // --- loader v3 / upgradeable: metadata pass ---
-    let programs = rpc.program_accounts(
-        LOADER_V3,
-        json!([{"dataSize": UPGRADEABLE_PROGRAM_LEN}]),
-        None,
-    )?;
-    eprintln!("upgradeable Program accounts: {}", programs.len());
-    let tag3 = bs58::encode([3u8, 0, 0, 0]).into_string();
-    let headers = rpc.program_accounts(
-        LOADER_V3,
-        json!([{"memcmp": {"offset": 0, "bytes": tag3}}]),
-        Some((0, PROGRAMDATA_HEADER_LEN)),
-    )?;
-    eprintln!("ProgramData headers: {}", headers.len());
-    let header_by_addr: HashMap<String, (u64, Option<String>)> = headers
-        .iter()
-        .filter_map(|(addr, d, _)| parse_programdata_header(d).map(|h| (addr.clone(), h)))
-        .collect();
-
     let mut upgradeable_idx: Vec<usize> = Vec::new();
-    for (program_id, data, _) in &programs {
-        let Some(pd) = parse_program_account(data) else {
-            continue;
-        };
-        let row = match header_by_addr.get(&pd) {
-            Some((deploy_slot, auth)) => ProgramRow {
-                program_id: program_id.clone(),
-                loader: LoaderVersion::V3,
-                programdata: pd,
-                deploy_slot: Some(*deploy_slot),
-                upgradeable: auth.is_some(),
-                upgrade_authority: auth.clone().unwrap_or_default(),
-                status: "deployed".into(),
-                elf_len: None,
-                elf_sha256: String::new(),
-                fetched_slot: slot,
-            },
-            None => ProgramRow {
-                program_id: program_id.clone(),
-                loader: LoaderVersion::V3,
-                programdata: pd,
-                deploy_slot: None,
-                upgradeable: false,
-                upgrade_authority: String::new(),
-                status: "closed".into(),
-                elf_len: None,
-                elf_sha256: String::new(),
-                fetched_slot: slot,
-            },
-        };
-        if row.status == "deployed" {
-            upgradeable_idx.push(rows.len());
+    for listed in listed {
+        let Listed {
+            address: program_id,
+            owner,
+            data,
+            executable,
+        } = listed?;
+        match owner {
+            LOADER_V3 => {
+                let Some(pd) = parse_program_account(&data) else {
+                    continue;
+                };
+                let row = match headers.get(&pd) {
+                    Some((deploy_slot, auth)) => ProgramRow {
+                        program_id,
+                        loader: LoaderVersion::V3,
+                        program_data: pd,
+                        deploy_slot: Some(*deploy_slot),
+                        upgradeable: auth.is_some(),
+                        upgrade_authority: auth.clone().unwrap_or_default(),
+                        status: "deployed".into(),
+                        elf_len: None,
+                        elf_sha256: String::new(),
+                        fetched_slot: slot,
+                    },
+                    None => ProgramRow {
+                        program_id,
+                        loader: LoaderVersion::V3,
+                        program_data: pd,
+                        deploy_slot: None,
+                        upgradeable: false,
+                        upgrade_authority: String::new(),
+                        status: "closed".into(),
+                        elf_len: None,
+                        elf_sha256: String::new(),
+                        fetched_slot: slot,
+                    },
+                };
+                if row.status == "deployed" {
+                    upgradeable_idx.push(rows.len());
+                }
+                rows.push(row);
+            }
+            // Loader v1 / v2: data is the ELF, immutable.
+            LOADER_V1 | LOADER_V2 => {
+                if !executable {
+                    continue;
+                }
+                let version = match owner {
+                    LOADER_V1 => LoaderVersion::V1,
+                    _ => LoaderVersion::V2,
+                };
+                let (elf_len, elf_sha256) = if store.skip_elfs {
+                    (Some(data.len()), sha256_hex(&data))
+                } else {
+                    let (l, s) = store_elf(store.out, store.previous, &program_id, &data)?;
+                    (Some(l), s)
+                };
+                rows.push(ProgramRow {
+                    program_id,
+                    loader: version,
+                    program_data: String::new(),
+                    deploy_slot: None,
+                    upgradeable: false,
+                    upgrade_authority: String::new(),
+                    status: "deployed".into(),
+                    elf_len,
+                    elf_sha256,
+                    fetched_slot: slot,
+                });
+            }
+            LOADER_V4 => {
+                if data.len() < LOADER_V4_HEADER_LEN {
+                    continue;
+                }
+                let deploy_slot = u64::from_le_bytes(data[0..8].try_into().unwrap());
+                let key = bs58::encode(&data[8..40]).into_string();
+                let status_code = u64::from_le_bytes(data[40..48].try_into().unwrap());
+                let status = match status_code {
+                    0 => "retracted",
+                    1 => "deployed",
+                    2 => "finalized",
+                    _ => "unknown",
+                };
+                let finalized = status_code == 2;
+                let elf = &data[LOADER_V4_HEADER_LEN..];
+                let (elf_len, elf_sha256) = if store.skip_elfs || elf.is_empty() {
+                    (Some(elf.len()), sha256_hex(elf))
+                } else {
+                    let (l, s) = store_elf(store.out, store.previous, &program_id, elf)?;
+                    (Some(l), s)
+                };
+                rows.push(ProgramRow {
+                    program_id,
+                    loader: LoaderVersion::V4,
+                    program_data: if finalized {
+                        key.clone()
+                    } else {
+                        String::new()
+                    }, // next version
+                    deploy_slot: Some(deploy_slot),
+                    upgradeable: !finalized,
+                    upgrade_authority: if finalized { String::new() } else { key },
+                    status: status.into(),
+                    elf_len,
+                    elf_sha256,
+                    fetched_slot: slot,
+                });
+            }
+            _ => {}
         }
-        rows.push(row);
     }
 
     // --- loader v3 / upgradeable: ELF pass (batched) ---
-    if !opts.skip_elfs {
-        for (n, chunk) in upgradeable_idx.chunks(opts.batch.clamp(1, 100)).enumerate() {
-            // Skip already-downloaded ELFs, but still record their hash.
+    if !store.skip_elfs {
+        let batch = batch.clamp(1, 100);
+        for (n, chunk) in upgradeable_idx.chunks(batch).enumerate() {
+            // Skip already-stored ELFs, but still record their hash.
             let mut need: Vec<usize> = Vec::new();
             for &i in chunk {
-                let p = elf_path(&opts.out, &rows[i].program_id);
+                let p = elf_path(store.out, &rows[i].program_id);
                 if p.exists() {
                     let b = fs::read(&p)?;
                     rows[i].elf_len = Some(b.len());
@@ -362,16 +456,16 @@ pub fn run(opts: &FetchOpts) -> Result<()> {
             if need.is_empty() {
                 continue;
             }
-            let addrs: Vec<String> = need.iter().map(|&i| rows[i].programdata.clone()).collect();
-            let datas = rpc.multiple_accounts(&addrs)?;
+            let addrs: Vec<String> = need.iter().map(|&i| rows[i].program_data.clone()).collect();
+            let datas = source.program_data(&addrs)?;
             for (&i, d) in need.iter().zip(datas) {
                 match d {
-                    Some(d) if d.len() > PROGRAMDATA_HEADER_LEN => {
+                    Some(d) if d.len() > PROGRAM_DATA_HEADER_LEN => {
                         let (len, sha) = store_elf(
-                            &opts.out,
-                            previous.as_ref(),
+                            store.out,
+                            store.previous,
                             &rows[i].program_id,
-                            &d[PROGRAMDATA_HEADER_LEN..],
+                            &d[PROGRAM_DATA_HEADER_LEN..],
                         )?;
                         rows[i].elf_len = Some(len);
                         rows[i].elf_sha256 = sha;
@@ -383,89 +477,19 @@ pub fn run(opts: &FetchOpts) -> Result<()> {
                 eprintln!(
                     "ELF batches: {} / {}",
                     n + 1,
-                    upgradeable_idx.len().div_ceil(opts.batch.clamp(1, 100))
+                    upgradeable_idx.len().div_ceil(batch)
                 );
             }
         }
     }
+    Ok(rows)
+}
 
-    // --- loader v1 / v2: data is the ELF, immutable ---
-    for (loader_id, version) in [
-        (LOADER_V1, LoaderVersion::V1),
-        (LOADER_V2, LoaderVersion::V2),
-    ] {
-        let accts = rpc.program_accounts(loader_id, json!([]), None)?;
-        eprintln!("{version} accounts: {}", accts.len());
-        for (program_id, data, executable) in accts {
-            if !executable {
-                continue;
-            }
-            let (elf_len, elf_sha256) = if opts.skip_elfs {
-                (Some(data.len()), sha256_hex(&data))
-            } else {
-                let (l, s) = store_elf(&opts.out, previous.as_ref(), &program_id, &data)?;
-                (Some(l), s)
-            };
-            rows.push(ProgramRow {
-                program_id,
-                loader: version,
-                programdata: String::new(),
-                deploy_slot: None,
-                upgradeable: false,
-                upgrade_authority: String::new(),
-                status: "deployed".into(),
-                elf_len,
-                elf_sha256,
-                fetched_slot: slot,
-            });
-        }
-    }
-
-    // --- loader v4 ---
-    let accts = rpc.program_accounts(LOADER_V4, json!([]), None)?;
-    eprintln!("v4 accounts: {}", accts.len());
-    for (program_id, data, _) in accts {
-        if data.len() < LOADER_V4_HEADER_LEN {
-            continue;
-        }
-        let deploy_slot = u64::from_le_bytes(data[0..8].try_into().unwrap());
-        let key = bs58::encode(&data[8..40]).into_string();
-        let status_code = u64::from_le_bytes(data[40..48].try_into().unwrap());
-        let status = match status_code {
-            0 => "retracted",
-            1 => "deployed",
-            2 => "finalized",
-            _ => "unknown",
-        };
-        let finalized = status_code == 2;
-        let elf = &data[LOADER_V4_HEADER_LEN..];
-        let (elf_len, elf_sha256) = if opts.skip_elfs || elf.is_empty() {
-            (Some(elf.len()), sha256_hex(elf))
-        } else {
-            let (l, s) = store_elf(&opts.out, previous.as_ref(), &program_id, elf)?;
-            (Some(l), s)
-        };
-        rows.push(ProgramRow {
-            program_id,
-            loader: LoaderVersion::V4,
-            programdata: if finalized {
-                key.clone()
-            } else {
-                String::new()
-            }, // next version
-            deploy_slot: Some(deploy_slot),
-            upgradeable: !finalized,
-            upgrade_authority: if finalized { String::new() } else { key },
-            status: status.into(),
-            elf_len,
-            elf_sha256,
-            fetched_slot: slot,
-        });
-    }
-
-    let path = opts.out.join("programs.csv");
+/// Write `rows` to `out`/programs.csv.
+pub(crate) fn write_rows(out: &Path, rows: &[ProgramRow]) -> Result<()> {
+    let path = out.join("programs.csv");
     let mut w = csv::Writer::from_path(&path)?;
-    for r in &rows {
+    for r in rows {
         w.serialize(r)?;
     }
     w.flush()?;
@@ -473,24 +497,93 @@ pub fn run(opts: &FetchOpts) -> Result<()> {
     Ok(())
 }
 
+pub fn run(opts: &FetchOpts) -> Result<()> {
+    fs::create_dir_all(opts.out.join("elf"))?;
+    let previous = opts.previous.as_deref().map(Previous::load).transpose()?;
+    let mut rpc = Rpc::new(&opts.rpc)?;
+    let slot = rpc
+        .call("getSlot", json!([{"commitment": "finalized"}]))?
+        .as_u64()
+        .ok_or_else(|| anyhow!("getSlot"))?;
+    eprintln!("fetching at finalized slot {slot}");
+
+    // Every account each loader owns that may be a program, in loader order, and the header of
+    // every upgradeable ProgramData account.
+    let mut listed: Vec<Listed> = Vec::new();
+    let mut add = |owner: &'static str, accounts: Vec<(String, Vec<u8>, bool)>| {
+        listed.extend(
+            accounts
+                .into_iter()
+                .map(|(address, data, executable)| Listed {
+                    address,
+                    owner,
+                    data,
+                    executable,
+                }),
+        );
+    };
+    let programs = rpc.program_accounts(
+        LOADER_V3,
+        json!([{"dataSize": UPGRADEABLE_PROGRAM_LEN}]),
+        None,
+    )?;
+    eprintln!("upgradeable Program accounts: {}", programs.len());
+    add(LOADER_V3, programs);
+    let tag3 = bs58::encode([3u8, 0, 0, 0]).into_string();
+    let headers = rpc.program_accounts(
+        LOADER_V3,
+        json!([{"memcmp": {"offset": 0, "bytes": tag3}}]),
+        Some((0, PROGRAM_DATA_HEADER_LEN)),
+    )?;
+    eprintln!("ProgramData headers: {}", headers.len());
+    let headers: Headers = headers
+        .iter()
+        .filter_map(|(addr, d, _)| parse_program_data_header(d).map(|h| (addr.clone(), h)))
+        .collect();
+    for (loader_id, version) in [
+        (LOADER_V1, LoaderVersion::V1),
+        (LOADER_V2, LoaderVersion::V2),
+        (LOADER_V4, LoaderVersion::V4),
+    ] {
+        let accounts = rpc.program_accounts(loader_id, json!([]), None)?;
+        eprintln!("{version} accounts: {}", accounts.len());
+        add(loader_id, accounts);
+    }
+
+    let store = ElfStore {
+        out: &opts.out,
+        skip_elfs: opts.skip_elfs,
+        previous: previous.as_ref(),
+    };
+    let rows = rows(
+        listed.into_iter().map(Ok),
+        &headers,
+        slot,
+        &store,
+        &mut rpc,
+        opts.batch,
+    )?;
+    write_rows(&opts.out, &rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn programdata_header_with_and_without_authority() {
+    fn program_data_header_with_and_without_authority() {
         let mut d = vec![3u8, 0, 0, 0];
         d.extend_from_slice(&123u64.to_le_bytes());
         d.push(1);
         d.extend_from_slice(&[7u8; 32]);
-        let (slot, auth) = parse_programdata_header(&d).unwrap();
+        let (slot, auth) = parse_program_data_header(&d).unwrap();
         assert_eq!(slot, 123);
         assert_eq!(auth.unwrap(), bs58::encode([7u8; 32]).into_string());
 
         d[12] = 0;
-        assert_eq!(parse_programdata_header(&d).unwrap().1, None);
+        assert_eq!(parse_program_data_header(&d).unwrap().1, None);
         d[0] = 1; // buffer tag
-        assert!(parse_programdata_header(&d).is_none());
+        assert!(parse_program_data_header(&d).is_none());
     }
 
     #[test]
